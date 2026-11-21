@@ -4095,4 +4095,76 @@ mod matvec_tests {
             }
         }
     }
+
+    #[test]
+    fn traced_gmres_reports_absolute_and_rhs_relative_residuals() {
+        let diagonal = [1.0, -1.0];
+        let rhs = [1.0, 1.0];
+        let bnorm = norm2(&rhs);
+        let mut events = Vec::new();
+        let mut sink = |event: &crate::SolverEvent| events.push(*event);
+        let run = gmres_open_traced(
+            |v| {
+                Ok(v.iter()
+                    .zip(diagonal)
+                    .map(|(value, scale)| value * scale)
+                    .collect())
+            },
+            &rhs,
+            1.0,
+            rhs.len(),
+            &mut sink,
+        )
+        .expect("diagonal GMRES");
+        assert!(matches!(run.outcome, MinresOutcome::Converged(_)));
+        let mut sweeps = events.iter();
+        match sweeps.next().expect("one indefinite sweep") {
+            crate::SolverEvent::GmresSweep {
+                newton_step,
+                sweep,
+                relative_residual,
+                absolute_residual,
+                krylov_dimension,
+            } => {
+                assert_eq!(*newton_step, rhs.len());
+                assert_eq!(*krylov_dimension, *sweep + 1);
+                assert_eq!(absolute_residual.to_bits(), bnorm.to_bits());
+                assert_eq!(relative_residual.to_bits(), 1.0f64.to_bits());
+            }
+            other => panic!("unexpected GMRES event {other:?}"),
+        }
+        assert!(sweeps.next().is_none());
+
+        let diagonal = [2.0];
+        let rhs = [1.0];
+        let mut events = Vec::new();
+        let mut sink = |event: &crate::SolverEvent| events.push(*event);
+        let run = gmres_open_traced(
+            |v| {
+                Ok(v.iter()
+                    .zip(diagonal)
+                    .map(|(value, scale)| value * scale)
+                    .collect())
+            },
+            &rhs,
+            0.0,
+            rhs.len(),
+            &mut sink,
+        )
+        .expect("scalar diagonal GMRES");
+        assert!(matches!(run.outcome, MinresOutcome::Converged(_)));
+        let mut sweeps = events.iter();
+        match sweeps.next().expect("one scalar sweep") {
+            crate::SolverEvent::GmresSweep {
+                relative_residual,
+                absolute_residual,
+                ..
+            } => {
+                assert_eq!(absolute_residual.to_bits(), 0.0f64.to_bits());
+                assert_eq!(relative_residual.to_bits(), 0.0f64.to_bits());
+            }
+            other => panic!("unexpected GMRES event {other:?}"),
+        }
+        assert!(sweeps.next().is_none());
+    }
 }

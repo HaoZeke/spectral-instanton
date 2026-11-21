@@ -335,6 +335,9 @@ pub struct ColdOptions<'trace> {
     /// determinant's frequency bound read.
     pub curvature: ColdCurvature,
     /// Optional synchronous diagnostics. The default solver emits nothing.
+    ///
+    /// Beta-recycled and beta-tangent routes of [`cold_ladder`] leave this
+    /// sink unused. An independent rung forwards it.
     pub trace: Option<&'trace mut dyn SolverTraceSink>,
 }
 
@@ -20579,6 +20582,7 @@ mod tests {
         system: &ColdSystem<'_>,
         saddle: &SaddleModes,
         start: Point,
+        trace: Option<&mut dyn SolverTraceSink>,
         strict: bool,
     ) -> Result<(Outcome, f64, f64, Vec<NewtonIterate>), SiError> {
         let mut machine = Machine {
@@ -20602,7 +20606,7 @@ mod tests {
             reference: None,
             stale: false,
             shorten_overshoot: false,
-            trace: None,
+            trace,
         };
         let mut radius = RtrRadius::new(1.0);
         let before = radius.radius;
@@ -20651,22 +20655,123 @@ mod tests {
         for (i, c) in start.coeff.iter_mut().enumerate() {
             *c += 1.0e-3 * (((i * 5 + 1) % 7) as f64 / 7.0 - 0.5);
         }
-        let (kept, _, _, kept_steps) =
-            fixed_attempt(&mut well, &system, &orbit.saddle, start.clone(), false)?;
+        let mut probe_pes = ReflectedWell(CoupledWell::new(1.0));
+        let (f0, n0) = {
+            let mut machine = Machine {
+                system: &system,
+                saddle: &orbit.saddle,
+                preconditioner: ColdPreconditioner::Saddle,
+                rotor: None,
+                pes: &mut probe_pes,
+                counter: CallCounter::default(),
+                omega_b: 1.0,
+                newton_steps: 0,
+                border_guess: None,
+                newton: Vec::new(),
+                last_krylov: KrylovTrace::exact_zero(),
+                last_system_norm: 0.0,
+                last_krylov_solver: None,
+                solve_guess: None,
+                linear: Linear::default(),
+                principal_axes: false,
+                carry: false,
+                reference: None,
+                stale: false,
+                shorten_overshoot: false,
+                trace: None,
+            };
+            let local = machine.local(&start)?;
+            let pre = machine.precond(&local, start.k_count)?;
+            let n0 = norm(&pre.apply(&local.rq));
+            (0.5 * n0 * n0, n0)
+        };
+        let (kept, _, _, kept_steps) = fixed_attempt(
+            &mut well,
+            &system,
+            &orbit.saddle,
+            start.clone(),
+            None,
+            false,
+        )?;
         assert!(matches!(kept, Outcome::Accepted(_)));
         assert!(kept_steps.iter().all(|step| step.accepted));
 
         let mut reflected = ReflectedWell(CoupledWell::new(1.0));
-        let (outcome, before, after, steps) =
-            fixed_attempt(&mut reflected, &system, &orbit.saddle, start.clone(), false)?;
+        let mut events = Vec::new();
+        let mut sink = |event: &SolverEvent| events.push(*event);
+        let (outcome, before, after, steps) = fixed_attempt(
+            &mut reflected,
+            &system,
+            &orbit.saddle,
+            start.clone(),
+            Some(&mut sink),
+            false,
+        )?;
         assert!(matches!(outcome, Outcome::Rejected));
         assert!(after < before, "radius {before} -> {after}");
         assert_eq!(steps.len(), 1);
         assert!(!steps[0].accepted);
         assert_eq!(steps[0].trust_radius, Some(before));
+        let mut residual = None;
+        let mut rejected = None;
+        for event in events {
+            match event {
+                SolverEvent::NonlinearResidual {
+                    newton_step,
+                    residual_norm,
+                    tolerance,
+                } => {
+                    residual = Some((newton_step, residual_norm, tolerance));
+                }
+                SolverEvent::GmresSweep { .. } => {
+                    panic!("fixed-beta MINRES emitted a GMRES event");
+                }
+                SolverEvent::TrustRegionDecision {
+                    newton_step,
+                    rho,
+                    actual_reduction,
+                    predicted_reduction,
+                    accepted,
+                    trust_radius_old,
+                    trust_radius_new,
+                } => {
+                    let (residual_step, g, target) = residual.expect("residual precedes decision");
+                    assert_eq!(residual_step, newton_step);
+                    let rel = forcing_tolerance(g, target, None, true)?;
+                    let linear = rel * n0;
+                    let expected_predicted = f0 - 0.5 * linear * linear;
+                    assert_eq!(predicted_reduction.to_bits(), expected_predicted.to_bits());
+                    assert_eq!(
+                        accepted,
+                        actual_reduction > 0.0 && predicted_reduction > 0.0
+                    );
+                    assert!(actual_reduction <= f0);
+                    let expected_rho = if predicted_reduction > 0.0 {
+                        actual_reduction / predicted_reduction
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                    assert_eq!(rho.to_bits(), expected_rho.to_bits());
+                    assert!(!accepted);
+                    assert_eq!(trust_radius_old.to_bits(), before.to_bits());
+                    assert_eq!(trust_radius_new.to_bits(), after.to_bits());
+                    rejected = Some(newton_step);
+                }
+            }
+        }
+        assert!(rejected.is_some());
         let stationary_start = start.clone();
+        let mut strict_events = Vec::new();
+        let mut strict_sink = |event: &SolverEvent| strict_events.push(*event);
         let mut strict_reflected = ReflectedWell(CoupledWell::new(1.0));
-        match fixed_attempt(&mut strict_reflected, &system, &orbit.saddle, start, true) {
+        match fixed_attempt(
+            &mut strict_reflected,
+            &system,
+            &orbit.saddle,
+            start,
+            Some(&mut strict_sink),
+            true,
+        ) {
             Err(SiError::Runtime(ref message)) => assert!(
                 message.starts_with("fixed-beta Newton did not decrease the merit"),
                 "nonstationary refusal was Morse-classified: {message}"
@@ -20681,6 +20786,26 @@ mod tests {
                     "strict nonstationary merit failure was accepted",
                 ))
             }
+        }
+        assert!(strict_events.iter().any(|event| matches!(
+            event,
+            SolverEvent::TrustRegionDecision {
+                accepted: false,
+                trust_radius_old,
+                trust_radius_new,
+                ..
+            } if trust_radius_old.to_bits() == trust_radius_new.to_bits()
+        )));
+        for (actual, predicted) in [(-1.0, -2.0), (1.0, 0.0), (0.0, 0.0), (-1.0, -0.0)] {
+            let nonpositive = trust_region_event(0, actual, predicted, false, 1.0, 0.25);
+            assert!(
+                matches!(
+                    nonpositive,
+                    SolverEvent::TrustRegionDecision { rho, .. }
+                        if rho.to_bits() == f64::NEG_INFINITY.to_bits()
+                ),
+                "guard ({actual}, {predicted})"
+            );
         }
 
         let mut stationary_scaled = ScaledWell {
@@ -20742,6 +20867,642 @@ mod tests {
                 )))
             }
             Ok(_) => return Err(SiError::runtime("stationary merit failure was accepted")),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tracing_preserves_the_rate_bits_and_orders_newton_events() -> Result<(), SiError> {
+        const COUPLED_WELL_150K_GMRES_RELATIVE_BITS: [u64; 80] = [
+            0x3fe830645e77eca1,
+            0x3fe79a15d024564a,
+            0x3d32f95002bb83c6,
+            0x3fb90f012c80ecb6,
+            0x3fb8ffcbf5abca7e,
+            0x3fa8b3e6a43cd430,
+            0x3f4200ef8082cb1a,
+            0x3fb16cd344b428cc,
+            0x3fefffe40b482cb6,
+            0x3fc2009c81759b35,
+            0x3fc91a4c41113dec,
+            0x3fe5584558e66933,
+            0x3fe51d11387c2334,
+            0x3f91dd5243794396,
+            0x3fc39ee7dd9e8770,
+            0x3feffe369eb228b4,
+            0x3fd297cc8c55a039,
+            0x3f534a4077e1e4d0,
+            0x3fd1bd1134215b88,
+            0x3fd1b101d65164a2,
+            0x3f85895fc6990b6e,
+            0x3fcd04366255ad32,
+            0x3fccd0be7764ac0e,
+            0x3fbe6ba0d4f8040c,
+            0x3f41339683848adf,
+            0x3fd738b20b492956,
+            0x3fd6d5ae498eb3a5,
+            0x3fa34896a4a383ab,
+            0x3fd1ef4a7fda8c4c,
+            0x3fd1ca1229138e2c,
+            0x3fbb431beba99391,
+            0x3f7e9040d3709465,
+            0x3f35fc040594a486,
+            0x3fce0efaaba534c2,
+            0x3fcdd3dd5d6cff83,
+            0x3fb8380365b87c19,
+            0x3f78c05537b8501c,
+            0x3fe71504c72287ef,
+            0x3fe6c18313ec64b1,
+            0x3fdb995468fd0215,
+            0x3fc66152ec2db126,
+            0x3f9392f2a37caa6f,
+            0x3f4a23f225c1810d,
+            0x3fdf4fa229677294,
+            0x3fd61da6c8dc9eb3,
+            0x3fd409df700b48f9,
+            0x3fa5bc80f33aae34,
+            0x3f6e1748c3af5309,
+            0x3fb74475be2f5116,
+            0x3fefff60a060fbe9,
+            0x3fefd1e2c0968ad8,
+            0x3fecb3868d964eb2,
+            0x3fc18022a3b36495,
+            0x3fa7b3c0f9254fa0,
+            0x3f878f6da637d7dc,
+            0x3feb0306040fc83a,
+            0x3fe99341b095f0d2,
+            0x3fe4cfba08f24c4e,
+            0x3fe10d66c605ecc7,
+            0x3fd3339924ddb596,
+            0x3fcfa58519d42c80,
+            0x3fbb2987b0ec3839,
+            0x3f98857d6efc5523,
+            0x3fe53a69388b22d7,
+            0x3fd2680c7b2072bd,
+            0x3fc6b0fded9157df,
+            0x3fc3899e4fca6092,
+            0x3fc2e0092612bf64,
+            0x3fb74addde47543e,
+            0x3fa3a502176a1da7,
+            0x3f9b349a0ca61932,
+            0x3f927d74903c2e41,
+            0x3f73f8c390a42fcf,
+            0x3f59af741ee4c25d,
+            0x3f019e77a8af7a30,
+            0x3fc14a3e8129c2c1,
+            0x3f9d85de67275d3a,
+            0x3fe0bb844426f6b3,
+            0x3fc0754d73acb19a,
+            0x3fac760f940ea632,
+        ];
+        let masses = coupled_masses();
+        let x_ts = vec![0.0, 0.0];
+        let mut baseline_well = CoupledWell::new(1.0);
+        let e_ts = baseline_well.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (spectral::KB_DEFAULT * 150.0);
+        let baseline = cold_ln_kappa(&mut baseline_well, &system, beta)?;
+
+        let mut events = Vec::new();
+        let mut sink = |event: &SolverEvent| events.push(*event);
+        let mut gmres_absolute = Vec::new();
+        let mut traced_well = CoupledWell::new(1.0);
+        let traced = cold_ln_kappa_with_observer(
+            &mut traced_well,
+            &system,
+            beta,
+            ColdOptions {
+                trace: Some(&mut sink),
+                ..ColdOptions::default()
+            },
+            &mut |telemetry| {
+                if let ColdNewtonTelemetry::Gmres(sample) = telemetry {
+                    if !sample.exact {
+                        gmres_absolute.push((
+                            sample.newton_step,
+                            sample.iteration,
+                            sample.residual,
+                        ));
+                    }
+                }
+            },
+        )?;
+
+        let baseline_floats = [
+            baseline.log_kappa,
+            baseline.bar,
+            baseline.action,
+            baseline.log_det,
+            baseline.phase,
+            baseline.log_rot,
+            baseline.log_2sinh,
+            baseline.b_int,
+            baseline.residual_norm,
+            baseline.contraction_diagnostic,
+            baseline.cosine_tail_fraction,
+            baseline.theta_star,
+            baseline.sigma,
+        ];
+        let traced_floats = [
+            traced.log_kappa,
+            traced.bar,
+            traced.action,
+            traced.log_det,
+            traced.phase,
+            traced.log_rot,
+            traced.log_2sinh,
+            traced.b_int,
+            traced.residual_norm,
+            traced.contraction_diagnostic,
+            traced.cosine_tail_fraction,
+            traced.theta_star,
+            traced.sigma,
+        ];
+        assert_eq!(
+            baseline_floats.map(f64::to_bits),
+            traced_floats.map(f64::to_bits)
+        );
+        assert_eq!(
+            (
+                baseline.forces,
+                baseline.hvps,
+                baseline.index_one_count,
+                baseline.k_count,
+                baseline.rungs,
+                baseline.rejected,
+                baseline.doublings,
+            ),
+            (
+                traced.forces,
+                traced.hvps,
+                traced.index_one_count,
+                traced.k_count,
+                traced.rungs,
+                traced.rejected,
+                traced.doublings,
+            )
+        );
+        assert_eq!(
+            (
+                baseline.tangent_rejected,
+                baseline.newton_steps,
+                baseline.saddle_hvps,
+                baseline.orbit_hvps,
+                baseline.det_hvps,
+                baseline.det_levels,
+                baseline.det_panels,
+            ),
+            (
+                traced.tangent_rejected,
+                traced.newton_steps,
+                traced.saddle_hvps,
+                traced.orbit_hvps,
+                traced.det_hvps,
+                traced.det_levels,
+                traced.det_panels,
+            )
+        );
+        assert_eq!(
+            baseline
+                .coeff
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            traced
+                .coeff
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(baseline.newton, traced.newton);
+
+        let mut records = traced.newton.iter();
+        let mut active: Option<(usize, f64, Vec<f64>)> = None;
+        let mut expected_residual = None;
+        let mut saw_residual = false;
+        let mut saw_gmres = false;
+        let mut saw_decision = false;
+        let mut sample_at = 0usize;
+        let mut relative_pin = 0usize;
+        for event in events {
+            match event {
+                SolverEvent::NonlinearResidual {
+                    newton_step,
+                    residual_norm,
+                    tolerance,
+                } => {
+                    if active.is_some() {
+                        assert_eq!(newton_step, 0, "a new corrector must restart its index");
+                    }
+                    if let Some((expected_step, expected_bits)) = expected_residual.take() {
+                        assert_eq!(newton_step, expected_step);
+                        assert_eq!(residual_norm.to_bits(), expected_bits);
+                    }
+                    assert!(residual_norm.is_finite() && residual_norm >= 0.0);
+                    assert!(tolerance.is_finite() && tolerance > 0.0);
+                    active = Some((newton_step, tolerance, Vec::new()));
+                    saw_residual = true;
+                }
+                SolverEvent::GmresSweep {
+                    newton_step,
+                    sweep,
+                    relative_residual,
+                    absolute_residual,
+                    krylov_dimension,
+                } => {
+                    let (active_step, _, sweeps) = active
+                        .as_mut()
+                        .expect("GMRES must follow a nonlinear residual");
+                    assert_eq!(newton_step, *active_step);
+                    assert_eq!(sweep, sweeps.len());
+                    assert_eq!(krylov_dimension, sweep + 1);
+                    assert_eq!(
+                        relative_residual.to_bits(),
+                        COUPLED_WELL_150K_GMRES_RELATIVE_BITS[relative_pin],
+                    );
+                    relative_pin += 1;
+                    let (sample_step, sample_iteration, sample_residual) =
+                        gmres_absolute[sample_at];
+                    sample_at += 1;
+                    assert_eq!(sample_step, newton_step);
+                    assert_eq!(sample_iteration, krylov_dimension);
+                    assert_eq!(absolute_residual.to_bits(), sample_residual.to_bits());
+                    sweeps.push(relative_residual);
+                    saw_gmres = true;
+                }
+                SolverEvent::TrustRegionDecision {
+                    newton_step,
+                    rho,
+                    actual_reduction,
+                    predicted_reduction,
+                    accepted,
+                    trust_radius_old,
+                    trust_radius_new,
+                } => {
+                    let (active_step, tolerance, sweeps) = active
+                        .take()
+                        .expect("a decision must follow a nonlinear residual");
+                    assert_eq!(newton_step, active_step);
+                    let record = records
+                        .next()
+                        .expect("a decision must have a Newton record");
+                    assert_eq!(record.iteration, newton_step);
+                    assert_eq!(record.accepted, accepted);
+                    assert_eq!(record.tolerance.to_bits(), tolerance.to_bits());
+                    assert_eq!(
+                        record.trust_radius.map(f64::to_bits),
+                        Some(trust_radius_old.to_bits())
+                    );
+                    let expected_sweeps =
+                        if matches!(record.linear_residual, LinearResidual::GmresEstimate) {
+                            record.krylov_iterations
+                        } else {
+                            0
+                        };
+                    assert_eq!(sweeps.len(), expected_sweeps);
+                    if let Some(last_relative) = sweeps.last() {
+                        assert_eq!(last_relative.to_bits(), record.relative_residual.to_bits());
+                    }
+                    expected_residual =
+                        accepted.then_some((newton_step + 1, record.residual_norm.to_bits()));
+                    let expected_rho = if predicted_reduction > 0.0 {
+                        actual_reduction / predicted_reduction
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                    assert_eq!(rho.to_bits(), expected_rho.to_bits());
+                    assert!(trust_radius_old.is_finite() && trust_radius_old > 0.0);
+                    assert!(trust_radius_new.is_finite() && trust_radius_new > 0.0);
+                    saw_decision = true;
+                }
+            }
+        }
+        assert!(records.next().is_none());
+        assert!(expected_residual.is_none());
+        assert_eq!(sample_at, gmres_absolute.len());
+        assert_eq!(relative_pin, COUPLED_WELL_150K_GMRES_RELATIVE_BITS.len());
+        assert!(saw_residual && saw_gmres && saw_decision);
+        Ok(())
+    }
+
+    /// Decisions inside one corrector chain the radius that stays in force.
+    /// A carried rejection at 100 K used to publish the shrunk radius and
+    /// then restore the previous one, so the next decision started elsewhere.
+    #[test]
+    fn carried_rejection_chains_the_radius_left_in_force() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let x_ts = vec![0.0, 0.0];
+        let mut plain_well = CoupledWell::new(1.0);
+        let e_ts = plain_well.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (spectral::KB_DEFAULT * 100.0);
+        let carried = ColdOptions {
+            curvature: ColdCurvature::Carried,
+            ..ColdOptions::default()
+        };
+        let plain = cold_ln_kappa_with_options(&mut plain_well, &system, beta, carried)?;
+        let mut events = Vec::new();
+        let mut sink = |event: &SolverEvent| events.push(*event);
+        let mut traced_well = CoupledWell::new(1.0);
+        let traced = cold_ln_kappa_with_options(
+            &mut traced_well,
+            &system,
+            beta,
+            ColdOptions {
+                curvature: ColdCurvature::Carried,
+                trace: Some(&mut sink),
+                ..ColdOptions::default()
+            },
+        )?;
+        assert_eq!(plain.log_kappa.to_bits(), 0x40a0cd4038345d88);
+        assert_eq!(traced.log_kappa.to_bits(), 0x40a0cd4038345d88);
+        assert_eq!(plain.log_kappa.to_bits(), traced.log_kappa.to_bits());
+
+        let mut group: Vec<(u64, u64)> = Vec::new();
+        let mut open = false;
+        let mut restored = 0usize;
+        let check = |group: &[(u64, u64)]| {
+            for pair in group.windows(2) {
+                assert_eq!(pair[0].1, pair[1].0);
+            }
+        };
+        for event in &events {
+            match *event {
+                SolverEvent::NonlinearResidual { newton_step, .. } => {
+                    if newton_step == 0 && open {
+                        check(&group);
+                        group.clear();
+                    }
+                    open = true;
+                }
+                SolverEvent::TrustRegionDecision {
+                    accepted,
+                    trust_radius_old,
+                    trust_radius_new,
+                    ..
+                } => {
+                    let old_bits = trust_radius_old.to_bits();
+                    let new_bits = trust_radius_new.to_bits();
+                    if !accepted && old_bits == 0x4036766c71b0a437 && new_bits == old_bits {
+                        restored += 1;
+                    }
+                    group.push((old_bits, new_bits));
+                }
+                SolverEvent::GmresSweep { .. } => {}
+            }
+        }
+        check(&group);
+        assert_eq!(restored, 2);
+        assert!(open);
+        Ok(())
+    }
+
+    struct Tilt;
+
+    impl Pes for Tilt {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            let mut energy = vec![0.0; n_geom];
+            let mut gradient = vec![0.0; n_geom * n_dof];
+            for g in 0..n_geom {
+                let x = &xs[g * n_dof..(g + 1) * n_dof];
+                energy[g] = x[0];
+                gradient[g * n_dof] = 1.0;
+            }
+            crate::pes::PesDeriv {
+                energy,
+                gradient: (deriv >= 1).then_some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, _x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(vec![0.0; v.len()])
+        }
+    }
+
+    /// One carried arclength rejection starts at radius 1 and step 0.1.
+    /// The event reports that same radius, and the next decision starts there.
+    #[test]
+    fn one_carried_arclength_rejection_reports_the_starting_radius() -> Result<(), SiError> {
+        let masses = [1.0, 1.0];
+        let x_ts = [0.0, 0.0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let saddle = SaddleModes {
+            mode: vec![1.0, 0.0],
+            values: vec![-100.0, 100.0],
+            vectors: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+            products: 0,
+            enclosure: None,
+        };
+        let k_count = 3usize;
+        let n = k_count * masses.len();
+        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+        let coeff = vec![0.0; n];
+        let from = Point {
+            coeff: coeff.clone(),
+            k_count,
+            lam: 0.0,
+            map,
+            beta_exact: None,
+        };
+        let mut start = from.clone();
+        start.lam = 0.05;
+        let mut tangent_q = vec![0.0; n];
+        tangent_q[0] = 1.0;
+        let tangent = Tangent {
+            q: tangent_q,
+            lam: 0.0,
+        };
+        let mut pes = Tilt;
+        let mut events = Vec::new();
+        let mut sink = |event: &SolverEvent| events.push(*event);
+        let mut machine = Machine {
+            system: &system,
+            saddle: &saddle,
+            preconditioner: ColdPreconditioner::Saddle,
+            rotor: None,
+            pes: &mut pes,
+            counter: CallCounter::default(),
+            omega_b: 1.0,
+            newton_steps: 0,
+            border_guess: None,
+            newton: Vec::new(),
+            last_krylov: KrylovTrace::exact_zero(),
+            last_system_norm: 0.0,
+            last_krylov_solver: None,
+            solve_guess: None,
+            linear: Linear::default(),
+            principal_axes: false,
+            carry: true,
+            reference: NodalCurvature::at_saddle(&saddle, &x_ts, &masses, false),
+            stale: false,
+            shorten_overshoot: false,
+            trace: Some(&mut sink),
+        };
+        let mut radius = RtrRadius::new(1.0).with_radius(1.0);
+        let step_length = 0.1;
+        let outcome = machine.correct(
+            start,
+            CorrectParams {
+                constraint: Constraint::Arclength {
+                    from: &from,
+                    tangent: &tangent,
+                    h: step_length,
+                },
+                target: 1.0e-8,
+                radius: &mut radius,
+                step_length,
+                quadratic: None,
+                carried_diagnostic: None,
+                resume: false,
+                strict: false,
+            },
+        );
+        let decisions: Vec<SolverEvent> = events
+            .iter()
+            .copied()
+            .filter(|event| matches!(event, SolverEvent::TrustRegionDecision { .. }))
+            .collect();
+        assert!(
+            decisions.len() >= 2,
+            "a carried rejection needs a following decision, finished {}, events {events:?}",
+            outcome.is_ok()
+        );
+        let SolverEvent::TrustRegionDecision {
+            rho,
+            accepted,
+            trust_radius_old,
+            trust_radius_new,
+            ..
+        } = decisions[0]
+        else {
+            return Err(SiError::runtime("the first event was not a decision"));
+        };
+        let SolverEvent::TrustRegionDecision {
+            trust_radius_old: next_old,
+            ..
+        } = decisions[1]
+        else {
+            return Err(SiError::runtime("the second event was not a decision"));
+        };
+        assert!(!accepted);
+        assert!(rho < 0.1);
+        assert_eq!(trust_radius_old, 1.0);
+        assert_eq!(trust_radius_new, 1.0);
+        assert_eq!(next_old, 1.0);
+        assert_eq!(step_length, 0.1);
+        Ok(())
+    }
+
+    /// Independent ladder rungs forward the sink. Beta-recycled and
+    /// beta-tangent rungs leave it unused, on a fresh ladder and on resume.
+    #[test]
+    fn a_ladder_sink_follows_independent_rungs_only() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let x_ts = vec![0.0, 0.0];
+        let mut well = CoupledWell::new(1.0);
+        let e_ts = well.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let warm = 1.0 / (spectral::KB_DEFAULT * 150.0);
+        let cold = 1.0 / (spectral::KB_DEFAULT * 100.0);
+        let routes = [
+            ColdLadderRoute::Independent,
+            ColdLadderRoute::BetaRecycled,
+            ColdLadderRoute::BetaTangent,
+        ];
+        for route in routes {
+            let mut events = Vec::new();
+            let mut sink = |event: &SolverEvent| events.push(*event);
+            let mut pes = CoupledWell::new(1.0);
+            let rows = cold_ladder_with_options(
+                &mut pes,
+                &system,
+                &[warm],
+                route,
+                ColdOptions {
+                    trace: Some(&mut sink),
+                    ..ColdOptions::default()
+                },
+            );
+            assert!(
+                rows.iter().all(|row| row.is_ok()),
+                "{route:?} refused {rows:?}"
+            );
+            let emitted = events
+                .iter()
+                .any(|event| matches!(event, SolverEvent::NonlinearResidual { .. }));
+            assert_eq!(emitted, route == ColdLadderRoute::Independent, "{route:?}");
+        }
+
+        let digest = b"trace-ladder";
+        let mut seed_pes = CoupledWell::new(1.0);
+        let seed = cold_ln_kappa(&mut seed_pes, &system, warm)?;
+        for route in routes {
+            let path = std::env::temp_dir().join(format!(
+                "sicd-trace-{}-{}",
+                std::process::id(),
+                route as u8
+            ));
+            let bytes = sealed_prefix(
+                &system,
+                ColdOptions::default(),
+                route,
+                &[warm, cold],
+                &[Ok(seed.clone())],
+                digest,
+            )?;
+            fs::write(&path, &bytes).map_err(|err| SiError::runtime(format!("write: {err}")))?;
+            let mut events = Vec::new();
+            let mut sink = |event: &SolverEvent| events.push(*event);
+            let mut resumed_pes = CoupledWell::new(1.0);
+            let rows = cold_ladder_resume(
+                &mut resumed_pes,
+                &system,
+                ColdOptions {
+                    trace: Some(&mut sink),
+                    ..ColdOptions::default()
+                },
+                &[warm, cold],
+                route,
+                &path,
+                digest,
+            )?;
+            let _ = fs::remove_file(&path);
+            assert!(rows.iter().all(|row| row.is_ok()), "{route:?} {rows:?}");
+            let emitted = events
+                .iter()
+                .any(|event| matches!(event, SolverEvent::NonlinearResidual { .. }));
+            assert_eq!(emitted, route == ColdLadderRoute::Independent, "{route:?}");
         }
         Ok(())
     }
