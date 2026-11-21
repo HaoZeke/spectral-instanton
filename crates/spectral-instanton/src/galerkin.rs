@@ -8,6 +8,8 @@ use crate::linalg::{self, orthonormal_span};
 use crate::newton::{LinearResidual, NewtonIterate, StepMetric};
 use crate::pes::Pes;
 use crate::spectral::{self, PI};
+#[cfg(test)]
+use crate::trace::{SolverEvent, SolverTraceSink};
 
 pub const HALVING: f64 = 0.5;
 
@@ -922,6 +924,31 @@ impl KrylovTrace {
 pub(crate) struct MinresRun {
     pub outcome: MinresOutcome,
     pub trace: KrylovTrace,
+}
+
+#[cfg(test)]
+pub(crate) fn gmres_open_traced<F>(
+    matvec: F,
+    rhs: &[f64],
+    tol: f64,
+    newton_step: usize,
+    sink: &mut dyn SolverTraceSink,
+) -> Result<MinresRun, SiError>
+where
+    F: FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
+{
+    let rhs_norm = norm2(rhs);
+    gmres_open(matvec, rhs, tol, |iteration, residual| {
+        if rhs_norm > 0.0 {
+            sink.record(&SolverEvent::GmresSweep {
+                newton_step,
+                sweep: iteration - 1,
+                relative_residual: residual / rhs_norm,
+                absolute_residual: residual,
+                krylov_dimension: iteration,
+            });
+        }
+    })
 }
 
 /// Full GMRES with no restart (Saad and Schultz 1986): Arnoldi by two

@@ -57,6 +57,7 @@ use crate::pes::{Pes, Phase};
 use crate::sector_det::{self, SectorModes, SectorProblem};
 use crate::sector_dtn::{self, DtnDet, DtnModes, DtnProblem};
 use crate::spectral::{self, PI};
+use crate::trace::{SolverEvent, SolverTraceSink};
 
 mod checkpoint;
 mod jacobi;
@@ -298,8 +299,7 @@ pub enum ColdPreconditioner {
 }
 
 /// Controls for the cold instanton solve.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ColdOptions {
+pub struct ColdOptions<'trace> {
     /// Smallest requested chirped-cosine basis.
     ///
     /// The solver starts at the first native rung `3 * 2^j` not below this
@@ -334,6 +334,8 @@ pub struct ColdOptions {
     /// Which nodal curvature the Newton Jacobian, the Morse index and the
     /// determinant's frequency bound read.
     pub curvature: ColdCurvature,
+    /// Optional synchronous diagnostics. The default solver emits nothing.
+    pub trace: Option<&'trace mut dyn SolverTraceSink>,
 }
 
 /// How the fluctuation step reads the second variation of the orbit.
@@ -439,7 +441,7 @@ pub struct EstimatorOptions {
     pub fairgrieve_jepson: bool,
 }
 
-impl ColdOptions {
+impl ColdOptions<'_> {
     /// Enable the in-repo adaptation of Fairgrieve and Jepson's trivial-multiplier removal.
     pub fn with_fairgrieve_jepson(mut self, enabled: bool) -> Self {
         self.estimate.fairgrieve_jepson = enabled;
@@ -458,7 +460,7 @@ pub enum QuarterSymmetry {
     Auto,
 }
 
-impl Default for ColdOptions {
+impl Default for ColdOptions<'_> {
     fn default() -> Self {
         Self {
             minimum_cosines: 3,
@@ -470,6 +472,67 @@ impl Default for ColdOptions {
             estimate: EstimatorOptions::default(),
             principal_axes: false,
             curvature: ColdCurvature::Surface,
+            trace: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for ColdOptions<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ColdOptions")
+            .field("minimum_cosines", &self.minimum_cosines)
+            .field("grid_map", &self.grid_map)
+            .field("slope_rung", &self.slope_rung)
+            .field("determinant", &self.determinant)
+            .field("certify", &self.certify)
+            .field("fluctuation", &self.fluctuation)
+            .field("estimate", &self.estimate)
+            .field("principal_axes", &self.principal_axes)
+            .field("curvature", &self.curvature)
+            .field(
+                "trace",
+                &self.trace.as_ref().map(|_| "<sink>").unwrap_or("absent"),
+            )
+            .finish()
+    }
+}
+
+impl<'trace> ColdOptions<'trace> {
+    pub(crate) fn same_controls(&self, other: &Self) -> bool {
+        self.minimum_cosines == other.minimum_cosines
+            && self.grid_map == other.grid_map
+            && self.slope_rung == other.slope_rung
+            && self.determinant == other.determinant
+            && self.certify == other.certify
+            && self.fluctuation == other.fluctuation
+            && self.estimate == other.estimate
+            && self.principal_axes == other.principal_axes
+            && self.curvature == other.curvature
+    }
+
+    pub(crate) fn reborrow<'a>(&'a mut self, forward_trace: bool) -> ColdOptions<'a> {
+        ColdOptions {
+            minimum_cosines: self.minimum_cosines,
+            grid_map: self.grid_map,
+            slope_rung: self.slope_rung,
+            determinant: self.determinant,
+            certify: self.certify,
+            fluctuation: self.fluctuation,
+            estimate: self.estimate,
+            principal_axes: self.principal_axes,
+            curvature: self.curvature,
+            trace: if forward_trace {
+                match self.trace.as_mut() {
+                    Some(sink) => {
+                        let sink: &mut dyn SolverTraceSink = &mut **sink;
+                        Some(sink)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            },
         }
     }
 }
@@ -2193,7 +2256,7 @@ struct Local {
     symmetry: Option<crate::rigid::RigidSymmetry>,
 }
 
-struct Machine<'s, 'l, P> {
+struct Machine<'s, 'l, 't, P> {
     system: &'s ColdSystem<'s>,
     saddle: &'s SaddleModes,
     preconditioner: ColdPreconditioner,
@@ -2233,6 +2296,7 @@ struct Machine<'s, 'l, P> {
     /// positive. The asymptotic ladder sets this for a stage that at most
     /// doubles β. Other solves reject that step.
     shorten_overshoot: bool,
+    trace: Option<&'t mut dyn SolverTraceSink>,
 }
 
 /// The bordered solver controls and where the run is in them.
@@ -2518,7 +2582,31 @@ enum Outcome {
     Rejected,
 }
 
-impl<'s, 'l, P: Pes> Machine<'s, 'l, P> {
+fn trust_region_event(
+    newton_step: usize,
+    actual_reduction: f64,
+    predicted_reduction: f64,
+    accepted: bool,
+    trust_radius_old: f64,
+    trust_radius_new: f64,
+) -> SolverEvent {
+    let rho = if predicted_reduction > 0.0 {
+        actual_reduction / predicted_reduction
+    } else {
+        f64::NEG_INFINITY
+    };
+    SolverEvent::TrustRegionDecision {
+        newton_step,
+        rho,
+        actual_reduction,
+        predicted_reduction,
+        accepted,
+        trust_radius_old,
+        trust_radius_new,
+    }
+}
+
+impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     fn d(&self) -> usize {
         self.system.masses.len()
     }
@@ -2995,12 +3083,28 @@ impl<'s, 'l, P: Pes> Machine<'s, 'l, P> {
                     None,
                 )
             } else if plain {
+                let mut sink = self.trace.take();
                 let run = galerkin::gmres_open(
                     &mut product,
                     &residual,
                     rel * bnorm / rnorm,
-                    |iteration, value| observe(iteration, value, false),
-                )?;
+                    |iteration, value| {
+                        observe(iteration, value, false);
+                        if let Some(sink) = sink.as_mut() {
+                            if rnorm > 0.0 {
+                                sink.record(&SolverEvent::GmresSweep {
+                                    newton_step: step,
+                                    sweep: iteration - 1,
+                                    relative_residual: value / rnorm,
+                                    absolute_residual: value,
+                                    krylov_dimension: iteration,
+                                });
+                            }
+                        }
+                    },
+                );
+                self.trace = sink;
+                let run = run?;
                 (run.outcome, run.trace, Some(KrylovSolver::Gmres))
             } else {
                 let inverse = match self.linear.solver.preconditioner.as_mut() {
@@ -3363,6 +3467,13 @@ impl<'s, 'l, P: Pes> Machine<'s, 'l, P> {
         loop {
             self.refresh(&mut local)?;
             let g = inf_norm(&local.rq)?;
+            if let Some(sink) = self.trace.as_deref_mut() {
+                sink.record(&SolverEvent::NonlinearResidual {
+                    newton_step: iteration,
+                    residual_norm: g,
+                    tolerance: target,
+                });
+            }
             if g == 0.0 {
                 match &constraint {
                     Constraint::Fixed => {
@@ -3537,6 +3648,16 @@ impl<'s, 'l, P: Pes> Machine<'s, 'l, P> {
                         if g <= target {
                             self.classify_fixed_index(&point, &local)?;
                         }
+                        if let Some(sink) = self.trace.as_deref_mut() {
+                            sink.record(&trust_region_event(
+                                iteration,
+                                actual,
+                                certified,
+                                false,
+                                trust_radius,
+                                radius.radius,
+                            ));
+                        }
                         return Err(SiError::runtime(format!(
                             "fixed-beta Newton did not decrease the merit: actual {actual:.3e}, certified {certified:.3e}, residual {g:.3e} -> {g1:.3e}, target {target:.3e}, contraction {diagnostic:?}"
                         )));
@@ -3554,6 +3675,23 @@ impl<'s, 'l, P: Pes> Machine<'s, 'l, P> {
                 }
                 ok
             };
+            // A carried arclength rejection puts the radius back. The event
+            // reports the radius left in force, which the next decision reads.
+            let reported_radius = if !accepted && carried {
+                radius_before.radius
+            } else {
+                radius.radius
+            };
+            if let Some(sink) = self.trace.as_deref_mut() {
+                sink.record(&trust_region_event(
+                    iteration,
+                    actual,
+                    certified,
+                    accepted,
+                    trust_radius,
+                    reported_radius,
+                ));
+            }
             let linear_residual = match (&constraint, linear_trace.estimated) {
                 (Constraint::Fixed, true) => LinearResidual::MinresEstimate,
                 (Constraint::Fixed, false) => LinearResidual::True,
@@ -5073,7 +5211,7 @@ pub fn cold_ln_kappa_with_options<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    options: ColdOptions,
+    options: ColdOptions<'_>,
 ) -> Result<ColdRate, SiError> {
     cold_ln_kappa_with_orbit(pes, system, beta, options, |_, _, _| Ok(()))
 }
@@ -5083,14 +5221,14 @@ pub fn cold_ln_kappa_with_orbit<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    options: ColdOptions,
+    mut options: ColdOptions<'_>,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     observed_rate(
         pes,
         system,
         beta,
-        options,
+        &mut options,
         RateControls {
             sector_options: sector_det::SectorOptions::default(),
             symmetry: QuarterSymmetry::HalfPeriod,
@@ -5176,7 +5314,7 @@ pub fn cold_ln_kappa_with_sector_options<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    options: ColdOptions,
+    mut options: ColdOptions<'_>,
     sector_options: sector_det::SectorOptions,
     symmetry: QuarterSymmetry,
 ) -> Result<ColdRate, SiError> {
@@ -5184,7 +5322,7 @@ pub fn cold_ln_kappa_with_sector_options<P: Pes>(
         pes,
         system,
         beta,
-        options,
+        &mut options,
         RateControls {
             sector_options,
             symmetry,
@@ -5202,14 +5340,14 @@ pub fn cold_ln_kappa_with_preconditioner<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    options: ColdOptions,
+    mut options: ColdOptions<'_>,
     preconditioner: ColdPreconditioner,
 ) -> Result<ColdRate, SiError> {
     observed_rate(
         pes,
         system,
         beta,
-        options,
+        &mut options,
         RateControls {
             sector_options: sector_det::SectorOptions::default(),
             symmetry: QuarterSymmetry::HalfPeriod,
@@ -5232,7 +5370,7 @@ fn observed_rate<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    options: ColdOptions,
+    options: &mut ColdOptions<'_>,
     controls: RateControls<'_>,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
@@ -5269,7 +5407,8 @@ fn observed_rate<P: Pes>(
             "the chirp log-domain determinant requires half-period symmetry and default sector options",
         ));
     }
-    let orbit = match options.curvature {
+    let curvature = options.curvature;
+    let orbit = match curvature {
         ColdCurvature::Surface => cold_orbit_with_linear(
             pes,
             system,
@@ -5319,15 +5458,12 @@ fn observed_rate<P: Pes>(
             match attempt {
                 Ok(orbit) => orbit,
                 Err(refused) => {
-                    let surface = ColdOptions {
-                        curvature: ColdCurvature::Surface,
-                        ..options
-                    };
+                    options.curvature = ColdCurvature::Surface;
                     let mut rate = observed_rate(
                         pes,
                         system,
                         beta,
-                        surface,
+                        options,
                         RateControls {
                             sector_options,
                             symmetry,
@@ -5388,14 +5524,14 @@ pub fn cold_ln_kappa_with_solver<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    options: ColdOptions,
+    mut options: ColdOptions<'_>,
     solver: BorderedSolver<'_>,
 ) -> Result<ColdRate, SiError> {
     observed_rate(
         pes,
         system,
         beta,
-        options,
+        &mut options,
         RateControls {
             sector_options: sector_det::SectorOptions::default(),
             symmetry: QuarterSymmetry::HalfPeriod,
@@ -5418,7 +5554,7 @@ pub fn cold_ln_kappa_with_observer<P, O>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    options: ColdOptions,
+    options: ColdOptions<'_>,
     observer: &mut O,
 ) -> Result<ColdRate, SiError>
 where
@@ -5461,7 +5597,7 @@ pub fn cold_ln_kappa_with_symmetry<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    options: ColdOptions,
+    options: ColdOptions<'_>,
     symmetry: QuarterSymmetry,
 ) -> Result<ColdRate, SiError> {
     cold_ln_kappa_with_sector_options(
@@ -5553,6 +5689,10 @@ pub fn cold_ln_kappa_step_pair<P: HessianStepPair>(
 ) -> Result<StepPairRate, SiError> {
     let options = ColdOptions::default();
     let strict = options.certify.strict;
+    let principal_axes = options.principal_axes;
+    let determinant = options.determinant;
+    let fluctuation = options.fluctuation;
+    let curvature = options.curvature;
     let tol = if strict {
         crate::hill::action_tolerance()
     } else {
@@ -5567,12 +5707,12 @@ pub fn cold_ln_kappa_step_pair<P: HessianStepPair>(
                 beta,
                 tol,
                 strict,
-                principal_axes: options.principal_axes,
+                principal_axes,
                 sector_options: sector_det::SectorOptions::default(),
                 symmetry: QuarterSymmetry::HalfPeriod,
-                determinant: options.determinant,
-                fluctuation: options.fluctuation,
-                curvature: options.curvature,
+                determinant,
+                fluctuation,
+                curvature,
                 flow_gate: false,
             },
         )
@@ -5636,7 +5776,7 @@ pub fn cold_ladder_with_options<P: Pes>(
     system: &ColdSystem<'_>,
     betas: &[f64],
     route: ColdLadderRoute,
-    options: ColdOptions,
+    options: ColdOptions<'_>,
 ) -> Vec<Result<ColdRate, SiError>> {
     match drive_ladder(pes, system, betas, route, None, options) {
         Ok(rows) => rows,
@@ -5752,7 +5892,7 @@ fn cold_ln_kappa_seeded<P: Pes>(
     beta: f64,
     seed: &ColdRate,
     seed_beta: f64,
-    options: ColdOptions,
+    options: ColdOptions<'_>,
 ) -> Result<ColdRate, SiError> {
     let map = ChirpMap::new(seed.theta_star, seed.sigma)?;
     correct_seeded_rate(
@@ -5809,7 +5949,7 @@ pub fn cold_ln_kappa_from_uniform<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    options: ColdOptions,
+    options: ColdOptions<'_>,
     uniform: &[f64],
     seed_k: usize,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
@@ -5823,7 +5963,7 @@ pub fn cold_ln_kappa_from_uniform_on_map<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    options: ColdOptions,
+    options: ColdOptions<'_>,
     uniform: &[f64],
     seed_k: usize,
     prescribed: Option<ChirpMap>,
@@ -5904,7 +6044,7 @@ pub fn cold_ln_kappa_from_uniform_with_seed_beta<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    options: ColdOptions,
+    options: ColdOptions<'_>,
     seed: UniformSeed<'_>,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
@@ -5985,7 +6125,7 @@ const SEEDED_RETRIES: usize = 8;
 /// with the smaller radius.
 #[allow(clippy::too_many_arguments)]
 fn seeded_correct<P: Pes>(
-    machine: &mut Machine<'_, '_, P>,
+    machine: &mut Machine<'_, '_, '_, P>,
     point: &Point,
     target: f64,
     radius: &mut RtrRadius,
@@ -6048,7 +6188,7 @@ pub fn cold_orbit_from_uniform<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     seed_beta: f64,
-    options: ColdOptions,
+    options: ColdOptions<'_>,
     uniform: &[f64],
     seed_k: usize,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
@@ -6228,6 +6368,7 @@ fn correct_seeded_orbit<P: Pes>(
         reference: None,
         stale: false,
         shorten_overshoot: false,
+        trace: None,
     };
     let mut point = Point {
         coeff: coeff.to_vec(),
@@ -7655,6 +7796,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         reference: None,
         stale: false,
         shorten_overshoot: false,
+        trace: None,
     };
     let mut point = Point {
         coeff: seed.coeff.clone(),
@@ -7900,7 +8042,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
     beta: f64,
     seed: &ColdRate,
     seed_beta: f64,
-    options: ColdOptions,
+    options: ColdOptions<'_>,
 ) -> Result<ColdRate, SiError> {
     let d = system.masses.len();
     if system.x_ts.len() != d || d == 0 {
@@ -7981,6 +8123,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
             reference: None,
             stale: false,
             shorten_overshoot: false,
+            trace: None,
         };
         let map = ChirpMap::new(seed.theta_star, seed.sigma)?;
         let mut point = Point {
@@ -8299,7 +8442,7 @@ enum MarchEnd {
 /// is retaken in shorter rungs on the `cold_budget_half` bar that the fast
 /// path and `finish` share; it is not an error.
 fn tangent_fallback_march<P: Pes>(
-    machine: &mut Machine<'_, '_, P>,
+    machine: &mut Machine<'_, '_, '_, P>,
     seed_point: Point,
     unit: Tangent,
     lam_target: f64,
@@ -8320,7 +8463,7 @@ fn tangent_fallback_march<P: Pes>(
 /// This is the cold continuation. A rejected beta-tangent step uses the same
 /// loop, starting from the certified orbit rather than the crossover.
 fn march<P: Pes>(
-    machine: &mut Machine<'_, '_, P>,
+    machine: &mut Machine<'_, '_, '_, P>,
     point: Point,
     tangent: Tangent,
     radius: RtrRadius,
@@ -8431,7 +8574,7 @@ fn residual_rung_holds(shift: f64, target: f64, slope_raise: bool) -> bool {
 }
 
 fn march_to<P: Pes>(
-    machine: &mut Machine<'_, '_, P>,
+    machine: &mut Machine<'_, '_, '_, P>,
     mut point: Point,
     mut tangent: Tangent,
     mut radius: RtrRadius,
@@ -8851,7 +8994,7 @@ fn crossover<P: Pes>(pes: &mut P, system: &ColdSystem<'_>) -> Result<Crossover, 
 
 /// The saddle at `β_c` and the pitchfork tangent `cos θ ⊗ mode`.
 fn crossover_start<P: Pes>(
-    machine: &Machine<'_, '_, P>,
+    machine: &Machine<'_, '_, '_, P>,
     unstable: &[f64],
     lam_c: f64,
     k0: usize,
@@ -8896,14 +9039,14 @@ pub(crate) fn cold_orbit<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    options: ColdOptions,
+    mut options: ColdOptions<'_>,
     preconditioner: ColdPreconditioner,
 ) -> Result<ColdOrbit, SiError> {
     cold_orbit_with_linear(
         pes,
         system,
         beta,
-        options,
+        &mut options,
         preconditioner,
         Linear::default(),
     )
@@ -8914,7 +9057,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    options: ColdOptions,
+    options: &mut ColdOptions<'_>,
     preconditioner: ColdPreconditioner,
     mut linear: Linear<'s>,
 ) -> Result<ColdOrbit, Box<RefusedOrbit<'s>>> {
@@ -8965,6 +9108,11 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         return Err(refuse(error, linear));
     }
     pes.set_phase(Phase::Orbit);
+    let principal_axes = options.principal_axes;
+    let curvature = options.curvature;
+    let grid_map = options.grid_map;
+    let slope_rung = options.slope_rung;
+    let strict = options.certify.strict;
     let (
         point,
         local,
@@ -8996,9 +9144,9 @@ fn cold_orbit_with_linear<'s, P: Pes>(
             last_krylov_solver: None,
             solve_guess: None,
             linear,
-            principal_axes: options.principal_axes,
-            carry: options.curvature == ColdCurvature::Carried,
-            reference: match options.curvature {
+            principal_axes,
+            carry: curvature == ColdCurvature::Carried,
+            reference: match curvature {
                 ColdCurvature::Carried => {
                     NodalCurvature::at_saddle(&saddle, system.x_ts, system.masses, system.molecule)
                 }
@@ -9006,6 +9154,13 @@ fn cold_orbit_with_linear<'s, P: Pes>(
             },
             stale: false,
             shorten_overshoot: false,
+            trace: match options.trace.as_mut() {
+                Some(sink) => {
+                    let sink: &mut dyn SolverTraceSink = &mut **sink;
+                    Some(sink)
+                }
+                None => None,
+            },
         };
         let (point, tangent) = match crossover_start(&machine, &saddle.vectors[at], lam_c, k0) {
             Ok(start) => start,
@@ -9022,9 +9177,9 @@ fn cold_orbit_with_linear<'s, P: Pes>(
             quadratic,
             MarchPlan::fixed(FixedBeta {
                 lam_target,
-                grid_map: options.grid_map,
-                slope_rung: options.slope_rung,
-                strict: options.certify.strict,
+                grid_map,
+                slope_rung,
+                strict,
             }),
         ) {
             Ok(marched) => marched,
@@ -10781,7 +10936,7 @@ pub struct LadderCheckpoint<'a> {
     /// Bytes that name the surface. Resume refuses a different digest.
     pub model_digest: &'a [u8],
     /// Options the stations were solved with. Resume refuses a different pair.
-    pub options: ColdOptions,
+    pub options: ColdOptions<'a>,
 }
 
 /// [`cold_ladder`] with a checkpoint after every station.
@@ -10808,8 +10963,14 @@ pub fn cold_ladder_checkpoint<P: Pes>(
     if let Some(path) = checkpoint.snapshot_path {
         checkpoint_path_ready(path)?;
     }
-    let options = checkpoint.options;
-    drive_ladder(pes, system, betas, route, Some(checkpoint), options)
+    drive_ladder(
+        pes,
+        system,
+        betas,
+        route,
+        Some(checkpoint),
+        ColdOptions::default(),
+    )
 }
 
 /// Continue a checkpointed ladder.
@@ -10821,7 +10982,7 @@ pub fn cold_ladder_checkpoint<P: Pes>(
 pub fn cold_ladder_resume<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
-    options: ColdOptions,
+    mut options: ColdOptions<'_>,
     betas: &[f64],
     route: ColdLadderRoute,
     path: &Path,
@@ -10830,7 +10991,7 @@ pub fn cold_ladder_resume<P: Pes>(
     checkpoint_path_ready(path)?;
     let bytes = fs::read(path)
         .map_err(|err| SiError::runtime(format!("read {}: {err}", path.display())))?;
-    let saved = decode_ladder(&bytes, model_digest, system, options, route, betas)?;
+    let saved = decode_ladder(&bytes, model_digest, system, &options, route, betas)?;
     let done = saved.len();
     let mut out = Vec::with_capacity(betas.len());
     let mut previous: Option<(ColdRate, f64)> = None;
@@ -10848,13 +11009,20 @@ pub fn cold_ladder_resume<P: Pes>(
             for _ in done..betas.len() {
                 out.push(Err(error.clone()));
             }
-            let payload = encode_ladder(model_digest, system, options, route, betas, &out)?;
+            let payload = encode_ladder(model_digest, system, &options, route, betas, &out)?;
             replace_file(path, &seal(&payload))?;
             return Ok(out);
         }
     }
     for &beta in betas.iter().skip(done) {
-        let row = solve_rung(pes, system, beta, route, previous.as_ref(), options);
+        let row = solve_rung(
+            pes,
+            system,
+            beta,
+            route,
+            previous.as_ref(),
+            options.reborrow(!carries_seed(route)),
+        );
         if route == ColdLadderRoute::BetaRecycled || route == ColdLadderRoute::BetaTangent {
             match &row {
                 Ok(rate) => previous = Some((rate.clone(), beta)),
@@ -10862,7 +11030,7 @@ pub fn cold_ladder_resume<P: Pes>(
             }
         }
         out.push(row);
-        let payload = encode_ladder(model_digest, system, options, route, betas, &out)?;
+        let payload = encode_ladder(model_digest, system, &options, route, betas, &out)?;
         replace_file(path, &seal(&payload))?;
         let written = u64::try_from(out.len())
             .map_err(|_| SiError::runtime("the ladder station count overflowed"))?;
@@ -10877,7 +11045,7 @@ fn solve_rung<P: Pes>(
     beta: f64,
     route: ColdLadderRoute,
     previous: Option<&(ColdRate, f64)>,
-    options: ColdOptions,
+    options: ColdOptions<'_>,
 ) -> Result<ColdRate, SiError> {
     match (route, previous) {
         (ColdLadderRoute::BetaRecycled, Some((rate, previous_beta))) => {
@@ -10901,7 +11069,7 @@ fn drive_ladder<P: Pes>(
     betas: &[f64],
     route: ColdLadderRoute,
     checkpoint: Option<LadderCheckpoint<'_>>,
-    caller_options: ColdOptions,
+    mut caller_options: ColdOptions<'_>,
 ) -> Result<Vec<Result<ColdRate, SiError>>, SiError> {
     if let Some(checkpoint) = &checkpoint {
         snapshot_request(
@@ -10917,7 +11085,7 @@ fn drive_ladder<P: Pes>(
                 let payload = encode_ladder(
                     checkpoint.model_digest,
                     system,
-                    checkpoint.options,
+                    &checkpoint.options,
                     route,
                     betas,
                     &rows,
@@ -10936,7 +11104,7 @@ fn drive_ladder<P: Pes>(
                     let snap_payload = encode_ladder(
                         checkpoint.model_digest,
                         system,
-                        checkpoint.options,
+                        &checkpoint.options,
                         route,
                         &betas[..count],
                         &rows[..count],
@@ -10947,14 +11115,46 @@ fn drive_ladder<P: Pes>(
             return Ok(rows);
         }
     }
-    let options = match &checkpoint {
-        Some(checkpoint) => checkpoint.options,
-        None => caller_options,
-    };
+    match checkpoint {
+        Some(mut checkpoint) => {
+            let path = checkpoint.path;
+            let snapshot_path = checkpoint.snapshot_path;
+            let snapshot_at = checkpoint.snapshot_at;
+            let digest = checkpoint.model_digest;
+            drive_stations(
+                pes,
+                system,
+                betas,
+                route,
+                &mut checkpoint.options,
+                Some((path, snapshot_path, snapshot_at, digest)),
+            )
+        }
+        None => drive_stations(pes, system, betas, route, &mut caller_options, None),
+    }
+}
+
+type StationCheckpoint<'a> = Option<(&'a Path, Option<&'a Path>, Option<u64>, &'a [u8])>;
+
+fn drive_stations<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    betas: &[f64],
+    route: ColdLadderRoute,
+    options: &mut ColdOptions<'_>,
+    checkpoint: StationCheckpoint<'_>,
+) -> Result<Vec<Result<ColdRate, SiError>>, SiError> {
     let mut previous: Option<(ColdRate, f64)> = None;
     let mut rows = Vec::with_capacity(betas.len());
     for (station, &beta) in betas.iter().enumerate() {
-        let row = solve_rung(pes, system, beta, route, previous.as_ref(), options);
+        let row = solve_rung(
+            pes,
+            system,
+            beta,
+            route,
+            previous.as_ref(),
+            options.reborrow(!carries_seed(route)),
+        );
         if carries_seed(route) {
             match &row {
                 Ok(rate) => previous = Some((rate.clone(), beta)),
@@ -10962,23 +11162,16 @@ fn drive_ladder<P: Pes>(
             }
         }
         rows.push(row);
-        if let Some(checkpoint) = &checkpoint {
-            let payload = encode_ladder(
-                checkpoint.model_digest,
-                system,
-                options,
-                route,
-                betas,
-                &rows,
-            )?;
+        if let Some((path, snapshot_path, snapshot_at, digest)) = checkpoint {
+            let payload = encode_ladder(digest, system, options, route, betas, &rows)?;
             let bytes = seal(&payload);
-            replace_file(checkpoint.path, &bytes)?;
+            replace_file(path, &bytes)?;
             let written = u64::try_from(station)
                 .ok()
                 .and_then(|station| station.checked_add(1))
                 .ok_or_else(|| SiError::runtime("the ladder station count overflowed"))?;
-            if checkpoint.snapshot_at == Some(written) {
-                let snap = match checkpoint.snapshot_path {
+            if snapshot_at == Some(written) {
+                let snap = match snapshot_path {
                     Some(snap) => snap,
                     None => {
                         return Err(SiError::value("a snapshot step needs a path"));
@@ -15075,7 +15268,7 @@ fn curvature_from_tag(tag: u8) -> Result<ColdCurvature, SiError> {
 fn encode_ladder(
     digest: &[u8],
     system: &ColdSystem<'_>,
-    options: ColdOptions,
+    options: &ColdOptions<'_>,
     route: ColdLadderRoute,
     betas: &[f64],
     rows: &[Result<ColdRate, SiError>],
@@ -15131,7 +15324,7 @@ fn decode_ladder(
     bytes: &[u8],
     digest: &[u8],
     system: &ColdSystem<'_>,
-    options: ColdOptions,
+    options: &ColdOptions<'_>,
     route: ColdLadderRoute,
     betas: &[f64],
 ) -> Result<Vec<Result<ColdRate, SiError>>, SiError> {
@@ -15206,13 +15399,14 @@ fn decode_ladder(
         estimate: EstimatorOptions { fairgrieve_jepson },
         principal_axes,
         curvature,
+        trace: None,
     };
     if !same_bits(&stored_masses, system.masses)
         || !same_bits(&stored_x, system.x_ts)
         || stored_e.to_bits() != system.e_ts.to_bits()
         || stored_molecule != system.molecule
         || stored_periodic != system.periodic
-        || stored_options != options
+        || !stored_options.same_controls(options)
     {
         return Err(SiError::checkpoint(CheckpointRefusal::System));
     }
@@ -15361,7 +15555,7 @@ mod tests {
         let sealed = seal(&encode_ladder(
             b"model",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
             &rows,
@@ -15370,7 +15564,7 @@ mod tests {
             &sealed,
             b"model",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
         )?;
@@ -16571,7 +16765,7 @@ mod tests {
         let sealed = seal(&encode_ladder(
             b"labels",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
             &rows,
@@ -16580,7 +16774,7 @@ mod tests {
             &sealed,
             b"labels",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
         )?;
@@ -16635,7 +16829,7 @@ mod tests {
         let sealed = seal(&encode_ladder(
             b"flow",
             &system,
-            gated,
+            &gated,
             ColdLadderRoute::Independent,
             &betas,
             &[Ok(rate)],
@@ -16650,7 +16844,7 @@ mod tests {
             &sealed,
             b"flow",
             &system,
-            gated,
+            &gated,
             ColdLadderRoute::Independent,
             &betas,
         )?;
@@ -16669,7 +16863,7 @@ mod tests {
             &sealed,
             b"flow",
             &system,
-            ColdOptions::default(),
+            &ColdOptions::default(),
             ColdLadderRoute::Independent,
             &betas,
         ) {
@@ -16825,7 +17019,7 @@ mod tests {
         let sealed = seal(&encode_ladder(
             b"vanishing",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
             &[Err(err)],
@@ -16834,7 +17028,7 @@ mod tests {
             &sealed,
             b"vanishing",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
         )?;
@@ -16940,7 +17134,7 @@ mod tests {
         let sealed = seal(&encode_ladder(
             b"model",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
             &[Ok(rate)],
@@ -16949,7 +17143,7 @@ mod tests {
             &sealed,
             b"model",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
         )?;
@@ -16976,7 +17170,7 @@ mod tests {
         let mut payload = encode_ladder(
             b"model",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
             &[Ok(blank_rate())],
@@ -17048,7 +17242,7 @@ mod tests {
             sealed,
             b"model",
             &system,
-            ColdOptions::default(),
+            &ColdOptions::default(),
             ColdLadderRoute::Independent,
             &[1.0],
         ) {
@@ -17131,7 +17325,7 @@ mod tests {
         let sealed = seal(&encode_ladder(
             b"",
             &system,
-            options,
+            &options,
             route,
             &betas,
             &[Ok(rate)],
@@ -17209,7 +17403,7 @@ mod tests {
         let sealed = seal(&encode_ladder(
             b"det",
             &system,
-            chirp,
+            &chirp,
             ColdLadderRoute::Independent,
             &betas,
             &rows,
@@ -17297,7 +17491,7 @@ mod tests {
             &sealed,
             b"v4",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
         )?;
@@ -17317,7 +17511,7 @@ mod tests {
             &sealed,
             b"v4",
             &system,
-            chirp,
+            &chirp,
             ColdLadderRoute::Independent,
             &betas,
         ) {
@@ -17351,7 +17545,7 @@ mod tests {
         let sealed = seal(&encode_ladder(
             b"route",
             &system,
-            dtn,
+            &dtn,
             ColdLadderRoute::Independent,
             &betas,
             &rows,
@@ -17366,7 +17560,7 @@ mod tests {
             &sealed,
             b"route",
             &system,
-            dtn,
+            &dtn,
             ColdLadderRoute::Independent,
             &betas,
         )?;
@@ -17377,7 +17571,7 @@ mod tests {
             &sealed,
             b"route",
             &system,
-            shooting,
+            &shooting,
             ColdLadderRoute::Independent,
             &betas,
         ) {
@@ -17423,7 +17617,7 @@ mod tests {
             &v5,
             b"v5",
             &system,
-            shooting,
+            &shooting,
             ColdLadderRoute::Independent,
             &betas,
         )?;
@@ -17436,7 +17630,7 @@ mod tests {
             &v5,
             b"v5",
             &system,
-            dtn,
+            &dtn,
             ColdLadderRoute::Independent,
             &betas,
         ) {
@@ -17474,7 +17668,7 @@ mod tests {
         let sealed = seal(&encode_ladder(
             b"cell",
             &cell,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
             &rows,
@@ -17489,7 +17683,7 @@ mod tests {
             &sealed,
             b"cell",
             &cell,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
         )?;
@@ -17502,7 +17696,7 @@ mod tests {
             &sealed,
             b"cell",
             &free,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
         ) {
@@ -17549,7 +17743,7 @@ mod tests {
             &v6,
             b"v6",
             &free,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
         )?;
@@ -17562,7 +17756,7 @@ mod tests {
             &v6,
             b"v6",
             &cell,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
         ) {
@@ -17605,7 +17799,7 @@ mod tests {
         let sealed = seal(&encode_ladder(
             b"carried",
             &system,
-            carried,
+            &carried,
             ColdLadderRoute::Independent,
             &betas,
             &rows,
@@ -17620,7 +17814,7 @@ mod tests {
             &sealed,
             b"carried",
             &system,
-            carried,
+            &carried,
             ColdLadderRoute::Independent,
             &betas,
         )?;
@@ -17633,7 +17827,7 @@ mod tests {
             &sealed,
             b"carried",
             &system,
-            ColdOptions::default(),
+            &ColdOptions::default(),
             ColdLadderRoute::Independent,
             &betas,
         ) {
@@ -17695,7 +17889,7 @@ mod tests {
             &v7,
             b"v7",
             &system,
-            surface,
+            &surface,
             ColdLadderRoute::Independent,
             &betas,
         )?;
@@ -17720,7 +17914,7 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions::default();
+        let mut options = ColdOptions::default();
         let betas = [2.0, 2.0];
         let path = std::env::temp_dir().join(format!("sicd-stale-{}", std::process::id()));
         fs::write(&path, b"stale-checkpoint-bytes")
@@ -17736,7 +17930,7 @@ mod tests {
                 snapshot_path: None,
                 snapshot_at: None,
                 model_digest: b"stale",
-                options,
+                options: options.reborrow(false),
             },
         )?;
         if rows.len() != betas.len()
@@ -17763,7 +17957,7 @@ mod tests {
             &stored_bytes,
             b"stale",
             &system,
-            options,
+            &options,
             ColdLadderRoute::BetaTangent,
             &betas,
         )?;
@@ -17787,7 +17981,7 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions::default();
+        let mut options = ColdOptions::default();
         let betas = [2.0, 2.0];
         let path = std::env::temp_dir().join(format!("sicd-snap-{}", std::process::id()));
         let snap = std::env::temp_dir().join(format!("sicd-snap-copy-{}", std::process::id()));
@@ -17804,7 +17998,7 @@ mod tests {
                 snapshot_path: Some(&snap),
                 snapshot_at: Some(betas.len() as u64),
                 model_digest: b"snap",
-                options,
+                options: options.reborrow(false),
             },
         )?;
         let stored = fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?;
@@ -17819,7 +18013,7 @@ mod tests {
             &copied,
             b"snap",
             &system,
-            options,
+            &options,
             ColdLadderRoute::BetaTangent,
             &betas,
         )?;
@@ -17845,7 +18039,7 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions::default();
+        let mut options = ColdOptions::default();
         let betas = [2.0, 2.0, 3.0];
         let path = std::env::temp_dir().join(format!("sicd-early-{}", std::process::id()));
         let snap = std::env::temp_dir().join(format!("sicd-early-snap-{}", std::process::id()));
@@ -17862,7 +18056,7 @@ mod tests {
                 snapshot_path: Some(&snap),
                 snapshot_at: Some(1),
                 model_digest: b"early",
-                options,
+                options: options.reborrow(false),
             },
         )?;
         if rows.len() != 3 {
@@ -17876,7 +18070,7 @@ mod tests {
             &copied,
             b"early",
             &system,
-            options,
+            &options,
             ColdLadderRoute::BetaTangent,
             &betas[..1],
         )?;
@@ -17953,7 +18147,7 @@ mod tests {
         let sealed = seal(&encode_ladder(
             b"fields",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
             &rows,
@@ -17995,7 +18189,7 @@ mod tests {
                 &sealed,
                 b"fields",
                 system,
-                options,
+                &options,
                 ColdLadderRoute::Independent,
                 &betas,
             ) {
@@ -18497,7 +18691,7 @@ mod tests {
         let sealed = seal(&encode_ladder(
             b"strict",
             &system,
-            strict,
+            &strict,
             ColdLadderRoute::Independent,
             &betas,
             &rows,
@@ -18506,7 +18700,7 @@ mod tests {
             &sealed,
             b"strict",
             &system,
-            strict,
+            &strict,
             ColdLadderRoute::Independent,
             &betas,
         )?;
@@ -18519,7 +18713,7 @@ mod tests {
             &sealed,
             b"strict",
             &system,
-            ColdOptions::default(),
+            &ColdOptions::default(),
             ColdLadderRoute::Independent,
             &betas,
         ) {
@@ -18577,14 +18771,14 @@ mod tests {
 
     fn sealed_prefix(
         system: &ColdSystem<'_>,
-        options: ColdOptions,
+        options: ColdOptions<'_>,
         route: ColdLadderRoute,
         betas: &[f64],
         rows: &[Result<ColdRate, SiError>],
         digest: &[u8],
     ) -> Result<Vec<u8>, SiError> {
         Ok(seal(&encode_ladder(
-            digest, system, options, route, betas, rows,
+            digest, system, &options, route, betas, rows,
         )?))
     }
 
@@ -18600,11 +18794,11 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions::default();
+        let mut options = ColdOptions::default();
         let betas = [2.0, 2.0];
         let bytes = sealed_prefix(
             &system,
-            options,
+            options.reborrow(false),
             ColdLadderRoute::BetaTangent,
             &betas,
             &[],
@@ -18651,7 +18845,7 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions::default();
+        let mut options = ColdOptions::default();
         let betas = [2.0, 2.0];
         let dir = std::env::temp_dir().join(format!("sicd-ro-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -18668,7 +18862,7 @@ mod tests {
                 snapshot_path: None,
                 snapshot_at: None,
                 model_digest: b"ro",
-                options,
+                options: options.reborrow(false),
             },
         )?;
         let before = fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?;
@@ -18710,7 +18904,7 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions::default();
+        let mut options = ColdOptions::default();
         let betas = [0.01, 0.02, 0.03];
         let mut stored = blank_rate();
         stored.k_count = 0;
@@ -18718,7 +18912,7 @@ mod tests {
         for route in [ColdLadderRoute::BetaRecycled, ColdLadderRoute::BetaTangent] {
             let bytes = sealed_prefix(
                 &system,
-                options,
+                options.reborrow(false),
                 route,
                 &betas,
                 &[Ok(stored.clone())],
@@ -18730,8 +18924,15 @@ mod tests {
                 std::process::id()
             ));
             fs::write(&path, &bytes).map_err(|err| SiError::runtime(format!("write: {err}")))?;
-            let rows =
-                cold_ladder_resume(&mut pes, &system, options, &betas, route, &path, b"seed");
+            let rows = cold_ladder_resume(
+                &mut pes,
+                &system,
+                options.reborrow(false),
+                &betas,
+                route,
+                &path,
+                b"seed",
+            );
             let _ = fs::remove_file(&path);
             let rows = rows?;
             if rows.len() != 3 {
@@ -18923,7 +19124,7 @@ mod tests {
             &sealed,
             b"model",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
         )?;
@@ -18955,7 +19156,7 @@ mod tests {
         let beta = beta_at_pre_codata(150.0);
         let path = std::env::temp_dir().join(format!("sicd-id-{}", std::process::id()));
         let digest = b"coupled-well".as_slice();
-        let options = ColdOptions::default();
+        let mut options = ColdOptions::default();
         let ladder = cold_ladder_checkpoint(
             &mut pes,
             &system,
@@ -18966,7 +19167,7 @@ mod tests {
                 snapshot_path: None,
                 snapshot_at: None,
                 model_digest: digest,
-                options,
+                options: options.reborrow(false),
             },
         )?;
         let saved = match ladder.as_slice() {
@@ -18987,7 +19188,7 @@ mod tests {
         let refused = cold_ladder_resume(
             &mut pes,
             &shifted,
-            options,
+            options.reborrow(false),
             &[beta],
             ColdLadderRoute::Independent,
             &path,
@@ -19008,6 +19209,7 @@ mod tests {
             principal_axes: false,
             slope_rung: false,
             curvature: ColdCurvature::Surface,
+            trace: None,
         };
         let refused = cold_ladder_resume(
             &mut pes,
@@ -19033,7 +19235,7 @@ mod tests {
         let refused = cold_ladder_resume(
             &mut pes,
             &shifted,
-            options,
+            options.reborrow(false),
             &[beta],
             ColdLadderRoute::Independent,
             &path,
@@ -19053,7 +19255,7 @@ mod tests {
         let refused = cold_ladder_resume(
             &mut pes,
             &shifted,
-            options,
+            options.reborrow(false),
             &[beta],
             ColdLadderRoute::Independent,
             &path,
@@ -19065,7 +19267,7 @@ mod tests {
         let refused = cold_ladder_resume(
             &mut pes,
             &system,
-            options,
+            options.reborrow(false),
             &[beta],
             ColdLadderRoute::Independent,
             &path,
@@ -19078,7 +19280,7 @@ mod tests {
         let resumed = cold_ladder_resume(
             &mut again,
             &system,
-            options,
+            options.reborrow(false),
             &[beta],
             ColdLadderRoute::Independent,
             &path,
@@ -19391,7 +19593,7 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions::default();
+        let mut options = ColdOptions::default();
         let betas = [1.0, 2.0, 3.0];
         let rows = vec![
             Ok(blank_rate()),
@@ -19402,7 +19604,7 @@ mod tests {
         let payload = encode_ladder(
             b"stored-refusal",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
             &rows,
@@ -19412,7 +19614,7 @@ mod tests {
         let resumed = cold_ladder_resume(
             &mut pes,
             &system,
-            options,
+            options.reborrow(false),
             &betas,
             ColdLadderRoute::Independent,
             &path,
@@ -19426,7 +19628,7 @@ mod tests {
         let tangent = encode_ladder(
             b"stored-refusal",
             &system,
-            options,
+            &options,
             ColdLadderRoute::BetaTangent,
             &betas,
             &rows,
@@ -19465,14 +19667,14 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions::default();
+        let mut options = ColdOptions::default();
         let betas = [1.0, f64::NAN, f64::NAN];
         let path = std::env::temp_dir().join(format!("sicd-rewrite-{}", std::process::id()));
         let first = vec![Ok(blank_rate())];
         let payload = encode_ladder(
             b"rewrite",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
             &first,
@@ -19482,7 +19684,7 @@ mod tests {
         let resumed = cold_ladder_resume(
             &mut pes,
             &system,
-            options,
+            options.reborrow(false),
             &betas,
             ColdLadderRoute::Independent,
             &path,
@@ -19509,7 +19711,7 @@ mod tests {
             &fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?,
             b"rewrite",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
         )?;
@@ -19523,7 +19725,7 @@ mod tests {
         let partial = encode_ladder(
             b"rewrite",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
             &prefix,
@@ -19592,11 +19794,11 @@ mod tests {
         };
         let stored = vec![Ok(seed)];
         let resume_with = |pes: &mut CoupledWell,
-                           options: ColdOptions,
+                           options: ColdOptions<'_>,
                            route: ColdLadderRoute,
                            path: &std::path::Path|
          -> Result<Vec<Result<ColdRate, SiError>>, SiError> {
-            let payload = encode_ladder(b"options", &system, options, route, &betas, &stored)?;
+            let payload = encode_ladder(b"options", &system, &options, route, &betas, &stored)?;
             replace_file(path, &seal(&payload))?;
             cold_ladder_resume(pes, &system, options, &betas, route, path, b"options")
         };
@@ -19833,7 +20035,7 @@ mod tests {
         rows: usize,
         betas: &[f64],
         system: &ColdSystem<'_>,
-        options: ColdOptions,
+        options: ColdOptions<'_>,
         route: ColdLadderRoute,
     ) -> Result<(), SiError> {
         let started = std::time::Instant::now();
@@ -19858,7 +20060,7 @@ mod tests {
             }
             if let Ok(bytes) = fs::read(path) {
                 if let Ok(decoded) =
-                    decode_ladder(&bytes, b"coupled-well", system, options, route, betas)
+                    decode_ladder(&bytes, b"coupled-well", system, &options, route, betas)
                 {
                     undecoded = None;
                     if decoded.len() == rows {
@@ -19896,7 +20098,7 @@ mod tests {
             )));
         }
         let bytes = fs::read(path).map_err(|err| SiError::runtime(format!("read: {err}")))?;
-        let decoded = decode_ladder(&bytes, b"coupled-well", system, options, route, betas)?;
+        let decoded = decode_ladder(&bytes, b"coupled-well", system, &options, route, betas)?;
         if decoded.len() != rows {
             return Err(SiError::runtime(
                 "SIGKILL advanced the checkpoint past the held station",
@@ -20009,7 +20211,7 @@ mod tests {
                 snapshot_path: None,
                 snapshot_at: None,
                 model_digest: b"coupled-well",
-                options,
+                options: options.reborrow(false),
             },
         )?;
         let kinds: Vec<&str> = full.iter().map(row_kind).collect();
@@ -20017,24 +20219,40 @@ mod tests {
         let path = std::env::temp_dir().join(format!("sicd-kill-{}-{}", label, std::process::id()));
         let _ = fs::remove_file(&path);
         let mut child = spawn_held(&path, route_name, &temps, strict, 1, "checkpoint")?;
-        kill_when_rows(&mut child, &path, 1, &betas, &system, options, route)?;
+        kill_when_rows(
+            &mut child,
+            &path,
+            1,
+            &betas,
+            &system,
+            options.reborrow(false),
+            route,
+        )?;
         if second_crash {
             let mut child = spawn_held(&path, route_name, &temps, strict, 2, "resume")?;
-            kill_when_rows(&mut child, &path, 2, &betas, &system, options, route)?;
+            kill_when_rows(
+                &mut child,
+                &path,
+                2,
+                &betas,
+                &system,
+                options.reborrow(false),
+                route,
+            )?;
         }
         let mut again = CoupledWell::new(1.0);
         let resumed = cold_ladder_resume(
             &mut again,
             &system,
-            options,
+            options.reborrow(false),
             &betas,
             route,
             &path,
             b"coupled-well",
         )?;
-        let full_bytes = encode_ladder(b"coupled-well", &system, options, route, &betas, &full)?;
+        let full_bytes = encode_ladder(b"coupled-well", &system, &options, route, &betas, &full)?;
         let resumed_bytes =
-            encode_ladder(b"coupled-well", &system, options, route, &betas, &resumed)?;
+            encode_ladder(b"coupled-well", &system, &options, route, &betas, &resumed)?;
         let identical = full_bytes == resumed_bytes;
         eprintln!(
             "sigkill {label} resume bytes {} identical {identical}",
@@ -20090,7 +20308,7 @@ mod tests {
             &fs::read(&proton_path).map_err(|err| SiError::runtime(format!("read: {err}")))?,
             b"coupled-well",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &betas,
         )?;
@@ -20184,23 +20402,23 @@ mod tests {
             periodic: false,
         };
         let seed = width_probe_rate(usize::MAX);
-        let options = ColdOptions::default();
+        let mut options = ColdOptions::default();
         assert!(matches!(
-            cold_ln_kappa_seeded(&mut pes, &system, 1.0, &seed, 0.5, options),
+            cold_ln_kappa_seeded(&mut pes, &system, 1.0, &seed, 0.5, options.reborrow(false)),
             Err(SiError::Runtime(text)) if text == "the recycled orbit width overflowed"
         ));
         assert!(matches!(
-            cold_ln_kappa_tangent(&mut pes, &system, 1.0, &seed, 0.5, options),
+            cold_ln_kappa_tangent(&mut pes, &system, 1.0, &seed, 0.5, options.reborrow(false)),
             Err(SiError::Runtime(text)) if text == "the predicted orbit width overflowed"
         ));
         let zero = width_probe_rate(0);
         assert!(matches!(
-            cold_ln_kappa_seeded(&mut pes, &system, 1.0, &zero, 0.5, options),
+            cold_ln_kappa_seeded(&mut pes, &system, 1.0, &zero, 0.5, options.reborrow(false)),
             Err(SiError::Runtime(text))
                 if text == "the recycled orbit coefficients have the wrong dimension"
         ));
         assert!(matches!(
-            cold_ln_kappa_tangent(&mut pes, &system, 1.0, &zero, 0.5, options),
+            cold_ln_kappa_tangent(&mut pes, &system, 1.0, &zero, 0.5, options.reborrow(false)),
             Err(SiError::Runtime(text))
                 if text == "the predicted orbit coefficients have the wrong dimension"
         ));
@@ -20384,6 +20602,7 @@ mod tests {
             reference: None,
             stale: false,
             shorten_overshoot: false,
+            trace: None,
         };
         let mut radius = RtrRadius::new(1.0);
         let before = radius.radius;
@@ -20489,6 +20708,7 @@ mod tests {
             reference: None,
             stale: false,
             shorten_overshoot: false,
+            trace: None,
         };
         let local = machine.local(&stationary_start)?;
         let target = inf_norm(&local.rq)?;
@@ -21161,7 +21381,7 @@ mod tests {
 
     fn try_proton_rate_with(
         temperature: f64,
-        options: ColdOptions,
+        options: ColdOptions<'_>,
         preconditioner: ColdPreconditioner,
     ) -> Result<ColdRate, SiError> {
         let masses = coupled_masses();
@@ -22376,6 +22596,7 @@ mod tests {
                 reference: None,
                 stale: false,
                 shorten_overshoot: false,
+                trace: None,
             };
             let local = machine.local(&point)?;
             let before = machine.counter.hessian;
@@ -22435,6 +22656,7 @@ mod tests {
             reference: None,
             stale: false,
             shorten_overshoot: false,
+            trace: None,
         };
         let mut radius = RtrRadius::new(1.0);
         let outcome = machine.correct(
@@ -22563,6 +22785,7 @@ mod tests {
                 reference: None,
                 stale: false,
                 shorten_overshoot: false,
+                trace: None,
             };
             let mut radius = RtrRadius::new(1.0);
             let Outcome::Accepted(corrected) = machine.correct(
@@ -23253,7 +23476,7 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions {
+        let mut options = ColdOptions {
             determinant: ColdDeterminant::ChirpLogDomain,
             ..ColdOptions::default()
         };
@@ -23262,7 +23485,7 @@ mod tests {
             &mut allowed_pes,
             &system,
             beta,
-            options,
+            options.reborrow(false),
             sector_det::SectorOptions::default(),
             QuarterSymmetry::HalfPeriod,
         )
@@ -23284,7 +23507,7 @@ mod tests {
                 &mut pes,
                 &system,
                 beta,
-                options,
+                options.reborrow(false),
                 sector_options,
                 symmetry,
             )
@@ -23591,7 +23814,7 @@ mod tests {
 
     fn cbe_rate_with(
         temperature: f64,
-        options: ColdOptions,
+        options: ColdOptions<'_>,
         preconditioner: ColdPreconditioner,
     ) -> Result<ColdRate, SiError> {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -26425,6 +26648,7 @@ mod tests {
             reference: None,
             stale: false,
             shorten_overshoot: false,
+            trace: None,
         };
         let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
         let point = Point {
@@ -26783,8 +27007,13 @@ mod tests {
         pes: &mut P,
         system: &ColdSystem<'_>,
         beta: f64,
-        options: ColdOptions,
+        options: ColdOptions<'_>,
     ) -> Result<(GateRow, Option<ChirpGridFlow>), SiError> {
+        let strict_flag = options.certify.strict;
+        let principal_axes = options.principal_axes;
+        let determinant = options.determinant;
+        let fluctuation = options.fluctuation;
+        let curvature = options.curvature;
         let orbit = match cold_orbit(pes, system, beta, options, ColdPreconditioner::Saddle) {
             Ok(orbit) => orbit,
             Err(error) => {
@@ -26792,7 +27021,7 @@ mod tests {
                 return Ok((GateRow::OrbitRefused(error), None));
             }
         };
-        let tol = if options.certify.strict {
+        let tol = if strict_flag {
             crate::hill::action_tolerance()
         } else {
             cold_budget_half()
@@ -26805,13 +27034,13 @@ mod tests {
                     orbit: &orbit,
                     beta,
                     tol,
-                    strict: options.certify.strict,
-                    principal_axes: options.principal_axes,
+                    strict: strict_flag,
+                    principal_axes,
                     sector_options: sector_det::SectorOptions::default(),
                     symmetry: QuarterSymmetry::HalfPeriod,
-                    determinant: options.determinant,
-                    fluctuation: options.fluctuation,
-                    curvature: options.curvature,
+                    determinant,
+                    fluctuation,
+                    curvature,
                     flow_gate,
                 },
             )
@@ -26971,7 +27200,7 @@ mod tests {
                 &mut well,
                 &proton,
                 beta,
-                strict,
+                strict.reborrow(false),
             )?;
             match row {
                 GateRow::Accepted {
@@ -27046,7 +27275,7 @@ mod tests {
             &mut well,
             &proton,
             beta20,
-            strict,
+            strict.reborrow(false),
         )?;
         match strict20 {
             GateRow::OrbitRefused(error) => {
@@ -27119,7 +27348,7 @@ mod tests {
                 &mut pes,
                 &cbe,
                 beta,
-                strict,
+                strict.reborrow(false),
             )?;
             match row {
                 GateRow::Accepted {
@@ -27258,7 +27487,8 @@ mod tests {
         options.certify.jacobi_flow = true;
         for route in [ColdLadderRoute::BetaRecycled, ColdLadderRoute::BetaTangent] {
             let mut pes = CoupledWell::new(1.0);
-            let rows = cold_ladder_with_options(&mut pes, &system, &betas, route, options);
+            let rows =
+                cold_ladder_with_options(&mut pes, &system, &betas, route, options.reborrow(false));
             assert_eq!(rows.len(), 2, "{route:?}");
             rows[0]
                 .as_ref()
@@ -27488,6 +27718,7 @@ mod tests {
                 reference: None,
                 stale: false,
                 shorten_overshoot: false,
+                trace: None,
             };
             let unstable = &saddle.vectors[at];
             let mode: Vec<f64> = (0..d)
@@ -27591,6 +27822,7 @@ mod tests {
                 reference: None,
                 stale: false,
                 shorten_overshoot: false,
+                trace: None,
             };
             let mut radius = RtrRadius::new(1.0);
             let constraint = if fixed {
@@ -27836,6 +28068,7 @@ mod tests {
             reference: None,
             stale: false,
             shorten_overshoot: false,
+            trace: None,
         };
         let unstable = &saddle.vectors[at];
         let mode: Vec<f64> = (0..d)
@@ -28121,6 +28354,7 @@ mod tests {
             reference: None,
             stale: false,
             shorten_overshoot: false,
+            trace: None,
         };
         let unstable = &saddle.vectors[at];
         let mode: Vec<f64> = (0..d)
@@ -29842,6 +30076,7 @@ mod tests {
             reference: None,
             stale: false,
             shorten_overshoot: false,
+            trace: None,
         };
         let null_q = machine.weighted(&null_direction(map0, k0, &mode)?, k0);
         let null_norm = machine.metric_dot(&null_q, &null_q, k0).sqrt();
@@ -29931,6 +30166,7 @@ mod tests {
             reference: None,
             stale: false,
             shorten_overshoot: false,
+            trace: None,
         };
         let mut radius = RtrRadius::new(1.0);
         radius.radius = f64::MIN_POSITIVE;
@@ -30014,6 +30250,7 @@ mod tests {
                 reference: None,
                 stale: false,
                 shorten_overshoot: false,
+                trace: None,
             };
             let (point, null) = crossover_start(&machine, &saddle.vectors[at], lam_c, k0)?;
             let half = std::f64::consts::FRAC_1_SQRT_2;
@@ -30114,6 +30351,7 @@ mod tests {
             reference: None,
             stale: false,
             shorten_overshoot: false,
+            trace: None,
         };
         let mut radius = RtrRadius::new(1.0);
         let before = radius.radius;
@@ -30331,6 +30569,7 @@ mod tests {
             reference: None,
             stale: false,
             shorten_overshoot: false,
+            trace: None,
         };
         let first = machine.bordered(call())?;
         if !keep_recycled {
@@ -30840,11 +31079,12 @@ mod tests {
             });
         }
         let beta = 1.0 / (spectral::KB_DEFAULT * temperature);
+        let mut cold_options = ColdOptions::default();
         let orbit = cold_orbit_with_linear(
             pes,
             system,
             beta,
-            ColdOptions::default(),
+            &mut cold_options,
             ColdPreconditioner::default(),
             Linear {
                 shadows,
@@ -30963,7 +31203,7 @@ mod tests {
         Ok(())
     }
 
-    fn dtn_panel_options() -> ColdOptions {
+    fn dtn_panel_options<'a>() -> ColdOptions<'a> {
         ColdOptions {
             fluctuation: ColdFluctuation::DtnPanels,
             ..ColdOptions::default()
@@ -31152,7 +31392,7 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions {
+        let mut options = ColdOptions {
             fluctuation: ColdFluctuation::DtnPanels,
             ..ColdOptions::default()
         };
@@ -31170,7 +31410,7 @@ mod tests {
                     &mut pes,
                     &system,
                     beta,
-                    options,
+                    options.reborrow(false),
                     sector_options,
                     symmetry
                 ),
@@ -31320,7 +31560,7 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions {
+        let mut options = ColdOptions {
             fluctuation: ColdFluctuation::DtnPanels,
             ..ColdOptions::default()
         };
@@ -31331,7 +31571,7 @@ mod tests {
                 &mut pes,
                 &system,
                 beta,
-                options,
+                options.reborrow(false),
                 &uniform,
                 3,
                 |_, _, _| Ok(())
@@ -31344,7 +31584,7 @@ mod tests {
                 &system,
                 beta,
                 beta,
-                options,
+                options.reborrow(false),
                 &uniform,
                 3,
                 |_, _, _| Ok(())
@@ -31462,7 +31702,7 @@ mod tests {
                 &mut CoupledWell::new(1.0),
                 &system,
                 beta,
-                strict,
+                strict.reborrow(false),
                 ColdPreconditioner::NodalHessian,
             ),
             Err(SiError::Dtn(DtnRefusal::StrictCertification))
@@ -31708,6 +31948,7 @@ mod tests {
             reference: None,
             stale: false,
             shorten_overshoot: false,
+            trace: None,
         };
         let unstable = &saddle.vectors[at];
         let mode: Vec<f64> = (0..d)
@@ -33058,10 +33299,11 @@ mod tests {
         let beta = |kelvin: f64| 1.0 / (spectral::KB_DEFAULT * spectral::pre_codata_kelvin(kelvin));
         let betas = [beta(50.0), beta(48.0)];
         assert!(betas[1] > betas[0]);
-        let options = ColdOptions::default().with_fairgrieve_jepson(true);
+        let mut options = ColdOptions::default().with_fairgrieve_jepson(true);
         for route in [ColdLadderRoute::BetaRecycled, ColdLadderRoute::BetaTangent] {
             let mut pes = CoupledWell::new(1.0);
-            let rows = cold_ladder_with_options(&mut pes, &system, &betas, route, options);
+            let rows =
+                cold_ladder_with_options(&mut pes, &system, &betas, route, options.reborrow(false));
             let carried = rows[1]
                 .as_ref()
                 .unwrap_or_else(|err| panic!("{route:?} did not carry the option: {err}"));
@@ -33092,14 +33334,19 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let fj_options = ColdOptions::default().with_fairgrieve_jepson(true);
+        let mut fj_options = ColdOptions::default().with_fairgrieve_jepson(true);
 
         let beta_50 = 1.0 / (spectral::KB_DEFAULT * spectral::pre_codata_kelvin(50.0));
         let mut pes_50_rem = CoupledWell::new(1.0);
         let rem_50 = cold_ln_kappa(&mut pes_50_rem, &system, beta_50).expect("50 K removal");
         let mut pes_50_fj = CoupledWell::new(1.0);
-        let fj_50 = cold_ln_kappa_with_options(&mut pes_50_fj, &system, beta_50, fj_options)
-            .expect("50 K Fairgrieve-Jepson");
+        let fj_50 = cold_ln_kappa_with_options(
+            &mut pes_50_fj,
+            &system,
+            beta_50,
+            fj_options.reborrow(false),
+        )
+        .expect("50 K Fairgrieve-Jepson");
         let ref_50 = 5274.948415490536_f64;
         assert_eq!(fj_50.index_one_count, 1);
         assert!(fj_50.morse_kink_schur > 0.0);
@@ -33129,7 +33376,12 @@ mod tests {
         // place of an O(1) overlap. The rounding enclosure contains zero, so
         // the sign guard refuses instead of counting a Morse negative.
         let mut pes_20_fj = CoupledWell::new(1.0);
-        match cold_ln_kappa_with_options(&mut pes_20_fj, &system, beta_20, fj_options) {
+        match cold_ln_kappa_with_options(
+            &mut pes_20_fj,
+            &system,
+            beta_20,
+            fj_options.reborrow(false),
+        ) {
             Err(SiError::UnresolvedKinkSign { value, radius }) => {
                 assert!(value.is_finite());
                 assert!(radius.is_finite() && radius > 0.0);
@@ -33155,7 +33407,12 @@ mod tests {
             result => panic!("10 K removal did not leave one unresolved Morse mode: {result:?}"),
         }
         let mut pes_10_fj = CoupledWell::new(1.0);
-        match cold_ln_kappa_with_options(&mut pes_10_fj, &system, beta_10, fj_options) {
+        match cold_ln_kappa_with_options(
+            &mut pes_10_fj,
+            &system,
+            beta_10,
+            fj_options.reborrow(false),
+        ) {
             Err(SiError::UnresolvedMorse {
                 certified_negative: 0,
                 unresolved: 1,

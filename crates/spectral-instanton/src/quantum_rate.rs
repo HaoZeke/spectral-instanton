@@ -703,7 +703,7 @@ pub fn cold_eckart_rate(barrier: &Eckart, temperature: f64) -> Result<ColdEckart
 pub fn cold_eckart_rate_with_options(
     barrier: &Eckart,
     temperature: f64,
-    options: ColdOptions,
+    options: ColdOptions<'_>,
 ) -> Result<ColdEckartRate, SiError> {
     if !(temperature > 0.0) {
         return Err(SiError::value("Eckart cold-solver temperature"));
@@ -1116,25 +1116,21 @@ mod tests {
     #[test]
     fn dtn_panels_reach_the_eckart_gate_and_refuse_one_dimension() -> Result<(), SiError> {
         let barrier = Eckart::from_opacity(12.0, 300.0)?;
-        let dtn = ColdOptions {
+        let mut dtn = ColdOptions {
             fluctuation: crate::ColdFluctuation::DtnPanels,
             ..ColdOptions::default()
         };
-        let strict = ColdOptions {
-            certify: crate::CertifyOptions {
-                strict: true,
-                jacobi_flow: false,
-            },
-            ..dtn
+        let mut strict = dtn.reborrow(false);
+        strict.certify = crate::CertifyOptions {
+            strict: true,
+            jacobi_flow: false,
         };
         assert!(matches!(
             cold_eckart_rate_with_options(&barrier, 100.0, strict),
             Err(SiError::Dtn(crate::DtnRefusal::StrictCertification))
         ));
-        let log_domain = ColdOptions {
-            determinant: crate::ColdDeterminant::ChirpLogDomain,
-            ..dtn
-        };
+        let mut log_domain = dtn.reborrow(false);
+        log_domain.determinant = crate::ColdDeterminant::ChirpLogDomain;
         assert!(matches!(
             cold_eckart_rate_with_options(&barrier, 100.0, log_domain),
             Err(SiError::Dtn(crate::DtnRefusal::ShootingControls))
