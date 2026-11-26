@@ -1,10 +1,14 @@
 //! Every geometry goes through one rgpot callback.
 //!
-//! rgpot-core, pin `d8b35c25`, returns forces and has no Hessian. A repeated
-//! geometry is answered from the callback's cache and is not evaluated again.
-//! A Hessian-vector product is one forward step of the same callback, reusing
-//! the centre gradient. A dense Hessian is the central difference of that
-//! gradient at the comparison step, counted once per matrix.
+//! rgpot-core, pin `d8b35c25`, returns forces. A repeated geometry is answered
+//! from the callback's cache and is not evaluated again. A caller that has an
+//! analytic product or an analytic matrix installs it with [`RgpotGate::set_product`]
+//! or [`RgpotGate::set_hessian`]. Otherwise a Hessian-vector product is the
+//! closure supplied by the caller, and a dense Hessian is the central
+//! difference of the gradient at the comparison step, counted once per matrix.
+//! A non-finite matrix, a non-finite step, or a step that is not positive is
+//! refused. An error from the infallible [`Pes::evaluate`] boundary is latched
+//! for [`RgpotGate::take_failure`].
 
 use std::collections::HashMap;
 use std::os::raw::c_void;
@@ -38,6 +42,7 @@ pub struct RgpotGate<F> {
     hook: Box<Hook<F>>,
     pot: PotentialImpl,
     product: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
+    hessian: Option<Box<dyn FnMut(&[f64]) -> Result<Vec<f64>, SiError> + Send>>,
     product_calls: u64,
     failed: Option<SiError>,
     /// Last directional product's op-count rounding bar. Zero until a jet records one.
@@ -67,6 +72,7 @@ where
             hook,
             pot,
             product: None,
+            hessian: None,
             product_calls: 0,
             failed: None,
             roundoff: Arc::new(AtomicU64::new(0)),
@@ -103,6 +109,15 @@ where
         self.product = Some(Box::new(product));
     }
 
+    /// Exact energy Hessian. A later call replaces the one stored here.
+    /// [`Self::central_hessian`] uses it and does not difference forces.
+    pub fn set_hessian<H>(&mut self, hessian: H)
+    where
+        H: FnMut(&[f64]) -> Result<Vec<f64>, SiError> + Send + 'static,
+    {
+        self.hessian = Some(Box::new(hessian));
+    }
+
     pub fn calls(&self) -> u64 {
         self.hook.calls
     }
@@ -113,6 +128,12 @@ where
 
     pub fn hessians(&self) -> u64 {
         self.hook.hessians
+    }
+
+    /// Drop cached energies and gradients. The next geometry is evaluated
+    /// again. Call counters are left as they are.
+    pub fn clear_geometry_cache(&mut self) {
+        self.hook.cache.clear();
     }
 
     pub fn product_calls(&self) -> u64 {
@@ -276,6 +297,27 @@ where
     /// Central difference of the gradient at `step`, the same probe the
     /// comparison surface uses. The centre geometry is not evaluated again.
     pub fn central_hessian(&mut self, x: &[f64], step: f64) -> Result<Vec<f64>, SiError> {
+        if let Some(hessian) = self.hessian.as_mut() {
+            let hess = hessian(x)?;
+            if hess.len() != x.len().saturating_mul(x.len()) {
+                return Err(SiError::value("Hessian length"));
+            }
+            if hess.iter().any(|value| !value.is_finite()) {
+                return Err(SiError::NonFinite {
+                    quantity: std::borrow::Cow::Borrowed("Hessian"),
+                });
+            }
+            self.hook.hessians += 1;
+            return Ok(hess);
+        }
+        if !step.is_finite() {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("Hessian step"),
+            });
+        }
+        if !(step > 0.0) {
+            return Err(SiError::value("Hessian step is not positive"));
+        }
         let d = x.len();
         let mut hess = vec![0.0; d * d];
         for column in 0..d {
@@ -295,6 +337,11 @@ where
                 hess[row * d + column] = mean;
                 hess[column * d + row] = mean;
             }
+        }
+        if hess.iter().any(|value| !value.is_finite()) {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("Hessian"),
+            });
         }
         self.hook.hessians += 1;
         Ok(hess)
@@ -379,7 +426,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     #[test]
@@ -462,5 +509,107 @@ mod tests {
         assert_eq!(symmetry.rotations, 0);
         assert!(gate.periodic());
         assert_eq!(gate.spatial_dimension(), Some(2));
+    }
+
+    #[test]
+    fn a_non_finite_finite_difference_hessian_is_refused() {
+        let mut gate = RgpotGate::new(|x: &[f64]| Ok((0.0, vec![f64::NAN; x.len()])));
+        let err = gate
+            .central_hessian(&[1.0], 1.0e-3)
+            .expect_err("NaN Hessian");
+        assert!(err.to_string().contains("not finite"));
+        assert_eq!(gate.hessians(), 0);
+    }
+
+    #[test]
+    fn a_zero_or_non_finite_hessian_step_is_refused() {
+        let mut gate = RgpotGate::new(|x: &[f64]| Ok((0.0, vec![0.0; x.len()])));
+        for step in [0.0, -1.0e-3, f64::NAN, f64::INFINITY] {
+            let err = gate
+                .central_hessian(&[1.0], step)
+                .expect_err("Hessian step");
+            assert!(
+                err.to_string().contains("Hessian step") || err.to_string().contains("not finite"),
+                "{step}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_installed_hessian_is_used_and_makes_no_force_call() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&calls);
+        let mut gate = RgpotGate::new(move |x: &[f64]| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Ok((0.0, vec![0.0; x.len()]))
+        });
+        gate.set_hessian(|x| {
+            let n = x.len();
+            let mut hessian = vec![0.0; n * n];
+            for i in 0..n {
+                hessian[i * n + i] = 3.0;
+            }
+            Ok(hessian)
+        });
+        let hessian = gate
+            .central_hessian(&[1.0, 2.0], 1.0e-5)
+            .expect("analytic Hessian");
+        assert_eq!(hessian, vec![3.0, 0.0, 0.0, 3.0]);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(gate.hessians(), 1);
+    }
+
+    #[test]
+    fn a_non_finite_installed_hessian_is_refused() {
+        let mut gate = RgpotGate::new(|x: &[f64]| Ok((0.0, vec![0.0; x.len()])));
+        gate.set_hessian(|_| Ok(vec![f64::NAN]));
+        let err = gate
+            .central_hessian(&[1.0], 1.0e-5)
+            .expect_err("NaN analytic Hessian");
+        assert!(matches!(
+            err,
+            SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("Hessian")
+            }
+        ));
+        assert_eq!(gate.hessians(), 0);
+        gate.set_hessian(|_| Ok(vec![1.0, 2.0]));
+        let err = gate
+            .central_hessian(&[1.0], 1.0e-5)
+            .expect_err("short Hessian");
+        assert!(err.to_string().contains("Hessian length"));
+    }
+
+    #[test]
+    fn a_missing_hessian_closure_differences_forces() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&calls);
+        let mut gate = RgpotGate::new(move |x: &[f64]| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Ok((0.0, vec![0.0; x.len()]))
+        });
+        let hessian = gate
+            .central_hessian(&[1.0], 1.0e-3)
+            .expect("finite-difference Hessian");
+        assert_eq!(hessian, vec![0.0]);
+        assert!(calls.load(Ordering::Relaxed) >= 2);
+        assert_eq!(gate.hessians(), 1);
+    }
+
+    #[test]
+    fn clearing_the_geometry_cache_evaluates_the_same_point_again() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&calls);
+        let mut gate = RgpotGate::new(move |x: &[f64]| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Ok((1.0, vec![0.0; x.len()]))
+        });
+        let x = [0.2, -0.4, 0.1];
+        gate.one(&x).expect("first evaluation");
+        gate.one(&x).expect("cached evaluation");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        gate.clear_geometry_cache();
+        gate.one(&x).expect("evaluation after the cache is cleared");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }
