@@ -1,0 +1,1 @@
+MPFR intervals enclose a CoupledWell Chebyshev Hessian-vector sample, and a Bernstein remainder sizes the degree. A non-finite input or result is refused. The determinant certificate is not in this change.
