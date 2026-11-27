@@ -62,6 +62,7 @@ fn kind(error: &SiError) -> &'static str {
         SiError::UnpricedColumnRoundoff { .. } => "UnpricedColumnRoundoff",
         #[cfg(feature = "thimble")]
         SiError::Thimble(_) => "Thimble",
+        SiError::Uncertified(_) => "Uncertified",
         _ => "Other",
     }
 }

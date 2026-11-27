@@ -72,6 +72,7 @@ pub mod dft;
 pub use detprime::LOGDET_HVP;
 mod doublewell;
 mod error;
+pub mod mpfr_error;
 mod factorized;
 mod fold;
 mod galerkin;
@@ -170,11 +171,12 @@ pub use doublewell::{
 };
 pub use dual::{directional_force, Dual};
 pub use error::{
-    Acc1xRefusal, BudgetRefusal, CheckpointRefusal, ContinuationFailure, CoupledRefusal,
-    DtnRefusal, DtnStage, FdJetRefusal, Gamma2Refusal, GoldenRefusal, GoldenRuleRefusal,
-    InertiaStage, KrylovRefusal, MorseIndexRefusal, NextOrderRefusal, NodalRefusal, NumericRefusal,
-    PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal, SectorRefusal, ShapeContext,
-    ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal, TwoLoopRefusal,
+    Acc1xRefusal, BudgetRefusal, CertifiedQuantity, CheckpointRefusal, ContinuationFailure,
+    CoupledRefusal, DtnRefusal, DtnStage, FdJetRefusal, Gamma2Refusal, GoldenRefusal,
+    GoldenRuleRefusal, InertiaStage, KrylovRefusal, MorseIndexRefusal, NextOrderRefusal,
+    NodalRefusal, NumericRefusal, PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal,
+    SectorRefusal, ShapeContext, ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal,
+    TwoLoopRefusal, Uncertified,
 };
 pub use inertia::{rayleigh_jacobi_weyl_inertia, InertiaCertificate, InertiaFailure};
 pub use factorized::{

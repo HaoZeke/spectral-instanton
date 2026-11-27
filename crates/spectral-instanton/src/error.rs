@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use crate::mpfr_error::MpfrChebError;
+
 #[derive(Debug, Clone, Copy)]
 pub enum CollectiveGenerator {
     TimeTranslation,
@@ -763,6 +765,94 @@ impl fmt::Display for ThimbleRefusal {
     }
 }
 
+/// A quantity a Chebyshev certificate checked before it would return a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertifiedQuantity {
+    BernsteinEllipse,
+    InterpolationTolerance,
+    ExponentialArgument,
+    ExponentialRange,
+    SizingCurvature,
+    ChebyshevRemainder,
+    OutwardSum,
+    OutwardProduct,
+    LobattoMass,
+    HalfPeriod,
+}
+
+/// Why a Chebyshev certificate was refused. Variants carry the numbers the
+/// refusal compared.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Uncertified {
+    /// The quantity is not positive, finite, or consistent.
+    Invalid(CertifiedQuantity),
+    /// The quantity overflowed its integer or floating-point range.
+    Overflow(CertifiedQuantity),
+    /// No Chebyshev degree meets `tolerance` on the ellipse.
+    NoChebyshevDegree { tolerance: f64 },
+    /// A Chebyshev degree leaves a remainder above the tolerance.
+    DegreeRemainder {
+        degree: usize,
+        remainder: f64,
+        tolerance: f64,
+    },
+    /// The exponential upper bound overflowed at `argument`.
+    ExponentialOverflow { argument: f64 },
+    /// An MPFR interval primitive refused.
+    Interval(MpfrChebError),
+}
+
+impl fmt::Display for CertifiedQuantity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::BernsteinEllipse => {
+                "the Bernstein ellipse (rho > 1 and positive finite bounds M and K are required)"
+            }
+            Self::InterpolationTolerance => {
+                "the interpolation tolerance (a positive finite number is required)"
+            }
+            Self::ExponentialArgument => {
+                "the exponential argument (finite and nonnegative is required)"
+            }
+            Self::ExponentialRange => "the exponential range reduction",
+            Self::SizingCurvature => {
+                "the sizing curvature from the real Hessian bound and masses (positive is required)"
+            }
+            Self::ChebyshevRemainder => "the Chebyshev remainder bound",
+            Self::OutwardSum => "an outward-rounded sum",
+            Self::OutwardProduct => "an outward-rounded product",
+            Self::LobattoMass => "a Lobatto mass (a positive finite mass is required)",
+            Self::HalfPeriod => "the half period (a positive finite number is required)",
+        })
+    }
+}
+
+impl fmt::Display for Uncertified {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(quantity) => write!(f, "invalid certificate input: {quantity}"),
+            Self::Overflow(quantity) => write!(f, "{quantity} overflowed"),
+            Self::NoChebyshevDegree { tolerance } => write!(
+                f,
+                "no Chebyshev degree meets the tolerance {tolerance:.3e} on this ellipse"
+            ),
+            Self::DegreeRemainder {
+                degree,
+                remainder,
+                tolerance,
+            } => write!(
+                f,
+                "Chebyshev degree {degree} leaves a remainder {remainder:.3e} above the tolerance {tolerance:.3e}"
+            ),
+            Self::ExponentialOverflow { argument } => write!(
+                f,
+                "the exponential upper bound overflowed at argument {argument:.6e}"
+            ),
+            Self::Interval(fault) => fault.fmt(f),
+        }
+    }
+}
+
 /// A failure that mirrors the Python control flow.
 ///
 /// `Value` is a `ValueError` and is not swallowed by the beta recursion.
@@ -1103,6 +1193,8 @@ pub enum SiError {
     /// The real-line Kemble integrator refused its family or its result.
     #[cfg(feature = "thimble")]
     Thimble(ThimbleRefusal),
+    /// A Chebyshev or MPFR certificate refused its input or its result.
+    Uncertified(Uncertified),
 }
 
 /// A curvature-cache budget was exhausted.
@@ -1437,6 +1529,9 @@ impl SiError {
     #[cfg(feature = "thimble")]
     pub fn thimble(refusal: ThimbleRefusal) -> Self {
         SiError::Thimble(refusal)
+    }
+    pub fn uncertified(refusal: Uncertified) -> Self {
+        SiError::Uncertified(refusal)
     }
 }
 
@@ -2247,6 +2342,7 @@ impl fmt::Display for SiError {
             ),
             #[cfg(feature = "thimble")]
             SiError::Thimble(refusal) => write!(f, "{refusal}"),
+            SiError::Uncertified(refusal) => refusal.fmt(f),
         }
     }
 }
@@ -2541,6 +2637,12 @@ impl From<rgmin::quadrature::QuadratureError> for SiError {
     }
 }
 
+impl From<MpfrChebError> for SiError {
+    fn from(fault: MpfrChebError) -> Self {
+        SiError::Uncertified(Uncertified::Interval(fault))
+    }
+}
+
 impl From<gauss_jacobi_quad::SpectralError> for SiError {
     fn from(error: gauss_jacobi_quad::SpectralError) -> Self {
         SiError::Spectral(error)
@@ -2559,6 +2661,33 @@ impl From<gauss_jacobi_quad::EvaluationError<SiError>> for SiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_mpfr_interval_refusal_is_an_uncertified_interval() {
+        let fault = MpfrChebError::Domain("an MPFR input is not finite");
+        assert!(matches!(
+            SiError::from(fault),
+            SiError::Uncertified(Uncertified::Interval(MpfrChebError::Domain(message)))
+                if message == "an MPFR input is not finite"
+        ));
+        assert_eq!(
+            Uncertified::NoChebyshevDegree { tolerance: 1.0e-6 }.to_string(),
+            "no Chebyshev degree meets the tolerance 1.000e-6 on this ellipse"
+        );
+        assert_eq!(
+            Uncertified::DegreeRemainder {
+                degree: 4,
+                remainder: 0.5,
+                tolerance: 0.25,
+            }
+            .to_string(),
+            "Chebyshev degree 4 leaves a remainder 5.000e-1 above the tolerance 2.500e-1"
+        );
+        assert_eq!(
+            Uncertified::ExponentialOverflow { argument: 800.0 }.to_string(),
+            "the exponential upper bound overflowed at argument 8.000000e2"
+        );
+    }
 
     #[test]
     fn spectral_errors_remain_typed() {

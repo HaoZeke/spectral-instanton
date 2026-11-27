@@ -4,9 +4,9 @@
 #![deny(unreachable_patterns)]
 
 use spectral_instanton::{
-    Acc1xRefusal, BudgetRefusal, CheckpointRefusal, DtnRefusal, KrylovRefusal, NumericRefusal,
-    PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal, SectorRefusal, ShapeContext,
-    ShapeRefusal, SiError, SpdRefusal,
+    Acc1xRefusal, BudgetRefusal, CertifiedQuantity, CheckpointRefusal, DtnRefusal, KrylovRefusal,
+    NumericRefusal, PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal, SectorRefusal,
+    ShapeContext, ShapeRefusal, SiError, SpdRefusal, Uncertified,
 };
 
 fn known(e: &SiError) -> &'static str {
@@ -85,7 +85,8 @@ fn known(e: &SiError) -> &'static str {
         | SiError::UnstableReactant { .. }
         | SiError::InconsistentCurvature { .. }
         | SiError::Budget(_)
-        | SiError::UnpricedColumnRoundoff { .. } => "known",
+        | SiError::UnpricedColumnRoundoff { .. }
+        | SiError::Uncertified(_) => "known",
         #[cfg(feature = "thimble")]
         SiError::Thimble(_) => "known",
         _ => "later",
@@ -218,6 +219,7 @@ fn variants_on_this_enum_are_not_filed_as_later() {
             injected: 1.0e-8,
             lower: 0.0,
         }),
+        SiError::uncertified(Uncertified::Invalid(CertifiedQuantity::BernsteinEllipse)),
     ];
     for error in &current {
         assert_eq!(known(error), "known", "{error}");

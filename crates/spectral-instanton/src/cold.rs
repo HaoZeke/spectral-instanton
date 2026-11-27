@@ -43,8 +43,10 @@ use crate::error::{
     CoupledRefusal, DtnRefusal, DtnStage, FdJetRefusal, Gamma2Refusal, GoldenRefusal, InertiaStage,
     KrylovRefusal, MorseIndexRefusal, NextOrderRefusal, NodalRefusal, NumericRefusal,
     PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal, SectorRefusal, ShapeContext,
-    ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal, TwoLoopRefusal,
+    ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal, TwoLoopRefusal, Uncertified,
+    CertifiedQuantity,
 };
+use crate::mpfr_error::MpfrChebError;
 use crate::fdjet::HessianStepPair;
 use crate::galerkin::{self, dealias_m, KrylovTrace, MinresOutcome, HALVING};
 use crate::linalg;
@@ -13318,6 +13320,176 @@ fn read_prefactor(inp: &mut Get<'_>) -> Result<PrefactorRefusal, SiError> {
     }
 }
 
+fn quantity_tag(quantity: CertifiedQuantity) -> u8 {
+    match quantity {
+        CertifiedQuantity::BernsteinEllipse => 1,
+        CertifiedQuantity::InterpolationTolerance => 2,
+        CertifiedQuantity::ExponentialArgument => 3,
+        CertifiedQuantity::ExponentialRange => 4,
+        CertifiedQuantity::SizingCurvature => 5,
+        CertifiedQuantity::ChebyshevRemainder => 6,
+        CertifiedQuantity::OutwardSum => 7,
+        CertifiedQuantity::OutwardProduct => 8,
+        CertifiedQuantity::LobattoMass => 9,
+        CertifiedQuantity::HalfPeriod => 10,
+    }
+}
+
+fn quantity_from_tag(tag: u8) -> Result<CertifiedQuantity, SiError> {
+    match tag {
+        1 => Ok(CertifiedQuantity::BernsteinEllipse),
+        2 => Ok(CertifiedQuantity::InterpolationTolerance),
+        3 => Ok(CertifiedQuantity::ExponentialArgument),
+        4 => Ok(CertifiedQuantity::ExponentialRange),
+        5 => Ok(CertifiedQuantity::SizingCurvature),
+        6 => Ok(CertifiedQuantity::ChebyshevRemainder),
+        7 => Ok(CertifiedQuantity::OutwardSum),
+        8 => Ok(CertifiedQuantity::OutwardProduct),
+        9 => Ok(CertifiedQuantity::LobattoMass),
+        10 => Ok(CertifiedQuantity::HalfPeriod),
+        _ => Err(SiError::runtime(
+            "cold checkpoint certificate quantity is unknown",
+        )),
+    }
+}
+
+const MPFR_TEXTS: &[&str] = &[
+    "MPFR interval endpoints are not finite and ordered",
+    "a CoupledWell orbit needs two coordinates in every finite mode",
+    "a Lobatto interpolant requires positive degree",
+    "a chirped-cosine coefficient is not finite",
+    "an HVP direction component is not finite",
+    "an MPFR endpoint is outside the binary64 range",
+    "an MPFR input is not finite",
+    "an MPFR interval operation produced a non-finite endpoint",
+    "arccos requires an interval contained in [-1, 1]",
+    "dimension text",
+    "division by an interval containing zero",
+    "domain text",
+    "indeterminate text",
+    "logarithm requires a positive interval",
+    "square root requires a nonnegative interval",
+    "the Bernstein Hessian bound must be nonnegative",
+    "the Chebyshev degree exceeds 1048576",
+    "the CoupledWell energy scale must be positive and finite",
+    "the Lobatto node count overflowed",
+    "the Lobatto sample index is out of range",
+    "the barycentric argument overlaps multiple Lobatto node intervals",
+    "the barycentric denominator interval contains zero",
+    "the chirp centre must be finite and inside (0, pi)",
+    "the chirp width must be positive and finite",
+    "the chirped-cosine coefficient length overflowed",
+    "the complete Bernstein rho interval must exceed one",
+    "the recentered barycentric denominator interval contains zero",
+    "the recentered barycentric denominator overlaps another node",
+];
+
+fn mpfr_text(inp: &mut Get<'_>) -> Result<&'static str, SiError> {
+    let text = get_text(inp)?;
+    MPFR_TEXTS
+        .iter()
+        .copied()
+        .find(|name| *name == text)
+        .ok_or_else(|| SiError::runtime(format!("cold checkpoint MPFR text is unknown ({text})")))
+}
+
+fn write_mpfr(out: &mut Put, fault: &MpfrChebError) -> Result<(), SiError> {
+    match fault {
+        MpfrChebError::Precision { bits, required } => {
+            out.u8(1);
+            out.u64(u64::from(*bits));
+            out.u64(u64::from(*required));
+        }
+        MpfrChebError::Dimension(message) => {
+            out.u8(2);
+            put_text(out, message)?;
+        }
+        MpfrChebError::Domain(message) => {
+            out.u8(3);
+            put_text(out, message)?;
+        }
+        MpfrChebError::Indeterminate(message) => {
+            out.u8(4);
+            put_text(out, message)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_mpfr(inp: &mut Get<'_>) -> Result<MpfrChebError, SiError> {
+    match inp.u8()? {
+        1 => {
+            let bits = u32::try_from(inp.u64()?)
+                .map_err(|_| SiError::runtime("a cold checkpoint MPFR precision does not fit"))?;
+            let required = u32::try_from(inp.u64()?)
+                .map_err(|_| SiError::runtime("a cold checkpoint MPFR precision does not fit"))?;
+            Ok(MpfrChebError::Precision { bits, required })
+        }
+        2 => Ok(MpfrChebError::Dimension(mpfr_text(inp)?)),
+        3 => Ok(MpfrChebError::Domain(mpfr_text(inp)?)),
+        4 => Ok(MpfrChebError::Indeterminate(mpfr_text(inp)?)),
+        _ => Err(SiError::runtime("cold checkpoint MPFR tag is unknown")),
+    }
+}
+
+fn write_uncertified(out: &mut Put, refusal: &Uncertified) -> Result<(), SiError> {
+    match refusal {
+        Uncertified::Invalid(quantity) => {
+            out.u8(1);
+            out.u8(quantity_tag(*quantity));
+        }
+        Uncertified::Overflow(quantity) => {
+            out.u8(2);
+            out.u8(quantity_tag(*quantity));
+        }
+        Uncertified::NoChebyshevDegree { tolerance } => {
+            out.u8(3);
+            out.f64(*tolerance);
+        }
+        Uncertified::DegreeRemainder {
+            degree,
+            remainder,
+            tolerance,
+        } => {
+            out.u8(4);
+            put_usize(out, *degree)?;
+            out.f64(*remainder);
+            out.f64(*tolerance);
+        }
+        Uncertified::ExponentialOverflow { argument } => {
+            out.u8(5);
+            out.f64(*argument);
+        }
+        Uncertified::Interval(fault) => {
+            out.u8(6);
+            write_mpfr(out, fault)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_uncertified(inp: &mut Get<'_>) -> Result<Uncertified, SiError> {
+    match inp.u8()? {
+        1 => Ok(Uncertified::Invalid(quantity_from_tag(inp.u8()?)?)),
+        2 => Ok(Uncertified::Overflow(quantity_from_tag(inp.u8()?)?)),
+        3 => Ok(Uncertified::NoChebyshevDegree {
+            tolerance: inp.f64()?,
+        }),
+        4 => Ok(Uncertified::DegreeRemainder {
+            degree: get_usize(inp)?,
+            remainder: inp.f64()?,
+            tolerance: inp.f64()?,
+        }),
+        5 => Ok(Uncertified::ExponentialOverflow {
+            argument: inp.f64()?,
+        }),
+        6 => Ok(Uncertified::Interval(read_mpfr(inp)?)),
+        _ => Err(SiError::runtime(
+            "cold checkpoint certificate tag is unknown",
+        )),
+    }
+}
+
 fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
     match err {
         SiError::Value(text) => {
@@ -13765,6 +13937,10 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
             return Err(SiError::runtime(
                 "cold checkpoint does not store a thimble refusal",
             ));
+        }
+        SiError::Uncertified(refusal) => {
+            out.u8(12);
+            write_uncertified(out, refusal)?;
         }
     }
     Ok(())
@@ -14740,6 +14916,7 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
             };
             Ok(SiError::UnpricedColumnRoundoff { route })
         }
+        12 => Ok(SiError::uncertified(read_uncertified(inp)?)),
         _ => Err(SiError::runtime("cold checkpoint error tag is unknown")),
     }
 }
@@ -15346,6 +15523,7 @@ mod tests {
             SiError::Prefactor(refusal) => cover_prefactor(refusal),
             #[cfg(feature = "thimble")]
             SiError::Thimble(_) => {}
+            SiError::Uncertified(_) => {}
         }
         round_trip_error(err)
     }
@@ -16266,6 +16444,22 @@ mod tests {
                 parity: 0,
             }),
             SiError::prefactor(PrefactorRefusal::NumericalFailure { stage: "named" }),
+            SiError::uncertified(Uncertified::Invalid(CertifiedQuantity::BernsteinEllipse)),
+            SiError::uncertified(Uncertified::Overflow(CertifiedQuantity::HalfPeriod)),
+            SiError::uncertified(Uncertified::NoChebyshevDegree { tolerance: 1.0e-6 }),
+            SiError::uncertified(Uncertified::DegreeRemainder {
+                degree: 4,
+                remainder: 1.0e-3,
+                tolerance: 1.0e-4,
+            }),
+            SiError::uncertified(Uncertified::ExponentialOverflow { argument: 800.0 }),
+            SiError::uncertified(Uncertified::Interval(MpfrChebError::Precision {
+                bits: 2,
+                required: 53,
+            })),
+            SiError::uncertified(Uncertified::Interval(MpfrChebError::Domain(
+                "an MPFR input is not finite",
+            ))),
         ]
     }
 
