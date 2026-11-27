@@ -79,6 +79,7 @@ mod factorized;
 mod fold;
 mod galerkin;
 mod gamma2;
+mod hvp_cheb;
 mod hvp_jet;
 mod next_order;
 mod pinned_flux;
@@ -180,6 +181,7 @@ pub use error::{
     SectorRefusal, ShapeContext, ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal,
     TwoLoopRefusal, Uncertified,
 };
+pub use hvp_cheb::{BernsteinEllipse, HillHessian, LobattoCurvature};
 pub use inertia::{rayleigh_jacobi_weyl_inertia, InertiaCertificate, InertiaFailure};
 pub use factorized::{
     harmonic_factorized_log_q, richardson_in_beads, Factorization, FactorizationRefusal,
