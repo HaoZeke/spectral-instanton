@@ -40,7 +40,7 @@ impl fmt::Display for MpfrChebError {
 
 impl Error for MpfrChebError {}
 
-/// A typed refusal from the interval sector calculation.
+/// Sector refusal reserved for a later unit. This change stops at the Chebyshev sample and the Bernstein degree.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MpfrSectorError {
     Interval(MpfrChebError),

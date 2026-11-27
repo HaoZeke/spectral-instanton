@@ -72,6 +72,8 @@ pub mod dft;
 pub use detprime::LOGDET_HVP;
 mod doublewell;
 mod error;
+#[cfg(feature = "certify-mpfr")]
+pub mod mpfr_cheb;
 pub mod mpfr_error;
 mod factorized;
 mod fold;

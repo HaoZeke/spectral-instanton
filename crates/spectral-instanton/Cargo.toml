@@ -47,6 +47,9 @@ serde_json = "1.0.154"
 toml = "1.2.1"
 csv = "1.4.0"
 pyo3 = { version = "0.30.1", features = ["extension-module"], optional = true }
+# LGPL-3.0-or-later through GMP and MPFR. The `default = []` build uses
+# the `f64` path. `certify-mpfr` links `rug`.
+rug = { version = "1.30.0", default-features = false, features = ["float"], optional = true }
 
 # rgsaddle's crates.io eindir-core 0.6.0 and this crate's eindir-core git pin
 # must resolve to one revision so the C ABI is linked once.
@@ -56,6 +59,9 @@ eindir-core = { git = "https://github.com/HaoZeke/eindir.git", rev = "f3c42130bb
 [features]
 default = []
 con = []
+# MPFR intervals for the CoupledWell Chebyshev HVP. Pulls in LGPL-3.0-or-later
+# rug. Building it needs m4, make, and a C compiler for gmp-mpfr-sys.
+certify-mpfr = ["dep:rug"]
 # Named adapters for an rgpot CPMD evaluator and a gpridge GP mean.
 rgpot = []
 gpridge = []
