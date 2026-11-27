@@ -144,7 +144,9 @@ where
     ///
     /// `Pes::product` can return its error directly. Batch evaluation cannot,
     /// so it returns finite placeholders and requires the caller to fail the
-    /// calculation after reading this latch.
+    /// calculation after reading this latch. The stored error keeps its
+    /// variant. A callback that crossed the rgpot status boundary is already
+    /// [`SiError::Runtime`].
     pub fn take_failure(&mut self) -> Option<SiError> {
         self.failed.take()
     }
@@ -464,7 +466,10 @@ mod tests {
         assert!(got.energy.iter().all(|value| value.is_finite()));
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
         let failure = gate.take_failure().expect("latched failure");
-        assert!(failure.to_string().contains("typed engine failure"));
+        assert!(matches!(
+            failure,
+            SiError::Runtime(message) if message.contains("typed engine failure")
+        ));
         assert!(gate.take_failure().is_none());
     }
 
@@ -509,6 +514,22 @@ mod tests {
         assert_eq!(symmetry.rotations, 0);
         assert!(gate.periodic());
         assert_eq!(gate.spatial_dimension(), Some(2));
+    }
+
+    #[test]
+    fn an_installed_hessian_failure_keeps_its_variant_in_the_latch() {
+        let mut gate = RgpotGate::new(|x: &[f64]| Ok((0.0, vec![0.0; x.len()])));
+        gate.set_hessian(|_| Ok(vec![f64::NAN]));
+        let got = gate.evaluate(&[1.0], 1, 1, 2);
+        assert_eq!(got.energy, vec![0.0]);
+        assert_eq!(got.hessian, Some(vec![0.0]));
+        assert!(got.energy.iter().all(|value| value.is_finite()));
+        assert!(matches!(
+            gate.take_failure(),
+            Some(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("Hessian")
+            })
+        ));
     }
 
     #[test]

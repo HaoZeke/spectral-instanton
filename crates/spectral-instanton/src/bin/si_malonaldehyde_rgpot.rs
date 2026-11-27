@@ -284,6 +284,20 @@ fn certified_bar(solver_bar: f64, half_bar: f64, sensitivity: f64) -> Result<f64
     Ok(bar)
 }
 
+/// A batch evaluation cannot return [`SiError`]. [`RgpotGate::evaluate`] stores
+/// that error and fills the batch with finite zeros. Those zeros pass a
+/// finiteness check, so a cold `Ok` is still a refusal when the latch is set.
+/// The latched error wins over both `Ok` and a later solver error.
+fn promote_latched<F, T>(gate: &mut RgpotGate<F>, result: Result<T, SiError>) -> Result<T, SiError>
+where
+    F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError>,
+{
+    if let Some(error) = gate.take_failure() {
+        return Err(error);
+    }
+    result
+}
+
 /// Load a new engine and drop cached geometries so one solve does not inherit
 /// the previous solve's SCC history or force cache. `step` is the Richardson
 /// length for the solve that follows.
@@ -691,6 +705,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let started = Instant::now();
             let rate = cold_ln_kappa(&mut gate, &system, 1.0 / (KB_DEFAULT * temperature));
+            let rate = promote_latched(&mut gate, rate);
             let wall_s = started.elapsed().as_secs_f64();
             let (forces, hvp_calls, hessian_calls, analytic) = {
                 let guard = host
@@ -751,6 +766,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let half_started = Instant::now();
                 let half = cold_ln_kappa(&mut gate, &system, 1.0 / (KB_DEFAULT * temperature));
+                let half = promote_latched(&mut gate, half);
                 let half_wall = half_started.elapsed().as_secs_f64();
                 let (half_forces, half_hvps, half_hessians) = {
                     let mut guard = host
@@ -846,6 +862,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ColdOptions::default(),
             preconditioner,
         );
+        let rate = promote_latched(&mut gate, rate);
         let after = host
             .lock()
             .map_err(|_| SiError::runtime("rgpot count lock poisoned"))?;
@@ -905,6 +922,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ColdOptions::default(),
             QuarterSymmetry::Auto,
         );
+        let reflected = promote_latched(&mut gate, reflected);
         let after_auto = host
             .lock()
             .map_err(|_| SiError::runtime("rgpot count lock poisoned"))?;
@@ -938,8 +956,8 @@ mod tests {
     use super::{
         at_archive_temperature, certified_bar, max_abs_difference, morse_index_field,
         newton_steps_field, normalized_stencil, parse_arguments_from, parse_positional_temperature,
-        parse_temperature, referee_fields, rotate_hessian_product_to_host, rotate_to_engine,
-        ARCHIVE_LN_KAPPA_100K, ARCHIVE_TEMPERATURE_K, GENERIC_ROTATION,
+        parse_temperature, promote_latched, referee_fields, rotate_hessian_product_to_host,
+        rotate_to_engine, ARCHIVE_LN_KAPPA_100K, ARCHIVE_TEMPERATURE_K, GENERIC_ROTATION,
     };
     use spectral_instanton::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
     use spectral_instanton::ColdPreconditioner;
@@ -947,7 +965,48 @@ mod tests {
     fn parsed(line: &str) -> Result<super::Arguments, SiError> {
         parse_arguments_from(line.split_whitespace().map(str::to_owned))
     }
-    use spectral_instanton::SiError;
+    use spectral_instanton::{Pes, RgpotGate, SiError};
+
+    #[test]
+    fn a_latched_rgpot_failure_refuses_a_finite_placeholder_rate() {
+        let mut gate = RgpotGate::new(|_x: &[f64]| Err(SiError::runtime("typed engine failure")));
+        let got = gate.evaluate(&[1.0, 2.0], 1, 2, 1);
+        assert_eq!(got.energy, vec![0.0]);
+        assert_eq!(got.gradient, Some(vec![0.0, 0.0]));
+        assert!(got
+            .energy
+            .iter()
+            .chain(got.gradient.iter().flatten())
+            .all(|value| value.is_finite()));
+        match promote_latched(&mut gate, Ok(())) {
+            Err(SiError::Runtime(message)) => {
+                assert!(message.contains("typed engine failure"), "{message}");
+            }
+            other => panic!("a latched failure was accepted: {other:?}"),
+        }
+        assert!(gate.take_failure().is_none());
+
+        let mut quiet = RgpotGate::new(|x: &[f64]| Ok((1.0, vec![0.0; x.len()])));
+        assert!(matches!(promote_latched(&mut quiet, Ok(())), Ok(())));
+        assert!(matches!(
+            promote_latched(
+                &mut quiet,
+                Err::<(), _>(SiError::value("Hessian step is not positive"))
+            ),
+            Err(SiError::Value(message)) if message.contains("Hessian step")
+        ));
+
+        let mut latched =
+            RgpotGate::new(|_x: &[f64]| Err(SiError::runtime("typed engine failure")));
+        let _ = latched.evaluate(&[0.0], 1, 1, 0);
+        assert!(matches!(
+            promote_latched(
+                &mut latched,
+                Err::<(), _>(SiError::value("later solver error"))
+            ),
+            Err(SiError::Runtime(message)) if message.contains("typed engine failure")
+        ));
+    }
 
     #[test]
     fn a_temperature_that_is_not_finite_and_positive_is_refused() {

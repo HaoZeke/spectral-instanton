@@ -44,7 +44,10 @@ preconditioner. With neither flag the half route is the saddle-block run at
 100 K. The half rate line carries `ln kappa`, its bit pattern and the bar; the
 archived 100 K kappa and referee are compared only when the temperature is
 100 K. A 100 K refusal is printed as `status=refused` and the process still
-returns success. The nodal comparison is in `docs/measurements/mhz-precond-2.md`.
+returns success. Batch evaluation cannot return an error, so a failed force or
+Hessian is latched and the batch is filled with finite zeros. Each cold solve
+reads that latch. A latched error refuses the route, including when the solver
+returned a finite rate. The nodal comparison is in `docs/measurements/mhz-precond-2.md`.
 
 The H-transfer certificate is the separate `transfer` route. It does not take
 a temperature: the temperatures are 250 K, 200 K and 150 K.
