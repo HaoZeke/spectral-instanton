@@ -10,6 +10,8 @@
 //! tolerance, or remainder.
 
 use crate::error::{CertifiedQuantity, SiError, Uncertified};
+#[cfg(any(feature = "certify-mpfr", test))]
+use crate::mpfr_error::MAX_CHEBYSHEV_DEGREE;
 
 #[cfg(test)]
 const PI: f64 = std::f64::consts::PI;
@@ -184,34 +186,53 @@ fn rho_gap_lower(rho: f64) -> f64 {
     }
 }
 
-/// Upper bound of `(nh + nl) / (dh + dl)`, one ulp above a double-word quotient.
+/// Upper bound of `a + b`. A zero low word leaves the high word unchanged.
+#[cfg(any(feature = "certify-mpfr", test))]
+fn sum_upper(high: f64, low: f64) -> Option<f64> {
+    if low == 0.0 {
+        return high.is_finite().then_some(high);
+    }
+    let sum = high + low;
+    if !sum.is_finite() {
+        return None;
+    }
+    let up = f64::next_up(sum);
+    up.is_finite().then_some(up)
+}
+
+/// Lower bound of `a + b`. A zero low word leaves the high word unchanged.
+#[cfg(any(feature = "certify-mpfr", test))]
+fn sum_lower(high: f64, low: f64) -> Option<f64> {
+    if low == 0.0 {
+        return high.is_finite().then_some(high);
+    }
+    let sum = high + low;
+    if !sum.is_finite() {
+        return None;
+    }
+    let down = f64::next_down(sum);
+    down.is_finite().then_some(down)
+}
+
+/// Upper bound of `(nh + nl) / (dh + dl)`.
+///
+/// The numerator is rounded up and the denominator down, then the division
+/// is rounded up. Forming `q0 * dl` keeps only the error of `q0 * dh`.
+/// That drops the low-word product error once the product is subnormal.
+/// One `next_up` of the short residual then sits below the quotient.
 #[cfg(any(feature = "certify-mpfr", test))]
 fn quotient_up(num: (f64, f64), den: (f64, f64)) -> Option<f64> {
-    let (nh, nl) = num;
-    let (dh, dl) = den;
-    if !(dh.is_finite() && dh > 0.0 && (dh + dl).is_finite() && dh + dl > 0.0) {
+    let numerator = sum_upper(num.0, num.1)?;
+    let denominator = sum_lower(den.0, den.1)?;
+    if !(numerator >= 0.0 && denominator > 0.0) {
         return None;
     }
-    let q0 = nh / dh;
-    if !q0.is_finite() {
+    let quotient = numerator / denominator;
+    if !quotient.is_finite() {
         return None;
     }
-    let (p, e) = two_prod(q0, dh);
-    let (a, a_lo) = two_sum(nh, -p);
-    let (b, b_lo) = two_sum(a, -e);
-    let (c, c_lo) = two_sum(b, nl);
-    let (d, d_lo) = two_sum(c, -(q0 * dl));
-    let residual = d + a_lo + b_lo + c_lo + d_lo;
-    let q = q0 + residual / dh;
-    if !q.is_finite() {
-        return None;
-    }
-    let up = f64::next_up(q);
-    if up.is_finite() {
-        Some(up)
-    } else {
-        None
-    }
+    let up = f64::next_up(quotient);
+    up.is_finite().then_some(up)
 }
 
 /// `4 M ρ^{−n} / (ρ − 1)`, rounded outward.
@@ -353,17 +374,24 @@ pub(crate) fn exp_upper(x: f64) -> Result<f64, SiError> {
 #[cfg(any(feature = "certify-mpfr", test))]
 pub(crate) struct Comparison {
     pub(crate) m_min: f64,
+    pub(crate) curvature_bound: f64,
 }
 
 #[cfg(any(feature = "certify-mpfr", test))]
 pub(crate) fn comparison(
     masses: &[f64],
+    half_period: f64,
     ellipse: &CertifiedEllipse,
 ) -> Result<Comparison, SiError> {
     ellipse_ok(ellipse)?;
     if masses.is_empty() {
         return Err(SiError::uncertified(Uncertified::Invalid(
             CertifiedQuantity::LobattoMass,
+        )));
+    }
+    if !(half_period.is_finite() && half_period > 0.0) {
+        return Err(SiError::uncertified(Uncertified::Invalid(
+            CertifiedQuantity::HalfPeriod,
         )));
     }
     let mut m_min = masses[0];
@@ -377,12 +405,23 @@ pub(crate) fn comparison(
             m_min = mass;
         }
     }
-    Ok(Comparison { m_min })
+    let ratio = ellipse.real_max_norm / m_min;
+    if !(ratio.is_finite() && ratio > 0.0) {
+        return Err(SiError::uncertified(Uncertified::Invalid(
+            CertifiedQuantity::SizingCurvature,
+        )));
+    }
+    let curvature_bound = f64::next_up(ratio);
+    if !(curvature_bound.is_finite() && curvature_bound > 0.0) {
+        return Err(SiError::uncertified(Uncertified::Invalid(
+            CertifiedQuantity::SizingCurvature,
+        )));
+    }
+    Ok(Comparison {
+        m_min,
+        curvature_bound,
+    })
 }
-
-/// Largest degree [`chebyshev_degree`] will certify. A larger estimate is refused.
-#[cfg(any(feature = "certify-mpfr", test))]
-const MAX_CHEBYSHEV_DEGREE: usize = 1_048_576;
 
 /// Lower bound of `tolerance * m_min`.
 ///
@@ -423,6 +462,11 @@ pub(crate) fn chebyshev_degree(
     if !(scale.m_min.is_finite() && scale.m_min > 0.0) {
         return Err(SiError::uncertified(Uncertified::Invalid(
             CertifiedQuantity::LobattoMass,
+        )));
+    }
+    if !(scale.curvature_bound.is_finite() && scale.curvature_bound > 0.0) {
+        return Err(SiError::uncertified(Uncertified::Invalid(
+            CertifiedQuantity::SizingCurvature,
         )));
     }
     if !(tolerance > 0.0 && tolerance.is_finite()) {
@@ -781,9 +825,11 @@ mod tests {
             max_norm: 9.0,
             real_max_norm: 3.0,
         };
-        let scale = comparison(&[6.0, 2.0, 4.0], &ellipse).expect("comparison");
+        let scale = comparison(&[6.0, 2.0, 4.0], 1.5, &ellipse).expect("comparison");
         assert_eq!(scale.m_min, 2.0);
+        assert_eq!(scale.curvature_bound, f64::next_up(1.5));
         let mass = CertifiedQuantity::LobattoMass;
+        let half_period = CertifiedQuantity::HalfPeriod;
         for masses in [
             &[][..],
             &[1.0, 0.0][..],
@@ -793,21 +839,47 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    comparison(masses, &ellipse),
+                    comparison(masses, 1.0, &ellipse),
                     Err(SiError::Uncertified(Uncertified::Invalid(got))) if got == mass
                 ),
                 "{masses:?}"
             );
         }
-        let heavy = comparison(
-            &[1.0e-320],
-            &CertifiedEllipse {
-                real_max_norm: 1.0e300,
-                ..ellipse
-            },
-        )
-        .expect("comparison");
-        assert_eq!(heavy.m_min, 1.0e-320);
+        for half in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                matches!(
+                    comparison(&[1.0], half, &ellipse),
+                    Err(SiError::Uncertified(Uncertified::Invalid(got))) if got == half_period
+                ),
+                "half period {half}"
+            );
+        }
+        assert!(matches!(
+            comparison(
+                &[1.0e-320],
+                1.0,
+                &CertifiedEllipse {
+                    real_max_norm: 1.0e300,
+                    ..ellipse
+                },
+            ),
+            Err(SiError::Uncertified(Uncertified::Invalid(
+                CertifiedQuantity::SizingCurvature
+            )))
+        ));
+        assert!(matches!(
+            comparison(
+                &[f64::MAX],
+                1.0,
+                &CertifiedEllipse {
+                    real_max_norm: f64::MIN_POSITIVE,
+                    ..ellipse
+                },
+            ),
+            Err(SiError::Uncertified(Uncertified::Invalid(
+                CertifiedQuantity::SizingCurvature
+            )))
+        ));
     }
 
     #[test]
@@ -824,7 +896,7 @@ mod tests {
                 max_norm,
                 real_max_norm: 1.0,
             };
-            let scale = comparison(&[m_min], &ellipse).expect("comparison");
+            let scale = comparison(&[m_min], 1.0, &ellipse).expect("comparison");
             let degree = chebyshev_degree(&ellipse, tolerance, &scale, 1).expect("degree");
             let at = chebyshev_remainder(&ellipse, degree).expect("remainder at degree");
             let below = chebyshev_remainder(&ellipse, degree - 1).expect("remainder below");
@@ -845,7 +917,7 @@ mod tests {
             max_norm: 9.0,
             real_max_norm: 3.0,
         };
-        let scale = comparison(&[2.0], &ellipse).expect("comparison");
+        let scale = comparison(&[2.0], 1.0, &ellipse).expect("comparison");
         for tolerance in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert!(
                 matches!(
@@ -879,7 +951,7 @@ mod tests {
             max_norm: 10.0,
             real_max_norm: 1.0,
         };
-        let wide_scale = comparison(&[1.0], &wide).expect("wide comparison");
+        let wide_scale = comparison(&[1.0], 1.0, &wide).expect("wide comparison");
         let wide_degree = chebyshev_degree(&wide, 1.0e-20, &wide_scale, 1).expect("wide degree");
         let wide_remainder = chebyshev_remainder(&wide, wide_degree).expect("wide remainder");
         assert!(wide_degree > 1000);
@@ -908,7 +980,7 @@ mod tests {
             max_norm: 40.0,
             real_max_norm: 1.0,
         };
-        let scale = comparison(&[1.0], &ellipse).expect("comparison");
+        let scale = comparison(&[1.0], 1.0, &ellipse).expect("comparison");
         let degree = chebyshev_degree(&ellipse, tolerance, &scale, 1).expect("degree");
         assert_eq!(degree, 101);
         let remainder = chebyshev_remainder(&ellipse, degree).expect("remainder");
@@ -926,7 +998,7 @@ mod tests {
                 max_norm,
                 real_max_norm: 1.0,
             };
-            let scale = comparison(&[m_min], &ellipse).expect("comparison");
+            let scale = comparison(&[m_min], 1.0, &ellipse).expect("comparison");
             let ln_pref = (4.0 * max_norm).ln() - (rho - 1.0).ln();
             for boundary in [5.0_f64, 12.0, 20.0, 40.0] {
                 let guess = ((ln_pref - boundary * rho.ln()) - m_min.ln()).exp();
@@ -961,7 +1033,7 @@ mod tests {
             max_norm: 1.0,
             real_max_norm: 1.0,
         };
-        let scale = comparison(&[m_min], &ellipse).expect("comparison");
+        let scale = comparison(&[m_min], 1.0, &ellipse).expect("comparison");
         let degree = chebyshev_degree(&ellipse, tolerance, &scale, 1).expect("degree");
         assert_eq!(degree, 50);
         let remainder = chebyshev_remainder(&ellipse, degree).expect("remainder");
@@ -977,11 +1049,26 @@ mod tests {
             max_norm: 1.0,
             real_max_norm: 1.0,
         };
-        let tight_scale = comparison(&[7.0], &tight).expect("comparison");
+        let tight_scale = comparison(&[7.0], 1.0, &tight).expect("comparison");
         let tight_tolerance = 2573485501354549.0;
         let tight_degree =
-            chebyshev_degree(&tight, tight_tolerance, &tight_scale, 1).expect("degree 36");
-        assert_eq!(tight_degree, 36);
+            chebyshev_degree(&tight, tight_tolerance, &tight_scale, 1).expect("degree 37");
+        // The exact tail at degree 36 is still at or below the scaled tolerance.
+        // The outward bar at that degree is not, so the search returns 37.
+        let scaled = f64::next_down(tight_tolerance * 7.0);
+        assert!(tail_covers(scaled, tight.rho, 36, tight.max_norm));
+        assert!(!outward_remainder_meets(
+            chebyshev_remainder(&tight, 36).expect("degree 36 remainder"),
+            tight_tolerance,
+            7.0
+        ));
+        assert_eq!(tight_degree, 37);
+        assert!(tail_covers(
+            chebyshev_remainder(&tight, tight_degree).expect("accepted remainder"),
+            tight.rho,
+            tight_degree,
+            tight.max_norm
+        ));
         assert!(outward_remainder_meets(
             chebyshev_remainder(&tight, tight_degree).expect("remainder"),
             tight_tolerance,
@@ -998,7 +1085,7 @@ mod tests {
             max_norm: 1.0,
             real_max_norm: 1.0,
         };
-        let tail_scale = comparison(&[1.0], &tail).expect("comparison");
+        let tail_scale = comparison(&[1.0], 1.0, &tail).expect("comparison");
         let tail_tolerance = f64::next_down(8.0);
         let tail_degree =
             chebyshev_degree(&tail, tail_tolerance, &tail_scale, 0).expect("degree above 0");
@@ -1011,5 +1098,235 @@ mod tests {
             tail_tolerance,
             1.0
         ));
+    }
+
+    /// Positive binary value `mag * 2^exp`.
+    struct Bin {
+        mag: Vec<u32>,
+        exp: i32,
+    }
+
+    fn mag_trim(mag: &mut Vec<u32>) {
+        while mag.last() == Some(&0) {
+            mag.pop();
+        }
+    }
+
+    fn mag_cmp(left: &[u32], right: &[u32]) -> std::cmp::Ordering {
+        match left.len().cmp(&right.len()) {
+            std::cmp::Ordering::Equal => left.iter().rev().cmp(right.iter().rev()),
+            order => order,
+        }
+    }
+
+    fn mag_shl(mag: &[u32], bits: u32) -> Vec<u32> {
+        if mag.is_empty() || bits == 0 {
+            return mag.to_vec();
+        }
+        let words = (bits / 32) as usize;
+        let rem = bits % 32;
+        let mut out = vec![0u32; words];
+        if rem == 0 {
+            out.extend_from_slice(mag);
+            return out;
+        }
+        let mut carry = 0u32;
+        for &limb in mag {
+            out.push((limb << rem) | carry);
+            carry = limb >> (32 - rem);
+        }
+        if carry != 0 {
+            out.push(carry);
+        }
+        out
+    }
+
+    fn mag_mul(left: &[u32], right: &[u32]) -> Vec<u32> {
+        if left.is_empty() || right.is_empty() {
+            return Vec::new();
+        }
+        let mut out = vec![0u32; left.len() + right.len()];
+        for (i, &ai) in left.iter().enumerate() {
+            let mut carry = 0u64;
+            for (j, &bj) in right.iter().enumerate() {
+                let product = out[i + j] as u64 + ai as u64 * bj as u64 + carry;
+                out[i + j] = product as u32;
+                carry = product >> 32;
+            }
+            let mut k = i + right.len();
+            while carry > 0 {
+                if k == out.len() {
+                    out.push(carry as u32);
+                    break;
+                }
+                let sum = out[k] as u64 + carry;
+                out[k] = sum as u32;
+                carry = sum >> 32;
+                k += 1;
+            }
+        }
+        mag_trim(&mut out);
+        out
+    }
+
+    fn mag_sub(left: &[u32], right: &[u32]) -> Vec<u32> {
+        assert!(
+            right.len() <= left.len(),
+            "binary subtraction went negative"
+        );
+        let mut out = left.to_vec();
+        let mut borrow = 0i64;
+        for i in 0..out.len() {
+            let right_limb = if i < right.len() { right[i] as i64 } else { 0 };
+            let current = out[i] as i64 - right_limb - borrow;
+            if current < 0 {
+                out[i] = (current + (1i64 << 32)) as u32;
+                borrow = 1;
+            } else {
+                out[i] = current as u32;
+                borrow = 0;
+            }
+        }
+        assert_eq!(borrow, 0, "binary subtraction went negative");
+        mag_trim(&mut out);
+        out
+    }
+
+    fn bin_from_f64(value: f64) -> Bin {
+        assert!(value.is_finite() && value > 0.0, "{value}");
+        let bits = value.to_bits();
+        let field = ((bits >> 52) & 0x7ff) as i32;
+        let frac = (bits & ((1u64 << 52) - 1)) as u64;
+        let (significand, exp) = if field == 0 {
+            (frac, -1022 - 52)
+        } else {
+            ((1u64 << 52) | frac, field - 1023 - 52)
+        };
+        let mut mag = vec![significand as u32];
+        let high = (significand >> 32) as u32;
+        if high != 0 {
+            mag.push(high);
+        }
+        Bin { mag, exp }
+    }
+
+    fn bin_mul(left: &Bin, right: &Bin) -> Bin {
+        Bin {
+            mag: mag_mul(&left.mag, &right.mag),
+            exp: left.exp + right.exp,
+        }
+    }
+
+    fn bin_pow(base: &Bin, degree: usize) -> Bin {
+        let mut acc = Bin {
+            mag: vec![1],
+            exp: 0,
+        };
+        for _ in 0..degree {
+            acc = bin_mul(&acc, base);
+        }
+        acc
+    }
+
+    fn bin_sub(left: &Bin, right: &Bin) -> Bin {
+        let base = left.exp.min(right.exp);
+        let left_mag = mag_shl(&left.mag, (left.exp - base) as u32);
+        let right_mag = mag_shl(&right.mag, (right.exp - base) as u32);
+        Bin {
+            mag: mag_sub(&left_mag, &right_mag),
+            exp: base,
+        }
+    }
+
+    fn bin_cmp(left: &Bin, right: &Bin) -> std::cmp::Ordering {
+        if left.exp >= right.exp {
+            mag_cmp(
+                &mag_shl(&left.mag, (left.exp - right.exp) as u32),
+                &right.mag,
+            )
+        } else {
+            mag_cmp(
+                &left.mag,
+                &mag_shl(&right.mag, (right.exp - left.exp) as u32),
+            )
+        }
+    }
+
+    /// `bound * rho^degree * (rho - 1) >= 4 * max_norm`, in exact binary rationals.
+    fn tail_covers(bound: f64, rho: f64, degree: usize, max_norm: f64) -> bool {
+        let rho_exact = bin_from_f64(rho);
+        let gap = bin_sub(&rho_exact, &bin_from_f64(1.0));
+        let power = bin_pow(&rho_exact, degree);
+        let denominator = bin_mul(&power, &gap);
+        let left = bin_mul(&bin_from_f64(bound), &denominator);
+        let right = bin_mul(&bin_from_f64(4.0), &bin_from_f64(max_norm));
+        bin_cmp(&left, &right) != std::cmp::Ordering::Less
+    }
+
+    #[test]
+    fn chebyshev_remainder_stays_above_the_exact_subnormal_tail() {
+        assert!(tail_covers(1.0, 2.0, 3, 2.0));
+        assert!(!tail_covers(f64::next_down(1.0), 2.0, 3, 2.0));
+
+        let rho = 1.01;
+        let max_norm = 1.0e-308;
+        let ellipse = CertifiedEllipse {
+            rho,
+            max_norm,
+            real_max_norm: 1.0,
+        };
+        let stale = f64::from_bits(0x00863fa952a657f1);
+        assert!(
+            !tail_covers(stale, rho, 1, max_norm),
+            "the short bar still covers the exact tail"
+        );
+        let bound = chebyshev_remainder(&ellipse, 1).expect("subnormal remainder");
+        assert!(bound.to_bits() > stale.to_bits());
+        assert!(
+            tail_covers(bound, rho, 1, max_norm),
+            "bound {bound:e} bits {:016x} is below 4 M / (rho (rho - 1))",
+            bound.to_bits()
+        );
+        let scale = comparison(&[1.0], 1.0, &ellipse).expect("comparison");
+        let degree =
+            chebyshev_degree(&ellipse, stale, &scale, 1).expect("degree above the short bar");
+        assert!(degree > 1, "degree {degree} accepted tolerance {stale:e}");
+        let at = chebyshev_remainder(&ellipse, degree).expect("accepted remainder");
+        assert!(at <= stale);
+        assert!(tail_covers(at, rho, degree, max_norm));
+        let previous = chebyshev_remainder(&ellipse, degree - 1).expect("previous");
+        assert!(previous > stale);
+
+        let mut state = 0x00c0_ffee_u64;
+        let mut covered = 0u32;
+        let ceiling = 1.0e-280_f64.to_bits();
+        for _ in 0..256 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let rho = f64::from_bits((1023u64 << 52) | ((state >> 11) % (1u64 << 52)));
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let max_norm = f64::from_bits(1 + state % ceiling);
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let degree = (state % 13) as usize;
+            if !(rho > 1.0 && max_norm.is_finite() && max_norm > 0.0) {
+                continue;
+            }
+            let sample = CertifiedEllipse {
+                rho,
+                max_norm,
+                real_max_norm: 1.0,
+            };
+            match chebyshev_remainder(&sample, degree) {
+                Ok(bound) => {
+                    assert!(
+                        tail_covers(bound, rho, degree, max_norm),
+                        "rho {rho:e} M {max_norm:e} degree {degree} bound {bound:e}"
+                    );
+                    covered += 1;
+                }
+                Err(SiError::Uncertified(_)) => {}
+                Err(err) => panic!("rho {rho:e} M {max_norm:e} degree {degree}: {err}"),
+            }
+        }
+        assert!(covered >= 32, "only {covered} subnormal tails were checked");
     }
 }
