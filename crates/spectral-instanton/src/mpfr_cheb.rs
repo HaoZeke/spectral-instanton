@@ -2,7 +2,8 @@
 //!
 //! Every arithmetic and transcendental endpoint is an MPFR evaluation through
 //! `rug`, with an explicit rounding direction. The caller supplies the
-//! precision. Constructors refuse a precision below two bits.
+//! precision. Constructors refuse a precision below two bits or above
+//! 1_048_576 bits. They also refuse a Chebyshev degree above that same limit.
 //!
 //! # Integration assumptions
 //!
@@ -21,7 +22,7 @@
 use rug::float::{Constant, Round};
 use rug::Float;
 
-pub use crate::mpfr_error::{MpfrChebError, MIN_PRECISION};
+pub use crate::mpfr_error::{MpfrChebError, MAX_CHEBYSHEV_DEGREE, MAX_PRECISION, MIN_PRECISION};
 
 /// MPFR context shared by all values in one certificate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +34,16 @@ impl MpfrContext {
     /// Construct a context at the requested MPFR precision.
     pub fn new(precision: u32) -> Result<Self, MpfrChebError> {
         if precision < MIN_PRECISION {
-            return Err(MpfrChebError::Precision(precision));
+            return Err(MpfrChebError::Precision {
+                bits: precision,
+                required: MIN_PRECISION,
+            });
+        }
+        if precision > MAX_PRECISION {
+            return Err(MpfrChebError::Precision {
+                bits: precision,
+                required: MAX_PRECISION,
+            });
         }
         Ok(Self { precision })
     }
@@ -84,8 +94,23 @@ pub struct MpfrInterval {
 impl MpfrInterval {
     /// Construct a closed interval from MPFR endpoints at one precision.
     pub fn from_bounds(lower: Float, upper: Float) -> Result<Self, MpfrChebError> {
-        if lower.prec() != upper.prec() || lower.prec() < MIN_PRECISION {
-            return Err(MpfrChebError::Precision(lower.prec().min(upper.prec())));
+        if lower.prec() < MIN_PRECISION || upper.prec() < MIN_PRECISION {
+            return Err(MpfrChebError::Precision {
+                bits: lower.prec().min(upper.prec()),
+                required: MIN_PRECISION,
+            });
+        }
+        if lower.prec() > MAX_PRECISION || upper.prec() > MAX_PRECISION {
+            return Err(MpfrChebError::Precision {
+                bits: lower.prec().max(upper.prec()),
+                required: MAX_PRECISION,
+            });
+        }
+        if lower.prec() != upper.prec() {
+            return Err(MpfrChebError::Precision {
+                bits: lower.prec().min(upper.prec()),
+                required: lower.prec().max(upper.prec()),
+            });
         }
         if !lower.is_finite() || !upper.is_finite() || lower > upper {
             return Err(MpfrChebError::Domain(
@@ -371,9 +396,10 @@ fn owned(lower: Float, upper: Float) -> Result<MpfrInterval, MpfrChebError> {
 
 fn common_precision(lhs: &MpfrInterval, rhs: &MpfrInterval) -> Result<u32, MpfrChebError> {
     if lhs.precision() != rhs.precision() {
-        return Err(MpfrChebError::Precision(
-            lhs.precision().min(rhs.precision()),
-        ));
+        return Err(MpfrChebError::Precision {
+            bits: lhs.precision().min(rhs.precision()),
+            required: lhs.precision().max(rhs.precision()),
+        });
     }
     Ok(lhs.precision())
 }
@@ -502,6 +528,11 @@ pub fn coupled_well_lobatto_nodes(
     if degree == 0 {
         return Err(MpfrChebError::Domain(
             "a Lobatto interpolant requires positive degree",
+        ));
+    }
+    if degree > MAX_CHEBYSHEV_DEGREE {
+        return Err(MpfrChebError::Domain(
+            "the Chebyshev degree exceeds 1048576",
         ));
     }
     orbit.validate()?;
@@ -658,12 +689,13 @@ impl CoupledWellHvpInterpolant {
     ///
     /// The argument must be proved disjoint from every node interval.
     /// The denominator must be proved not to contain zero.
-    /// certification is refused. Use [`Self::sample_at_node`] at a node.
+    /// Certification is refused otherwise. Use [`Self::sample_at_node`] at a node.
     pub fn evaluate(&self, argument: &MpfrInterval) -> Result<[MpfrInterval; 2], MpfrChebError> {
         if argument.precision() != self.precision {
-            return Err(MpfrChebError::Precision(
-                argument.precision().min(self.precision),
-            ));
+            return Err(MpfrChebError::Precision {
+                bits: argument.precision().min(self.precision),
+                required: argument.precision().max(self.precision),
+            });
         }
         let context = MpfrContext::new(self.precision)?;
         let zero = context.exact_f64(0.0)?;
@@ -827,8 +859,18 @@ pub fn bernstein_remainder(
     degree: usize,
 ) -> Result<MpfrInterval, MpfrChebError> {
     if max_norm.precision() != context.precision() || rho.precision() != context.precision() {
-        return Err(MpfrChebError::Precision(
-            max_norm.precision().min(rho.precision()),
+        let bits = max_norm
+            .precision()
+            .min(rho.precision())
+            .min(context.precision());
+        return Err(MpfrChebError::Precision {
+            bits,
+            required: context.precision(),
+        });
+    }
+    if degree > MAX_CHEBYSHEV_DEGREE {
+        return Err(MpfrChebError::Domain(
+            "the Chebyshev degree exceeds 1048576",
         ));
     }
     if max_norm.lower < 0 {
@@ -877,8 +919,19 @@ mod tests {
     fn mpfr_library_minimum_is_enforced() {
         assert_eq!(
             MpfrContext::new(MIN_PRECISION - 1),
-            Err(MpfrChebError::Precision(MIN_PRECISION - 1))
+            Err(MpfrChebError::Precision {
+                bits: MIN_PRECISION - 1,
+                required: MIN_PRECISION,
+            })
         );
+        assert_eq!(
+            MpfrContext::new(MAX_PRECISION + 1),
+            Err(MpfrChebError::Precision {
+                bits: MAX_PRECISION + 1,
+                required: MAX_PRECISION,
+            })
+        );
+        assert!(MpfrContext::new(MAX_PRECISION).is_ok());
     }
 
     #[test]
@@ -934,24 +987,63 @@ mod tests {
             sigma,
         };
         let nodes = coupled_well_lobatto_nodes(context, 8, &orbit).expect("CoupledWell nodes");
-        let map = crate::chirp::ChirpMap::new(theta_star, sigma).expect("chirp map");
         let node = &nodes[4];
+        for endpoint in [node.theta.lower(), node.theta.upper()] {
+            let image = chirp_phi(endpoint, theta_star, sigma);
+            assert!(
+                wide(node.phi.lower()) <= image && image <= wide(node.phi.upper()),
+                "phi enclosure misses the high-precision image of a theta endpoint"
+            );
+        }
+        let theta_mid = (node.theta.lower().clone() + node.theta.upper().clone()) / 2;
+        let image = chirp_phi(&theta_mid, theta_star, sigma);
+        assert!(
+            wide(node.phi.lower()) <= image && image <= wide(node.phi.upper()),
+            "phi enclosure misses the high-precision image of the theta midpoint"
+        );
+        // The MPFR theta interval excludes the binary64 midpoint of the outward `f64` bounds.
+        // Its image is not required to lie in `node.phi`.
+        // `ChirpMap::forward` is the production binary64 map.
+        // The comparison checks that map against an independent high-precision image of the same binary64 input.
+        // The certificate interval keeps the width of the enclosure.
         let (theta_lo, theta_hi) = node.theta.bounds_f64().expect("theta bounds");
         let theta = (theta_lo + theta_hi) * 0.5;
+        let map = crate::chirp::ChirpMap::new(theta_star, sigma).expect("chirp map");
         let phi_ref = map.forward(theta).expect("forward");
+        let image_f64 = chirp_phi(&Float::with_val(WIDE, theta), theta_star, sigma).to_f64();
+        let gap = (phi_ref - image_f64).abs();
+        let gap_scale = if phi_ref.abs() > 1.0 {
+            phi_ref.abs()
+        } else {
+            1.0
+        };
+        assert!(
+            gap <= 16.0 * f64::EPSILON * gap_scale,
+            "binary64 chirp cross-check {phi_ref} differs from the high-precision image {image_f64} by {gap:e}"
+        );
         let (phi_lo, phi_hi) = node.phi.bounds_f64().expect("phi bounds");
         assert!(
-            phi_lo - 1.0e-8 <= phi_ref && phi_ref <= phi_hi + 1.0e-8,
-            "phi [{phi_lo}, {phi_hi}] does not meet the chirp map value {phi_ref}"
-        );
-        assert!(
-            (phi_ref - theta).abs() > 1.0e-2,
-            "chirp image {phi_ref} sits on theta {theta}"
+            (image_f64 - theta).abs() > 1.0e-2,
+            "chirp image {image_f64} sits on theta {theta}"
         );
         assert!(
             phi_hi < theta - 1.0e-3 || phi_lo > theta + 1.0e-3,
             "phi [{phi_lo}, {phi_hi}] meets theta {theta}"
         );
+    }
+
+    /// Point evaluation of the chirp formula, independent of the interval code.
+    fn chirp_phi(theta: &Float, theta_star: f64, sigma: f64) -> Float {
+        let theta = Float::with_val(WIDE, theta);
+        let theta_star = Float::with_val(WIDE, theta_star);
+        let sigma = Float::with_val(WIDE, sigma);
+        let u_star = theta_star.cos();
+        let one = Float::with_val(WIDE, 1);
+        let s_plus = ((one - u_star.clone()) / sigma.clone()).asinh();
+        let s_minus = ((Float::with_val(WIDE, -1) - u_star.clone()) / sigma.clone()).asinh();
+        let s = ((theta.cos() - u_star) / sigma).asinh();
+        let numerator = Float::with_val(WIDE, 2) * s.clone() - s_plus.clone() - s_minus.clone();
+        (numerator / (s_plus - s_minus)).acos()
     }
 
     #[test]
@@ -1003,6 +1095,18 @@ mod tests {
             &interval_direction,
         )
         .expect("interval HVP");
+        let truth = coupled_hvp_wide(1.0, geometry[0], geometry[1], direction[0], direction[1]);
+        let uncoupled = uncoupled_hxx_wide(1.0, geometry[0]) * Float::with_val(WIDE, direction[0]);
+        assert!(
+            truth[0] != uncoupled,
+            "the alpha coupling left the longitudinal product unchanged"
+        );
+        for (interval, value) in enclosed.iter().zip(&truth) {
+            assert!(
+                wide(interval.lower()) <= *value && *value <= wide(interval.upper()),
+                "interval misses the high-precision coupled product"
+            );
+        }
         let mut pes = CoupledWell::new(1.0);
         let reference = pes
             .directional(&geometry, &direction)
@@ -1012,6 +1116,38 @@ mod tests {
             let (lower, upper) = interval.bounds_f64().expect("binary64 bounds");
             assert!(lower - roundoff <= *value && *value <= upper + roundoff);
         }
+    }
+
+    /// Closed-form coupled product at high precision, independent of the interval code.
+    fn coupled_hvp_wide(v0: f64, x: f64, y: f64, vx: f64, vy: f64) -> [Float; 2] {
+        let v0 = Float::with_val(WIDE, v0);
+        let x = Float::with_val(WIDE, x);
+        let y = Float::with_val(WIDE, y);
+        let vx = Float::with_val(WIDE, vx);
+        let vy = Float::with_val(WIDE, vy);
+        let x0 = Float::with_val(WIDE, 5) * v0.clone().sqrt();
+        let u = x.clone() / x0.clone();
+        let hess_x = Float::with_val(WIDE, 4) * v0.clone() / x0.clone().square()
+            * (Float::with_val(WIDE, 3) * u.square() - 1);
+        let alpha = x0.clone().recip();
+        let spring = Float::with_val(WIDE, 8) * v0 / x0.square();
+        let transverse = y - alpha.clone() * x.clone().square();
+        let dp_dx = Float::with_val(WIDE, -2) * alpha.clone() * x;
+        let hxx = hess_x
+            + spring.clone()
+                * (dp_dx.clone().square() + transverse * (Float::with_val(WIDE, -2) * alpha));
+        let hxy = spring.clone() * dp_dx;
+        [
+            hxx * vx.clone() + hxy.clone() * vy.clone(),
+            hxy * vx + spring * vy,
+        ]
+    }
+
+    fn uncoupled_hxx_wide(v0: f64, x: f64) -> Float {
+        let v0 = Float::with_val(WIDE, v0);
+        let x0 = Float::with_val(WIDE, 5) * v0.clone().sqrt();
+        let u = Float::with_val(WIDE, x) / x0.clone();
+        Float::with_val(WIDE, 4) * v0 / x0.square() * (Float::with_val(WIDE, 3) * u.square() - 1)
     }
 
     #[test]
@@ -1316,11 +1452,17 @@ mod tests {
         );
         assert_eq!(
             MpfrInterval::from_bounds(rounded(bits, 0.5), rounded(bits + 1, 1.0)).err(),
-            Some(MpfrChebError::Precision(bits))
+            Some(MpfrChebError::Precision {
+                bits,
+                required: bits + 1,
+            })
         );
         assert_eq!(
             numerator.add(&interval(bits + 1, 1.0, 2.0)).err(),
-            Some(MpfrChebError::Precision(bits))
+            Some(MpfrChebError::Precision {
+                bits,
+                required: bits + 1,
+            })
         );
     }
 
@@ -1328,7 +1470,10 @@ mod tests {
     fn from_bounds_needs_two_bits_and_two_finite_endpoints() {
         assert_eq!(
             MpfrInterval::from_bounds(rounded(1, 0.5), rounded(1, 1.0)).err(),
-            Some(MpfrChebError::Precision(1))
+            Some(MpfrChebError::Precision {
+                bits: 1,
+                required: MIN_PRECISION,
+            })
         );
         let narrowest =
             MpfrInterval::from_bounds(rounded(MIN_PRECISION, 0.5), rounded(MIN_PRECISION, 1.0))
@@ -1527,7 +1672,15 @@ mod tests {
             theta_star: 1.0,
             sigma: 0.2,
         };
-        assert!(nodes(base).is_ok());
+        let built = nodes(base).expect("valid orbit");
+        assert_eq!(built.len(), 5);
+        assert!(built[0].u.contains_f64(1.0));
+        assert!(built[4].u.contains_f64(-1.0));
+        assert!(built[4].phi.contains_f64(0.0));
+        assert!(contains_binary64_rounding(
+            &built[0].phi,
+            std::f64::consts::PI
+        ));
         let dimension = MpfrChebError::Dimension(
             "a CoupledWell orbit needs two coordinates in every finite mode",
         );
@@ -1578,6 +1731,12 @@ mod tests {
             coupled_well_lobatto_nodes(context, 0, &base).err(),
             Some(MpfrChebError::Domain(
                 "a Lobatto interpolant requires positive degree"
+            ))
+        );
+        assert_eq!(
+            coupled_well_lobatto_nodes(context, MAX_CHEBYSHEV_DEGREE + 1, &base).err(),
+            Some(MpfrChebError::Domain(
+                "the Chebyshev degree exceeds 1048576"
             ))
         );
         for v0 in [0.0, -1.0, f64::NAN, f64::INFINITY] {
@@ -1749,9 +1908,11 @@ mod tests {
         let other_precision = interval(96, 0.1, 0.1);
         assert!(matches!(
             interpolant.evaluate(&other_precision),
-            Err(MpfrChebError::Precision(_))
+            Err(MpfrChebError::Precision { .. })
         ));
-        assert!(interpolant.sample_at_node(6).is_ok());
+        let sample = interpolant.sample_at_node(6).expect("endpoint sample");
+        assert!(sample[0].contains_f64(-2.0));
+        assert!(sample[1].contains_f64(-4.0));
         assert!(matches!(
             interpolant.sample_at_node(7),
             Err(MpfrChebError::Dimension(_))
@@ -1938,11 +2099,23 @@ mod tests {
         let narrow = MpfrContext::new(32).expect("context");
         assert_eq!(
             bernstein_remainder(context, &narrow.exact_f64(3.0).expect("M"), &rho, 4).err(),
-            Some(MpfrChebError::Precision(32))
+            Some(MpfrChebError::Precision {
+                bits: 32,
+                required: context.precision(),
+            })
         );
         assert_eq!(
             bernstein_remainder(context, &max_norm, &narrow.exact_f64(1.2).expect("rho"), 4).err(),
-            Some(MpfrChebError::Precision(32))
+            Some(MpfrChebError::Precision {
+                bits: 32,
+                required: context.precision(),
+            })
+        );
+        assert_eq!(
+            bernstein_remainder(context, &max_norm, &rho, MAX_CHEBYSHEV_DEGREE + 1).err(),
+            Some(MpfrChebError::Domain(
+                "the Chebyshev degree exceeds 1048576"
+            ))
         );
     }
 }

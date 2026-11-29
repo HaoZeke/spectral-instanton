@@ -10,12 +10,18 @@ use std::fmt;
 /// MPFR's smallest supported precision.
 pub const MIN_PRECISION: u32 = 2;
 
+/// Largest MPFR precision the certificate will run.
+pub const MAX_PRECISION: u32 = 1_048_576;
+
+/// Largest Chebyshev degree the certificate will run. A larger estimate is refused.
+pub const MAX_CHEBYSHEV_DEGREE: usize = MAX_PRECISION as usize;
+
 /// Errors reported by the rigorous Chebyshev primitives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MpfrChebError {
-    /// The requested MPFR precision was below [`MIN_PRECISION`].
-    Precision(u32),
-    /// Input dimensions do not describe a two-coordinate finite orbit.
+    /// `bits` differs from the precision `required`.
+    Precision { bits: u32, required: u32 },
+    /// Input dimensions differ from a two-coordinate finite orbit.
     Dimension(&'static str),
     /// A numeric input was outside its documented mathematical domain.
     Domain(&'static str),
@@ -27,9 +33,9 @@ pub enum MpfrChebError {
 impl fmt::Display for MpfrChebError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Precision(bits) => write!(
+            Self::Precision { bits, required } => write!(
                 f,
-                "MPFR precision {bits} is below the required {MIN_PRECISION} bits"
+                "MPFR precision {bits} does not meet the required {required} bits"
             ),
             Self::Dimension(message) | Self::Domain(message) | Self::Indeterminate(message) => {
                 f.write_str(message)
@@ -115,8 +121,25 @@ mod tests {
     fn every_refusal_displays_its_message() {
         let cheb = [
             (
-                MpfrChebError::Precision(1),
-                "MPFR precision 1 is below the required 2 bits",
+                MpfrChebError::Precision {
+                    bits: 1,
+                    required: MIN_PRECISION,
+                },
+                "MPFR precision 1 does not meet the required 2 bits",
+            ),
+            (
+                MpfrChebError::Precision {
+                    bits: 32,
+                    required: 96,
+                },
+                "MPFR precision 32 does not meet the required 96 bits",
+            ),
+            (
+                MpfrChebError::Precision {
+                    bits: MAX_PRECISION + 1,
+                    required: MAX_PRECISION,
+                },
+                "MPFR precision 1048577 does not meet the required 1048576 bits",
             ),
             (MpfrChebError::Dimension("dimension text"), "dimension text"),
             (MpfrChebError::Domain("domain text"), "domain text"),
@@ -130,8 +153,11 @@ mod tests {
         }
         let sector = [
             (
-                MpfrSectorError::Interval(MpfrChebError::Precision(1)),
-                "MPFR precision 1 is below the required 2 bits",
+                MpfrSectorError::Interval(MpfrChebError::Precision {
+                    bits: 1,
+                    required: MIN_PRECISION,
+                }),
+                "MPFR precision 1 does not meet the required 2 bits",
             ),
             (MpfrSectorError::Shape("shape text"), "shape text"),
             (
