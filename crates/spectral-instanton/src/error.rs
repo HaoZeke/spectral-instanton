@@ -766,7 +766,10 @@ impl fmt::Display for ThimbleRefusal {
 }
 
 /// A quantity a Chebyshev certificate checked before it would return a value.
+///
+/// Later units add variants. A match outside this crate keeps a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CertifiedQuantity {
     BernsteinEllipse,
     InterpolationTolerance,
@@ -782,7 +785,10 @@ pub enum CertifiedQuantity {
 
 /// Why a Chebyshev certificate was refused. Variants carry the numbers the
 /// refusal compared.
+///
+/// Later units add variants. A match outside this crate keeps a wildcard arm.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Uncertified {
     /// The quantity is not positive, finite, or consistent.
     Invalid(CertifiedQuantity),

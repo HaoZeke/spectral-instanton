@@ -13,7 +13,7 @@ Rebuild onto current `develop`. The source tip is `b9762f993b96e78673a2d2471d7f2
 - The test `cbe_lobatto_refuses_an_unproved_ellipse`. It calls `cold_ln_kappa_hill` and expects `MissingBound::CbeBernsteinHvp`.
 - `MpfrSectorError` and `SectorKind` are already in `mpfr_error.rs`.
 
-Extend `CertifiedQuantity` and `Uncertified`, and add `MissingBound`, with the source variants this branch does not carry:
+Extend `CertifiedQuantity` and `Uncertified`, and add `MissingBound`, with the source variants still missing from this branch. Both enums are `#[non_exhaustive]`. A match outside this crate names the variants it knows and keeps a wildcard arm.
 
 - `Uncertified`: `FeatureDisabled`, `MissingBound`, `SampledRadius`, `RemainderAboveEta`, `DeterminantRadius`, `CertificationBar`, `Sector`
 - `MissingBound`: `CoupledWellMpfrHvp`, `OrbitEllipseHvpOrHessian`, `RealSegmentHessian`, `RgpotBernsteinHvp`, `CbeBernsteinHvp`
