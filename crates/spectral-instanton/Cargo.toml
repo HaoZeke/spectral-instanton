@@ -22,9 +22,9 @@ libc = "0.2"
 libm = "=0.2.16"
 libloading = "0.8"
 # 81f0a09 is linkcell main, package 0.4.3, with the Hilbert partition.
-# The image helper stays on 0.2.3, which satisfies linkcell's 0.2 requirement.
 linkcell = { version = "=0.4.3", git = "https://github.com/d-SEAMS/linkcell", rev = "81f0a09ad6ddff943eeff7d646911f3be06a2101", default-features = false }
 minimage = { version = "=0.2.3", default-features = false, features = ["capi"] }
+# minimage stays on 0.2.3, which satisfies linkcell's 0.2 requirement.
 # 17d1a1e2 is feat/release-0.23.0, package 0.24.0, with mimalloc opt-in.
 # Repin to the v0.24.0 tag once that tag is cut and its CI is green.
 readcon-core = { git = "https://github.com/lode-org/readcon-core.git", rev = "17d1a1e2120477083cb3a9650d70a5a9399ca1cb", default-features = false }
@@ -36,8 +36,8 @@ rgmin = { version = "=0.7.0", git = "https://github.com/OmniPotentRPC/rgmin", re
 # 597e48a3 is public rgmin develop with the restarted flexible GMRES kit,
 # used for rgmin::krylov and chirp AAA pole fits. The optimizers stay on the rgmin pin above.
 rgmin-krylov = { package = "rgmin", version = "=0.8.0", git = "https://github.com/OmniPotentRPC/rgmin", rev = "597e48a36d81477b64d12068787f8c357c0982de", default-features = false }
-# Rev pin for the rgsaddle feat/el15 merge (OmniPotentRPC/rgsaddle PR 229).
 rgsaddle = { git = "https://github.com/OmniPotentRPC/rgsaddle", rev = "436858cb2c07147a0647feb33318166aa5705992", default-features = false, features = ["faer"] }
+# Rev pin for rgsaddle 436858cb2c07147a0647feb33318166aa5705992 (feat/el15 merge, OmniPotentRPC/rgsaddle PR 229).
 rgpot-core = { git = "https://github.com/OmniPotentRPC/rgpot", rev = "d8b35c25402a56c2f0cd9ccb3c0d95693be7723d", default-features = false, features = ["engine"] }
 rustfft = "6.2"
 twofloat = "0.8.4"

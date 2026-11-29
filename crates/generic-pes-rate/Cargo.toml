@@ -17,8 +17,8 @@ publish = false
 [dependencies]
 gauss-jacobi-quad = { git = "https://github.com/HaoZeke/GaussJacobiQuad.git", rev = "eb7c8b713da5f25cb151b96e07fdf0d1c20e51ec", default-features = false, features = ["spectral"] }
 ndarray = "0.17"
-# Rev pin for the rgsaddle feat/el15 merge (OmniPotentRPC/rgsaddle PR 229).
 rgsaddle = { git = "https://github.com/OmniPotentRPC/rgsaddle", rev = "436858cb2c07147a0647feb33318166aa5705992", default-features = false, features = ["faer"] }
+# Rev pin for rgsaddle 436858cb2c07147a0647feb33318166aa5705992 (feat/el15 merge, OmniPotentRPC/rgsaddle PR 229).
 rustfft = "6.2"
 
 [lib]
