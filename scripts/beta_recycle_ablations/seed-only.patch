@@ -1,0 +1,37 @@
+diff --git a/crates/spectral-instanton/src/cold.rs b/crates/spectral-instanton/src/cold.rs
+--- a/crates/spectral-instanton/src/cold.rs
++++ b/crates/spectral-instanton/src/cold.rs
+@@ -2006,32 +2006,8 @@ fn correct_seeded_rate<P: Pes>(
+         map,
+     };
+     let target = tol / (point.coeff.len() as f64).sqrt();
+     let delta_lam = beta.ln() - point.lam;
+-    if delta_lam != 0.0 {
+-        let local = machine.local(&point)?;
+-        let pre = machine.precond(&local, point.k_count)?;
+-        let mut rhs = local.rq_lam.clone();
+-        for value in &mut rhs {
+-            *value = -*value;
+-        }
+-        let rhs_norm = norm(&pre.apply(&rhs));
+-        if rhs_norm.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+-            return Err(SiError::runtime("the beta tangent right hand side is zero"));
+-        }
+-        let tangent = machine.solve(
+-            &local,
+-            &pre,
+-            point.k_count,
+-            &rhs,
+-            HALVING * target / rhs_norm,
+-        )?;
+-        let delta_coeff = machine.scaled(&tangent, point.k_count);
+-        for (coefficient, tangent) in point.coeff.iter_mut().zip(delta_coeff) {
+-            *coefficient += delta_lam * tangent;
+-        }
+-        point.lam = beta.ln();
+-        machine.solve_guess = Some(tangent);
+-    }
++    point.lam = beta.ln();
+     let step = if delta_lam == 0.0 { 1.0 } else { delta_lam.abs() };
+     let mut radius = RtrRadius::new(step);
+     let mut corrected = match machine.correct(

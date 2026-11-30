@@ -1,0 +1,63 @@
+== 3b0a53b0 refactor(orbit): expose the mode-scan loop of the surrogate orbit
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== 69884d91 feat(gpridge): acquire true points and read the posterior variance
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== 42b54094 feat(gp-local): refine a gpridge surface along the instanton orbit
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== 49c6b08d feat(bin): si-gpridge-local, the local-GP rate on H+CH4 and the proton well
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== 43e66379 feat(gp-local): take the fluctuation curvature from true products
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== 422e6eb2 style(gp-local): iterate the chart products and pass the saddle seed to the mode scan
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== 9c71c5bd fix(gp-local): refuse a rate built on curvature the model never trained on
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== d2532783 feat(gp-local): time each kind of gpridge and true call per round
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== 6cc32c8c feat(gp-local): stop a surrogate solve at a round budget with a typed refusal
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== dd1a4127 docs(gp-local): record the cost of the local-GP rate on H+CH4 with its logs
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== 30646720 docs(gp-local): state only what the committed cost logs show
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== 35e63ed3 test(gp-local): reproduce a stale settled rate and mixed-unit acquisition
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== 5ea26982 fix(gp-local): settle only on a round that acquired nothing after its rate
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== 8d935c88 fix(gp-local): judge acquisition by an energy-scale variance, not a unit mix
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== 66b08ad8 test(gp-local): pin the settle bar, the final stage and the energy bar
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== 91499190 test(gp-local): reproduce converged with a rate outside the bar
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== b178a524 feat(cold): correct an already converged orbit on another surface
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== 15e5c1c9 fix(gp-local): report converged only after a true-engine validation of the settled orbit
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== 5f4ac392 test(cold): bound the work of correcting a converged orbit at its own beta
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== a8f3054f test(gp-local): hold the non-finite checks, the capability claim and the panic split of the true view
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)
+== last commit (checked as c09e255e, before the gate logs were added to it) docs(gp-local): measure the validated stop against the old and unvalidated rows
+cargo check --locked --tests --all-targets  -> 0 (0 errors)
+cargo check --locked --tests --all-targets --features gpridge -> 0 (0 errors)

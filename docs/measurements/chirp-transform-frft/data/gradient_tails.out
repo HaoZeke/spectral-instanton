@@ -1,0 +1,21 @@
+proton_150 modes probed 40 full dual norm 0.2267
+   k>=8: tail l2 dual norm 1.0443e-01, sup per-mode |g_k| 2.7623e-02
+   k>=12: tail l2 dual norm 9.9969e-02, sup per-mode |g_k| 2.7623e-02
+   k>=16: tail l2 dual norm 9.3457e-02, sup per-mode |g_k| 2.7623e-02
+   k>=20: tail l2 dual norm 8.5888e-02, sup per-mode |g_k| 2.7623e-02
+   k>=24: tail l2 dual norm 7.7263e-02, sup per-mode |g_k| 2.7623e-02
+   k>=28: tail l2 dual norm 6.7246e-02, sup per-mode |g_k| 2.7623e-02
+   k>=32: tail l2 dual norm 5.5138e-02, sup per-mode |g_k| 2.7623e-02
+proton_100 modes probed 56 full dual norm 0.2664
+   k>=8: tail l2 dual norm 9.8383e-02, sup per-mode |g_k| 2.2213e-02
+   k>=12: tail l2 dual norm 9.7657e-02, sup per-mode |g_k| 2.2213e-02
+   k>=16: tail l2 dual norm 9.5027e-02, sup per-mode |g_k| 2.2213e-02
+   k>=20: tail l2 dual norm 9.1136e-02, sup per-mode |g_k| 2.2213e-02
+   k>=24: tail l2 dual norm 8.6519e-02, sup per-mode |g_k| 2.2213e-02
+   k>=28: tail l2 dual norm 8.1371e-02, sup per-mode |g_k| 2.2213e-02
+   k>=32: tail l2 dual norm 7.5695e-02, sup per-mode |g_k| 2.2213e-02
+   k>=40: tail l2 dual norm 6.2318e-02, sup per-mode |g_k| 2.2213e-02
+   k>=48: tail l2 dual norm 4.4360e-02, sup per-mode |g_k| 2.2213e-02
+proton_50 modes probed 14 full dual norm 0.3612
+   k>=8: tail l2 dual norm 2.7032e-02, sup per-mode |g_k| 1.3392e-02
+   k>=12: tail l2 dual norm 7.2233e-03, sup per-mode |g_k| -2.4550e-04

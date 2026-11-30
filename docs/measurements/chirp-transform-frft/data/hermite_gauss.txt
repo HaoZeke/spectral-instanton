@@ -1,0 +1,6 @@
+LAB proton_150 hermite-gauss best Some((200, 0.1046767110759713, 1.5707963267948966)) (theta* 1.571)
+LAB proton_100 hermite-gauss best Some((112, 0.14575185250218242, 1.5707963267948966)) (theta* 1.571)
+LAB proton_50 hermite-gauss best Some((61, 0.14575185250218242, 1.5707963267948966)) (theta* 1.571)
+LAB proton_20 hermite-gauss best Some((113, 0.06370947801136638, 1.5707963267948966)) (theta* 1.571)
+LAB cbe_150 hermite-gauss best Some((124, 0.14575185250218242, 1.0907963267948966)) (theta* 0.975)
+LAB cbe_100 hermite-gauss best Some((140, 0.12351851906964614, 1.2507963267948965)) (theta* 0.880)

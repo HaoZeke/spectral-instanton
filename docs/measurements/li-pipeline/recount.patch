@@ -1,0 +1,275 @@
+diff --git a/crates/spectral-instanton/src/bin/si_li_pipeline.rs b/crates/spectral-instanton/src/bin/si_li_pipeline.rs
+index 8a7ed391..6af4e334 100644
+--- a/crates/spectral-instanton/src/bin/si_li_pipeline.rs
++++ b/crates/spectral-instanton/src/bin/si_li_pipeline.rs
+@@ -25,6 +25,8 @@ struct Row {
+     saddle_hvps: u64,
+     energies: u64,
+     status: String,
++    geom: u64,
++    prod: u64,
+ }
+ 
+ fn main() {
+@@ -42,7 +44,7 @@ fn main() {
+     };
+     println!("blas\t{}", blas_name());
+     println!(
+-        "arm\tsystem\tT\trep\tln_kappa\tbar\tforces\thvps\tsaddle_hvps\tenergies\tstatus"
++        "arm\tsystem\tT\trep\tln_kappa\tbar\tforces\thvps\tsaddle_hvps\tenergies\tstatus\tgeom\tprod"
+     );
+     let mut rows = Vec::new();
+     match which.as_str() {
+@@ -63,7 +65,7 @@ fn main() {
+     }
+     for row in &rows {
+         println!(
+-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
++            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+             row.arm,
+             row.system,
+             row.temperature,
+@@ -74,7 +76,9 @@ fn main() {
+             row.hvps,
+             row.saddle_hvps,
+             row.energies,
+-            row.status
++            row.status,
++            row.geom,
++            row.prod
+         );
+     }
+     summarize(&rows);
+@@ -150,10 +154,17 @@ fn cold_cbe(
+                 hvps: rate.hvps,
+                 saddle_hvps: rate.saddle_hvps,
+                 energies: 0,
++                geom: 0,
++                prod: 0,
+                 status: certified(rate.bar),
+             }),
+             Err(error) => rows.push(failure("cold", "hch4", temperature, rep, &error)),
+         }
++        let (geom, prod) = pes.primitive_counts();
++        if let Some(row) = rows.last_mut() {
++            row.geom = geom;
++            row.prod = prod;
++        }
+     }
+     Ok(rows)
+ }
+@@ -169,6 +180,7 @@ fn continued_cbe(
+     let mut order: Vec<f64> = temperatures.to_vec();
+     order.sort_by(|left, right| right.total_cmp(left));
+     let mut pes = open_cbe()?;
++    let mut mark = (0u64, 0u64);
+     let reaction = cbe_reaction_mode(&mut pes, saddle)?;
+     let tol = action_tolerance();
+     let mut beta_from = 0.0;
+@@ -221,6 +233,8 @@ fn continued_cbe(
+                 hvps: counter.hessian,
+                 saddle_hvps: 0,
+                 energies: counter.energy,
++                geom: 0,
++                prod: 0,
+                 status: "index".to_string(),
+             });
+             break;
+@@ -240,6 +254,8 @@ fn continued_cbe(
+                     hvps: rate.hvps,
+                     saddle_hvps: rate.saddle_hvps,
+                     energies: orbit_energy,
++                    geom: 0,
++                    prod: 0,
+                     status: certified(rate.bar),
+                 });
+                 beta_from = beta;
+@@ -247,9 +263,20 @@ fn continued_cbe(
+             }
+             Err(error) => {
+                 rows.push(failure("continuation", "hch4", temperature, rep, &error));
++                let now = pes.primitive_counts();
++                if let Some(row) = rows.last_mut() {
++                    row.geom = now.0 - mark.0;
++                    row.prod = now.1 - mark.1;
++                }
+                 break;
+             }
+         }
++        let now = pes.primitive_counts();
++        if let Some(row) = rows.last_mut() {
++            row.geom = now.0 - mark.0;
++            row.prod = now.1 - mark.1;
++        }
++        mark = now;
+     }
+     Ok(rows)
+ }
+@@ -292,12 +319,19 @@ fn li_cbe(
+         hvps: 0,
+         saddle_hvps: reaction.products,
+         energies: family.energies,
++        geom: 0,
++        prod: 0,
+         status: format!("paths {}", family.paths.len()),
+     });
+     let mut pes = match locked.into_inner() {
+         Ok(pes) => pes,
+         Err(_) => return Err(SiError::runtime("LI surface lock was poisoned")),
+     };
++    let mut mark = pes.primitive_counts();
++    if let Some(row) = rows.last_mut() {
++        row.geom = mark.0;
++        row.prod = mark.1;
++    }
+     for start in &warm {
+         let mut counter = CallCounter::default();
+         let instanton = match refine_warm_start(&mut pes, masses, energy, start, &mut counter) {
+@@ -330,6 +364,8 @@ fn li_cbe(
+                 hvps: rate.hvps,
+                 saddle_hvps: rate.saddle_hvps,
+                 energies: orbit_energy,
++                geom: 0,
++                prod: 0,
+                 status: format!(
+                     "{} projection {:.3e}",
+                     certified(rate.bar),
+@@ -338,6 +374,12 @@ fn li_cbe(
+             }),
+             Err(error) => rows.push(failure("li", "hch4", start.temperature, rep, &error)),
+         }
++        let now = pes.primitive_counts();
++        if let Some(row) = rows.last_mut() {
++            row.geom = now.0 - mark.0;
++            row.prod = now.1 - mark.1;
++        }
++        mark = now;
+     }
+     Ok(rows)
+ }
+@@ -386,6 +428,8 @@ fn proton_rep(rep: usize, labels: &[f64], temperatures: &[f64]) -> Result<Vec<Ro
+                 hvps: rate.hvps,
+                 saddle_hvps: rate.saddle_hvps,
+                 energies: 0,
++                geom: 0,
++                prod: 0,
+                 status: certified(rate.bar),
+             }),
+             Err(error) => rows.push(failure("cold", "proton", label, rep, &error)),
+@@ -476,6 +520,8 @@ fn proton_chain(
+                     hvps: counter.hessian,
+                     saddle_hvps: 0,
+                     energies: counter.energy,
++                    geom: 0,
++                    prod: 0,
+                     status: "orbit-index-1".to_string(),
+                 });
+                 beta_from = beta;
+@@ -493,6 +539,8 @@ fn proton_chain(
+                     hvps: counter.hessian,
+                     saddle_hvps: 0,
+                     energies: counter.energy,
++                    geom: 0,
++                    prod: 0,
+                     status: "index".to_string(),
+                 });
+                 break;
+@@ -544,6 +592,8 @@ fn proton_li(
+         hvps: 0,
+         saddle_hvps: 0,
+         energies: family.energies,
++        geom: 0,
++        prod: 0,
+         status: format!("paths {}", family.paths.len()),
+     });
+     let mut pes = match locked.into_inner() {
+@@ -564,6 +614,8 @@ fn proton_li(
+                 hvps: counter.hessian,
+                 saddle_hvps: 0,
+                 energies: counter.energy,
++                geom: 0,
++                prod: 0,
+                 status: format!(
+                     "orbit-index-1 projection {:.3e}",
+                     start.projection.bound()
+@@ -614,6 +666,8 @@ fn cbe_index_run(temperatures: &[f64]) -> Result<Vec<Row>, SiError> {
+                 hvps: rate.hvps,
+                 saddle_hvps: rate.saddle_hvps,
+                 energies: 0,
++                geom: 0,
++                prod: 0,
+                 status: "accepted".to_string(),
+             }),
+             Err(error) => rows.push(failure("cold", "cbe", temperature, 0, &error)),
+@@ -656,6 +710,8 @@ fn cbe_index_run(temperatures: &[f64]) -> Result<Vec<Row>, SiError> {
+                 hvps: counter.hessian,
+                 saddle_hvps: 0,
+                 energies: counter.energy,
++                geom: 0,
++                prod: 0,
+                 status: "accepted".to_string(),
+             }),
+             Err(error) => {
+@@ -682,6 +738,8 @@ fn failure(arm: &'static str, system: &'static str, temperature: f64, rep: usize
+         hvps: 0,
+         saddle_hvps: 0,
+         energies: 0,
++        geom: 0,
++        prod: 0,
+         status: match error {
+             SiError::Li(refusal) => li_status(refusal),
+             other => refusal_name(other).to_string(),
+diff --git a/crates/spectral-instanton/src/cbe.rs b/crates/spectral-instanton/src/cbe.rs
+index a44e2de6..dac08b01 100644
+--- a/crates/spectral-instanton/src/cbe.rs
++++ b/crates/spectral-instanton/src/cbe.rs
+@@ -52,6 +52,10 @@ pub struct CbePes {
+     jet: Option<CbeJet>,
+     ops: Cell<u64>,
+     scale: Cell<f64>,
++    /// Geometries passed to `eval_mode`, one per geometry.
++    geom: Cell<u64>,
++    /// Directional products: one `cbe_hvp` or one `cbe_jet` call.
++    prod: Cell<u64>,
+     _lib: libloading::Library,
+ }
+ 
+@@ -102,6 +106,8 @@ impl CbePes {
+             jet,
+             ops: Cell::new(0),
+             scale: Cell::new(0.0),
++            geom: Cell::new(0),
++            prod: Cell::new(0),
+             _lib: lib,
+         })
+     }
+@@ -132,6 +138,7 @@ impl CbePes {
+                 scale: self.scale.get(),
+             });
+         };
++        self.prod.set(self.prod.get() + 1);
+         unsafe {
+             jet(
+                 n as i32,
+@@ -173,6 +180,7 @@ impl CbePes {
+         let mut value = vec![0.0; x.len()];
+         let mut ops = 0i64;
+         let mut scale = 0.0;
++        self.prod.set(self.prod.get() + 1);
+         unsafe {
+             (self.hvp)(
+                 (x.len() / width) as i32,
+@@ -195,7 +203,13 @@ impl CbePes {
+         self.ops.get() as f64 * f64::EPSILON * self.scale.get()
+     }
+ 
++    /// Geometries and directional products evaluated on this surface.
++    pub fn primitive_counts(&self) -> (u64, u64) {
++        (self.geom.get(), self.prod.get())
++    }
++
+     fn eval_mode(&self, xs: &[f64], n: usize, mode: i32) -> (Vec<f64>, Vec<f64>) {
++        self.geom.set(self.geom.get() + n as u64);
+         let mut e = vec![0.0; n];
+         let mut g = vec![0.0; n * 18];
+         unsafe {

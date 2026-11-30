@@ -1,0 +1,16 @@
+variant,surface,T_K,route,status,ln_kappa,bar,referee_gap,forces,hvps,orbit_hvps,det_hvps,saddle_hvps,k_count,newton_steps,index
+predictor-only,proton,150,ladder,ok,1.114397094433745e3,5.238713e-5,8.824054e-8,2122,8263,6123,2138,2,48,27,1
+predictor-only,proton,100,ladder,ok,2.150621843573413e3,5.442010e-5,2.884690e-8,1449,14078,10666,3410,2,96,4,1
+predictor-only,proton,50,ladder,ok,5.274948416668313e3,7.015725e-5,1.177777e-6,2889,43940,31824,12114,2,192,4,1
+predictor-only,cbe,150,ladder,ok,1.145022618687749e1,5.295949e-5,2.521251e-8,2065,20086,8704,11370,12,48,24,1
+predictor-only,cbe,100,ladder,ok,2.854390442084784e1,5.622724e-5,4.696498e-7,1739,57684,27084,30588,12,96,6,1
+recycling-only,proton,150,ladder,ok,1.114397094433745e3,5.238713e-5,8.824054e-8,2122,8263,6123,2138,2,48,27,1
+recycling-only,proton,100,ladder,ok,2.150621843487851e3,5.442010e-5,5.671427e-8,1643,15232,11820,3410,2,96,6,1
+recycling-only,proton,50,ladder,Runtime,the seeded fixed-beta corrector rejected its step,,,,,,,,,,
+recycling-only,cbe,150,ladder,ok,1.145022618687749e1,5.295949e-5,2.521251e-8,2065,20086,8704,11370,12,48,24,1
+recycling-only,cbe,100,ladder,Runtime,the seeded fixed-beta corrector rejected its step,,,,,,,,,,
+seed-only,proton,150,ladder,ok,1.114397094433745e3,5.238713e-5,8.824054e-8,2122,8263,6123,2138,2,48,27,1
+seed-only,proton,100,ladder,ok,2.150621843511257e3,5.442010e-5,3.330842e-8,1546,13389,9977,3410,2,96,6,1
+seed-only,proton,50,ladder,Runtime,the seeded fixed-beta corrector rejected its step,,,,,,,,,,
+seed-only,cbe,150,ladder,ok,1.145022618687749e1,5.295949e-5,2.521251e-8,2065,20086,8704,11370,12,48,24,1
+seed-only,cbe,100,ladder,Runtime,the seeded fixed-beta corrector rejected its step,,,,,,,,,,

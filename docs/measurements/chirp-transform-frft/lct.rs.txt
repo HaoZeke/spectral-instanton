@@ -1,0 +1,358 @@
+//! Sampled linear canonical transform by chirp, FFT, chirp.
+//!
+//! For `M = [[a, b], [c, d]]` with `ad − bc = 1` and `b ≠ 0` the transform is
+//!
+//! ```text
+//! F(u) = (i b)^{-1/2} ∫ f(t) exp(iπ (d u² − 2 u t + a t²) / b) dt.
+//! ```
+//!
+//! The fractional Fourier transform of angle `α` is `M = [[cos α, sin α],
+//! [−sin α, cos α]]`, a rotation of the time-frequency plane; a linear chirp
+//! `f(t) exp(iπ c t²)` is the shear `[[1, 0], [c, 1]]`.
+//!
+//! On `t_n = t₀ + n Δt` and `u_m = u₀ + m Δu` with `Δu Δt = |b|/N` the
+//! cross term `u_m t_n` is the DFT kernel, so the transform is one diagonal
+//! phase, one FFT and one diagonal phase (Ozaktas, Arikan, Kutay and Bozdagi,
+//! IEEE Trans. Signal Process. 44, 2141 (1996); Hennelly and Sheridan, JOSA A
+//! 22, 917 (2005); Koç, Ozaktas, Candan and Kutay, IEEE Trans. Signal Process.
+//! 56, 2383 (2008)). The operator is the kernel sampled at those points,
+//! scaled by `1/√N`, so it is unitary and its adjoint is its inverse. It is
+//! the continuous transform only while neither chirp aliases, and
+//! [`Lct::new`] refuses a grid on which one does.
+
+use rustfft::num_complex::Complex;
+
+use crate::dct;
+use crate::error::SiError;
+use crate::spectral::PI;
+
+/// A real symplectic `2 × 2` matrix.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Canonical {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+}
+
+impl Canonical {
+    /// `ad − bc` must be `1` to a few roundings of its own terms.
+    pub fn new(a: f64, b: f64, c: f64, d: f64) -> Result<Self, SiError> {
+        if ![a, b, c, d].iter().all(|v| v.is_finite()) {
+            return Err(SiError::value("a canonical matrix needs finite entries"));
+        }
+        let scale = (a * d).abs() + (b * c).abs() + 1.0;
+        if (a * d - b * c - 1.0).abs() > 8.0 * f64::EPSILON * scale {
+            return Err(SiError::value("a canonical matrix has determinant one"));
+        }
+        Ok(Self { a, b, c, d })
+    }
+
+    pub fn identity() -> Self {
+        Self { a: 1.0, b: 0.0, c: 0.0, d: 1.0 }
+    }
+
+    /// The fractional Fourier transform of angle `alpha`.
+    pub fn rotation(alpha: f64) -> Self {
+        let (s, c) = alpha.sin_cos();
+        Self { a: c, b: s, c: -s, d: c }
+    }
+
+    /// Multiplication by the chirp `exp(iπ rate t²)`.
+    pub fn shear(rate: f64) -> Self {
+        Self { a: 1.0, b: 0.0, c: rate, d: 1.0 }
+    }
+
+    /// `t ↦ t/s`-type scaling `diag(s, 1/s)`.
+    pub fn scaling(s: f64) -> Result<Self, SiError> {
+        if !(s > 0.0 && s.is_finite()) {
+            return Err(SiError::value("a scaling needs a positive finite factor"));
+        }
+        Ok(Self { a: s, b: 0.0, c: 0.0, d: 1.0 / s })
+    }
+
+    /// `self ∘ first`: apply `first`, then `self`.
+    pub fn after(&self, first: &Self) -> Self {
+        Self {
+            a: self.a * first.a + self.b * first.c,
+            b: self.a * first.b + self.b * first.d,
+            c: self.c * first.a + self.d * first.c,
+            d: self.c * first.b + self.d * first.d,
+        }
+    }
+
+    pub fn inverse(&self) -> Self {
+        Self { a: self.d, b: -self.b, c: -self.c, d: self.a }
+    }
+}
+
+/// The transform on one pair of grids.
+#[derive(Debug, Clone)]
+pub struct Lct {
+    pub matrix: Canonical,
+    pub n: usize,
+    pub dt: f64,
+    pub t0: f64,
+    pub u0: f64,
+    /// `|b| / (N Δt)`.
+    pub du: f64,
+    pre: Vec<Complex<f64>>,
+    post: Vec<Complex<f64>>,
+    forward_sign_positive: bool,
+}
+
+fn unit(phase: f64) -> Complex<f64> {
+    Complex::new(phase.cos(), phase.sin())
+}
+
+/// `x mod 2π` as an exact reduction of the multiple of `2π` nearest to `x`.
+fn wrap(x: f64) -> f64 {
+    let turns = (x / (2.0 * PI)).round();
+    x - turns * 2.0 * PI
+}
+
+impl Lct {
+    /// The transform of `n` samples spaced `dt` from `t0` onto `n` samples
+    /// from `u0`.
+    ///
+    /// Refused when `b = 0` (the matrix is a chirp or a scaling, not a
+    /// Fourier-type transform) or when the chirp phase `π (a/b) t²` or
+    /// `π (d/b) u²` changes by more than `π` between neighbouring samples.
+    /// The linear phases that `t₀` and `u₀` add only choose which period of
+    /// the output the window shows, so they are not part of that test.
+    pub fn new(matrix: Canonical, n: usize, dt: f64, t0: f64, u0: f64) -> Result<Self, SiError> {
+        if n < 2 {
+            return Err(SiError::value("a sampled LCT needs two samples"));
+        }
+        if !(dt > 0.0 && dt.is_finite() && t0.is_finite() && u0.is_finite()) {
+            return Err(SiError::value("a sampled LCT needs a finite positive spacing"));
+        }
+        let Canonical { a, b, d, .. } = matrix;
+        if !(b != 0.0) {
+            return Err(SiError::value("a sampled LCT needs b != 0"));
+        }
+        let du = b.abs() / (n as f64 * dt);
+        let nf = n as f64;
+        let step_in = |k: f64| (a / b) * (2.0 * (t0 + k * dt) + dt) * dt;
+        let step_out = |k: f64| (d / b) * (2.0 * (u0 + k * du) + du) * du;
+        let worst_in = step_in(0.0).abs().max(step_in(nf - 2.0).abs());
+        let worst_out = step_out(0.0).abs().max(step_out(nf - 2.0).abs());
+        if worst_in > 1.0 || worst_out > 1.0 {
+            return Err(SiError::value("the LCT chirp aliases on this grid"));
+        }
+        let mut pre = Vec::with_capacity(n);
+        let mut post = Vec::with_capacity(n);
+        let scale = 1.0 / nf.sqrt();
+        let constant = -0.25 * PI * b.signum() - 2.0 * PI * u0 * t0 / b;
+        for k in 0..n {
+            let t = t0 + k as f64 * dt;
+            let u = u0 + k as f64 * du;
+            pre.push(unit(wrap(PI * a / b * t * t - 2.0 * PI * u0 * t / b)));
+            let p = unit(wrap(PI * d / b * u * u - 2.0 * PI * k as f64 * du * t0 / b + constant));
+            post.push(p * scale);
+        }
+        Ok(Self { matrix, n, dt, t0, u0, du, pre, post, forward_sign_positive: b > 0.0 })
+    }
+
+    /// The `m`-th output abscissa.
+    pub fn u(&self, m: usize) -> f64 {
+        self.u0 + m as f64 * self.du
+    }
+
+    /// The `n`-th input abscissa.
+    pub fn t(&self, n: usize) -> f64 {
+        self.t0 + n as f64 * self.dt
+    }
+
+    fn dft(&self, buf: &mut [Complex<f64>], negative_exponent: bool) {
+        if negative_exponent {
+            dct::forward_inplace(buf);
+        } else {
+            for v in buf.iter_mut() {
+                *v = v.conj();
+            }
+            dct::forward_inplace(buf);
+            for v in buf.iter_mut() {
+                *v = v.conj();
+            }
+        }
+    }
+
+    /// Unitary sampled transform of `signal`.
+    pub fn forward(&self, signal: &[Complex<f64>]) -> Result<Vec<Complex<f64>>, SiError> {
+        if signal.len() != self.n {
+            return Err(SiError::value("the LCT signal does not match its grid"));
+        }
+        let mut buf: Vec<Complex<f64>> = signal.iter().zip(&self.pre).map(|(f, p)| f * p).collect();
+        self.dft(&mut buf, self.forward_sign_positive);
+        for (v, p) in buf.iter_mut().zip(&self.post) {
+            *v *= p;
+        }
+        Ok(buf)
+    }
+
+    /// The adjoint, which is the inverse of [`Lct::forward`].
+    pub fn adjoint(&self, spectrum: &[Complex<f64>]) -> Result<Vec<Complex<f64>>, SiError> {
+        if spectrum.len() != self.n {
+            return Err(SiError::value("the LCT spectrum does not match its grid"));
+        }
+        let mut buf: Vec<Complex<f64>> = spectrum.iter().zip(&self.post).map(|(g, p)| g * p.conj()).collect();
+        self.dft(&mut buf, !self.forward_sign_positive);
+        for (v, p) in buf.iter_mut().zip(&self.pre) {
+            *v *= p.conj();
+        }
+        Ok(buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Σ_n f_n K(u_m, t_n) Δt` by the O(N²) double sum.
+    fn direct(lct: &Lct, f: &[Complex<f64>]) -> Vec<Complex<f64>> {
+        let Canonical { a, b, d, .. } = lct.matrix;
+        let root = unit(-0.25 * PI * b.signum()) / b.abs().sqrt();
+        (0..lct.n)
+            .map(|m| {
+                let u = lct.u(m);
+                let mut s = Complex::new(0.0, 0.0);
+                for (n, fv) in f.iter().enumerate() {
+                    let t = lct.t(n);
+                    s += fv * unit(PI * (d * u * u - 2.0 * u * t + a * t * t) / b);
+                }
+                s * root * lct.dt
+            })
+            .collect()
+    }
+
+    /// `h_k(t) = H_k(√(2π) t) exp(−π t²)`, the eigenfunction of the Fourier
+    /// transform with eigenvalue `(−i)^k`, by the three-term recurrence.
+    fn hermite(k: usize, t: f64) -> f64 {
+        let x = (2.0 * PI).sqrt() * t;
+        let (mut p0, mut p1) = (1.0, 2.0 * x);
+        if k == 0 {
+            return p0 * (-PI * t * t).exp();
+        }
+        for j in 1..k {
+            let p2 = 2.0 * x * p1 - 2.0 * j as f64 * p0;
+            p0 = p1;
+            p1 = p2;
+        }
+        p1 * (-PI * t * t).exp()
+    }
+
+    fn rel_gap(a: &[Complex<f64>], b: &[Complex<f64>]) -> f64 {
+        let num: f64 = a.iter().zip(b).map(|(x, y)| (x - y).norm_sqr()).sum();
+        let den: f64 = b.iter().map(|y| y.norm_sqr()).sum();
+        (num / den).sqrt()
+    }
+
+    #[test]
+    fn matrix_algebra_is_exact_on_symplectic_data() {
+        let m = Canonical::rotation(0.7).after(&Canonical::shear(0.3));
+        let back = m.inverse().after(&m);
+        assert!((back.a - 1.0).abs() < 1e-15 && back.b.abs() < 1e-15 && back.c.abs() < 1e-15 && (back.d - 1.0).abs() < 1e-15);
+        assert!(Canonical::new(1.0, 2.0, 3.0, 4.0).is_err());
+        assert!(Canonical::new(1.0, 0.0, 0.5, 1.0).is_ok());
+    }
+
+    #[test]
+    fn fast_transform_equals_the_double_sum() {
+        let n = 128usize;
+        let dt = 1.0 / (n as f64).sqrt();
+        for (alpha, rate) in [(0.5 * PI, 0.0), (0.37 * PI, 0.0), (0.62 * PI, 0.4), (-0.4 * PI, -0.3)] {
+            let m = Canonical::rotation(alpha).after(&Canonical::shear(rate));
+            let t0 = -0.5 * n as f64 * dt;
+            let lct = Lct::new(m, n, dt, t0, -0.5 * n as f64 * (m.b.abs() / (n as f64 * dt))).unwrap();
+            let f: Vec<Complex<f64>> = (0..n).map(|k| Complex::new(hermite(2, lct.t(k)), 0.1 * hermite(1, lct.t(k)))).collect();
+            let fast = lct.forward(&f).unwrap();
+            let slow = direct(&lct, &f);
+            let scale = (lct.dt / lct.du).sqrt();
+            let slow_unitary: Vec<Complex<f64>> = slow.iter().map(|v| v / scale).collect();
+            assert!(rel_gap(&fast, &slow_unitary) < 1e-12, "α {alpha} rate {rate}: {}", rel_gap(&fast, &slow_unitary));
+        }
+    }
+
+    #[test]
+    fn adjoint_is_the_inverse_and_parseval_holds() {
+        let n = 256usize;
+        let dt = 1.0 / (n as f64).sqrt();
+        let m = Canonical::rotation(0.31 * PI).after(&Canonical::shear(0.2));
+        let lct = Lct::new(m, n, dt, -0.5 * n as f64 * dt, -0.5 * n as f64 * (m.b.abs() / (n as f64 * dt))).unwrap();
+        let f: Vec<Complex<f64>> = (0..n).map(|k| Complex::new(((k * 37) % 11) as f64 - 5.0, ((k * 13) % 7) as f64 - 3.0)).collect();
+        let g = lct.forward(&f).unwrap();
+        let back = lct.adjoint(&g).unwrap();
+        assert!(rel_gap(&back, &f) < 1e-14);
+        let ef: f64 = f.iter().map(|v| v.norm_sqr()).sum();
+        let eg: f64 = g.iter().map(|v| v.norm_sqr()).sum();
+        assert!((ef - eg).abs() <= 1e-13 * ef);
+    }
+
+    #[test]
+    fn hermite_functions_are_fractional_fourier_eigenfunctions() {
+        let n = 512usize;
+        let dt = 1.0 / (n as f64).sqrt();
+        for alpha in [0.5 * PI, 0.4 * PI, 0.65 * PI, 0.3 * PI] {
+            let m = Canonical::rotation(alpha);
+            let u0 = -0.5 * n as f64 * (m.b / (n as f64 * dt));
+            let lct = Lct::new(m, n, dt, -0.5 * n as f64 * dt, u0).unwrap();
+            for k in 0..6usize {
+                let f: Vec<Complex<f64>> = (0..n).map(|j| Complex::new(hermite(k, lct.t(j)), 0.0)).collect();
+                let g = lct.forward(&f).unwrap();
+                let energy: f64 = g.iter().map(|v| v.norm_sqr()).sum();
+                let fenergy: f64 = f.iter().map(|v| v.norm_sqr()).sum();
+                assert!((energy - fenergy).abs() <= 1e-12 * fenergy);
+                // |F(u)| = |h_k| on the rotated grid: the eigenfunction keeps its envelope.
+                let rotated: f64 = (0..n)
+                    .map(|j| {
+                        let u = lct.u(j);
+                        (g[j].norm() * (lct.dt / lct.du).sqrt() - hermite(k, u).abs()).abs()
+                    })
+                    .fold(0.0, f64::max);
+                assert!(rotated < 1e-9, "α {alpha} k {k}: envelope gap {rotated}");
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_eigenvalues_add_in_angle() {
+        // On `h_k` the sampled kernel returns `e^{−i(k + ½)α} h_k`; the extra
+        // `½` is the kernel's `(ib)^{-1/2}` against the unit-modulus `A_α`.
+        // Two steps through the sampled grids then multiply those phases.
+        let n = 512usize;
+        let dt = 1.0 / (n as f64).sqrt();
+        let eigenvalue = |alpha: f64, grid_dt: f64, grid_t0: f64, k: usize| {
+            let m = Canonical::rotation(alpha);
+            let lct = Lct::new(m, n, grid_dt, grid_t0, -0.5 * n as f64 * (m.b / (n as f64 * grid_dt))).unwrap();
+            let f: Vec<Complex<f64>> = (0..n).map(|j| Complex::new(hermite(k, lct.t(j)), 0.0)).collect();
+            let g = lct.forward(&f).unwrap();
+            let scale = (lct.dt / lct.du).sqrt();
+            let mut num = Complex::new(0.0, 0.0);
+            let mut den = 0.0;
+            for j in 0..n {
+                let h = hermite(k, lct.u(j));
+                num += g[j] * scale * h;
+                den += h * h;
+            }
+            (num / den, lct)
+        };
+        for k in 0..5usize {
+            let (first, step) = eigenvalue(0.3 * PI, dt, -0.5 * n as f64 * dt, k);
+            let want = |alpha: f64| unit(-(k as f64 + 0.5) * alpha);
+            assert!((first - want(0.3 * PI)).norm() < 1e-9, "k {k}: {first}");
+            let (second, _) = eigenvalue(0.3 * PI, step.du, step.u0, k);
+            assert!((second - want(0.3 * PI)).norm() < 1e-8, "k {k}: {second}");
+            assert!((first * second - want(0.6 * PI)).norm() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn aliased_or_degenerate_grids_are_refused() {
+        let n = 64usize;
+        assert!(Lct::new(Canonical::shear(1.0), n, 0.1, 0.0, 0.0).is_err());
+        let steep = Canonical::rotation(0.02);
+        assert!(Lct::new(steep, n, 1.0, 0.0, 0.0).is_err());
+        assert!(Lct::new(Canonical::rotation(0.5 * PI), 1, 0.1, 0.0, 0.0).is_err());
+    }
+}

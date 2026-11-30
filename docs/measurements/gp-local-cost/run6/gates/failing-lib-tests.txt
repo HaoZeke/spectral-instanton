@@ -1,0 +1,13 @@
+cold::tests::cbe_tangent_fallback_on_jumps_where_recycled_dies
+cold::tests::collinear_cbe_50k_and_40k_are_refused
+cold::tests::collinear_cbe_50k_and_40k_shooting_index_is_three
+cold::tests::decay_mapped_cbe_50k_and_40k_are_index_refusals
+cold::tests::default_cbe_path_preserves_develop_rate_bits
+cold::tests::hch4_cbe_ladder_against_independent_and_recycled
+cold::tests::h_ch4_grid_map_arms_match_real_system_referees
+cold::tests::nodal_preconditioner_keeps_the_cbe_rates
+cold::tests::nodal_preconditioner_refuses_the_collinear_cbe_sheets_with_index
+cold::tests::node_hessian_from_rigid_identities_matches_the_unit_products
+cold::tests::proton_and_cbe_150k_keep_their_bits_and_report_newton
+doublewell::tests::chebyshev_seed_on_cbe_300k_orbit_and_pre_codata_rate_against_referee
+kink_nufft::tests::cbe_kink_matches_the_direct_prefactor_down_to_five_kelvin

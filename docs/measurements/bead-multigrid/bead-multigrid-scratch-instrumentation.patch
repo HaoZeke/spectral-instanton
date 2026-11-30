@@ -1,0 +1,82 @@
+diff --git a/crates/spectral-instanton/src/cold.rs b/crates/spectral-instanton/src/cold.rs
+index b289f38a..c4925cd9 100644
+--- a/crates/spectral-instanton/src/cold.rs
++++ b/crates/spectral-instanton/src/cold.rs
+@@ -1752,11 +1752,18 @@ fn cold_ln_kappa_seeded<P: Pes>(
+         solve_guess: None,
+     };
+     let map = ChirpMap::new(seed.theta_star, seed.sigma)?;
+-    let levels = if nested_iteration {
++    let mut levels = if nested_iteration {
+         nested_levels(seed.k_count)?
+     } else {
+         vec![seed.k_count]
+     };
++    if let Ok(v) = std::env::var("MG_MIN_LEVEL") {
++        let m: usize = v.parse().unwrap();
++        let kept: Vec<usize> = levels.iter().copied().filter(|k| *k >= m).collect();
++        if !kept.is_empty() { levels = kept; }
++    }
++    let dbg = nested_iteration && std::env::var("MG_DEBUG").is_ok();
++    if dbg { eprintln!("MGDBG levels {:?} seed_k {} beta {:.6e} seed_beta {:.6e}", levels, seed.k_count, beta, seed_beta); }
+     let coarse = *levels
+         .first()
+         .ok_or_else(|| SiError::runtime("nested levels are empty"))?;
+@@ -1805,12 +1812,15 @@ fn cold_ln_kappa_seeded<P: Pes>(
+     )? {
+         Outcome::Accepted(corrected) => corrected,
+         Outcome::Rejected => {
++            if dbg { eprintln!("MGDBG coarse level {} REJECTED", coarse); }
+             return Err(SiError::runtime(
+                 "the seeded fixed-beta corrector rejected its step",
+             ))
+         }
+     };
++    if dbg { eprintln!("MGDBG coarse level {} accepted newton_total {} hvps {} residual {:.3e}", coarse, machine.newton_steps, machine.counter.hessian, corrected.residual_norm); }
+     for &k_level in levels.iter().skip(1) {
++        if std::env::var("MG_FRESH_RADIUS").is_ok() { radius = RtrRadius::new(delta_lam.abs()); }
+         let beta_level = corrected.point.beta();
+         let prolonged = Point {
+             coeff: spectral_prolong_coeff(
+@@ -1839,12 +1849,15 @@ fn cold_ln_kappa_seeded<P: Pes>(
+         )? {
+             Outcome::Accepted(corrected) => corrected,
+             Outcome::Rejected => {
++                if dbg { eprintln!("MGDBG level {} REJECTED newton_total {}", k_level, machine.newton_steps); }
+                 return Err(SiError::runtime(
+                     "the nested fixed-beta corrector rejected a prolonged step",
+                 ))
+             }
+         };
++        if dbg { eprintln!("MGDBG level {} accepted newton_total {} hvps {} residual {:.3e}", k_level, machine.newton_steps, machine.counter.hessian, corrected.residual_norm); }
+     }
++    if dbg { eprintln!("MGDBG nested done newton_total {} hvps {}", machine.newton_steps, machine.counter.hessian); }
+     // The cold route doubles the cosines whenever the coarse residual moves
+     // by more than the target on the fine grid, and repeats the check on the
+     // doubled orbit. The seeded route applies the same test and nothing else.
+@@ -4178,6 +4191,25 @@ mod tests {
+         ));
+     }
+ 
++    #[test]
++    fn review_prolong_equals_lift() -> Result<(), SiError> {
++        for (theta, sigma) in [(0.5 * PI, 0.9), (0.7, 3.0e-2), (2.9, 1.0e-4), (0.5 * PI, (2.0 * PI / 3.0).sin())] {
++            let map = ChirpMap::new(theta, sigma)?;
++            for (k, kn, d) in [(3usize, 6usize, 2usize), (6, 12, 2), (12, 24, 3), (24, 48, 2), (48, 96, 2)] {
++                let coeff: Vec<f64> = (0..k * d).map(|i| ((i as f64 * 1.7).sin()) / (1.0 + i as f64)).collect();
++                for beta in [1.0, 12.0, 4000.0] {
++                    let p = spectral_prolong_coeff(&coeff, k, d, kn, map, beta)?;
++                    let l = lift(&coeff, k, d, kn);
++                    let mut maxd: f64 = 0.0;
++                    for (a, b) in p.iter().zip(l.iter()) { maxd = maxd.max((a - b).abs()); }
++                    let scale = coeff.iter().fold(0.0f64, |m, v| m.max(v.abs()));
++                    eprintln!("PROLONG theta {theta} sigma {sigma:e} k {k}->{kn} d {d} beta {beta} maxdiff {maxd:.3e} rel {:.3e} tailmax {:.3e}", maxd / scale, p[k*d..].iter().fold(0.0f64, |m, v| m.max(v.abs())));
++                }
++            }
++        }
++        Ok(())
++    }
++
+     #[test]
+     fn nested_levels_follow_the_native_halving_ladder() -> Result<(), SiError> {
+         let levels = nested_levels(24)?;

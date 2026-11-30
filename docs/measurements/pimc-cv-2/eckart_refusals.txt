@@ -1,0 +1,5 @@
+eckart gamma 12 b 1.3333333333333333 exact 3.4158164370 leading 3.3641265356 err_leading -5.168990e-2 refused: pimc_refusal:negative_mode_uncertified:modes=1
+eckart gamma 12 b 1.5 exact 4.4533460445 leading 4.3052329037 err_leading -1.481131e-1 refused: pimc_refusal:negative_mode_uncertified:modes=1
+eckart gamma 12 b 2 exact 8.3647542561 leading 8.1613918578 err_leading -2.033624e-1 refused: pimc_refusal:negative_mode_uncertified:modes=1
+eckart gamma 12 b 3 exact 18.1604608489 leading 17.9586592866 err_leading -2.018016e-1 refused: pimc_refusal:negative_mode_uncertified:modes=1
+eckart gamma 12 b 6 exact 51.7720229545 leading 51.6120857118 err_leading -1.599372e-1 refused: pimc_refusal:negative_mode_uncertified:modes=1

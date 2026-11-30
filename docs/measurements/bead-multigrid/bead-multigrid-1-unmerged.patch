@@ -1,0 +1,517 @@
+From 3f49adfdab45e4e02140fd5b0d13e83f5236b710 Mon Sep 17 00:00:00 2001
+From: Rohit Goswami <rgoswami@ieee.org>
+Date: Sat, 21 Nov 2026 10:59:06 +0000
+Subject: [PATCH] feat: add opt-in multigrid recycled ladder for cold orbit
+ solves
+
+---
+ crates/spectral-instanton/src/cold.rs | 422 +++++++++++++++++++++++++-
+ 1 file changed, 417 insertions(+), 5 deletions(-)
+
+diff --git a/crates/spectral-instanton/src/cold.rs b/crates/spectral-instanton/src/cold.rs
+index 3b65bbae..b289f38a 100644
+--- a/crates/spectral-instanton/src/cold.rs
++++ b/crates/spectral-instanton/src/cold.rs
+@@ -108,6 +108,11 @@ pub enum ColdLadderRoute {
+     /// certified orbit by the same loop as [`cold_orbit`]. This route does
+     /// not install a MINRES initial guess.
+     BetaTangent,
++    /// Seed each rung from the preceding certified rate and refine by nested
++    /// iteration in the cosine basis. The seed is restricted to the coarsest
++    /// native rung, corrected at fixed β, then spectrally prolonged to each
++    /// finer rung and corrected again.
++    BetaRecycledMultigrid,
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -442,6 +447,35 @@ fn lift(coeff: &[f64], k_count: usize, d: usize, k_new: usize) -> Vec<f64> {
+     out
+ }
+ 
++fn restrict_coeff(coeff: &[f64], k_count: usize, d: usize, k_new: usize) -> Result<Vec<f64>, SiError> {
++    if k_new == 0 || k_new > k_count {
++        return Err(SiError::value("coefficient restriction must keep at least one and at most all modes"));
++    }
++    Ok(coeff[..k_new * d].to_vec())
++}
++
++fn spectral_prolong_coeff(
++    coeff: &[f64],
++    k_count: usize,
++    d: usize,
++    k_new: usize,
++    map: ChirpMap,
++    beta: f64,
++) -> Result<Vec<f64>, SiError> {
++    if k_new <= k_count {
++        return Err(SiError::value("spectral prolongation requires a larger mode count"));
++    }
++    let grid = ChirpGrid::new(map, beta, dealias_m(k_new))?;
++    let old_phi: Vec<f64> = (0..grid.nodes())
++        .map(|t| {
++            let point = grid.map.inverse(grid.phi[t])?;
++            map.forward(point.theta)
++        })
++        .collect::<Result<_, _>>()?;
++    let samples = crate::spectral::cosine_at(coeff, k_count, d, &old_phi);
++    chirp::cosine_coefficients(&samples, k_new, d, grid.m)
++}
++
+ /// The orbit's evaluation and the Newton data at one point.
+ struct Local {
+     grid: ChirpGrid,
+@@ -1610,14 +1644,20 @@ pub fn cold_ladder<P: Pes>(
+     for &beta in betas {
+         let row = match (route, &previous) {
+             (ColdLadderRoute::BetaRecycled, Some((rate, previous_beta))) => {
+-                cold_ln_kappa_seeded(pes, system, beta, rate, *previous_beta)
++                cold_ln_kappa_seeded(pes, system, beta, rate, *previous_beta, false)
++            }
++            (ColdLadderRoute::BetaRecycledMultigrid, Some((rate, previous_beta))) => {
++                cold_ln_kappa_seeded(pes, system, beta, rate, *previous_beta, true)
+             }
+             (ColdLadderRoute::BetaTangent, Some((rate, previous_beta))) => {
+                 cold_ln_kappa_tangent(pes, system, beta, rate, *previous_beta)
+             }
+             _ => cold_ln_kappa(pes, system, beta),
+         };
+-        if route == ColdLadderRoute::BetaRecycled || route == ColdLadderRoute::BetaTangent {
++        if route == ColdLadderRoute::BetaRecycled
++            || route == ColdLadderRoute::BetaRecycledMultigrid
++            || route == ColdLadderRoute::BetaTangent
++        {
+             match &row {
+                 Ok(rate) => previous = Some((rate.clone(), beta)),
+                 Err(_) => previous = None,
+@@ -1670,6 +1710,7 @@ fn cold_ln_kappa_seeded<P: Pes>(
+     beta: f64,
+     seed: &ColdRate,
+     seed_beta: f64,
++    nested_iteration: bool,
+ ) -> Result<ColdRate, SiError> {
+     let d = system.masses.len();
+     if system.x_ts.len() != d || d == 0 {
+@@ -1711,9 +1752,17 @@ fn cold_ln_kappa_seeded<P: Pes>(
+         solve_guess: None,
+     };
+     let map = ChirpMap::new(seed.theta_star, seed.sigma)?;
++    let levels = if nested_iteration {
++        nested_levels(seed.k_count)?
++    } else {
++        vec![seed.k_count]
++    };
++    let coarse = *levels
++        .first()
++        .ok_or_else(|| SiError::runtime("nested levels are empty"))?;
+     let mut point = Point {
+-        coeff: seed.coeff.clone(),
+-        k_count: seed.k_count,
++        coeff: restrict_coeff(&seed.coeff, seed.k_count, d, coarse)?,
++        k_count: coarse,
+         lam: seed_beta.ln(),
+         map,
+     };
+@@ -1761,6 +1810,41 @@ fn cold_ln_kappa_seeded<P: Pes>(
+             ))
+         }
+     };
++    for &k_level in levels.iter().skip(1) {
++        let beta_level = corrected.point.beta();
++        let prolonged = Point {
++            coeff: spectral_prolong_coeff(
++                &corrected.point.coeff,
++                corrected.point.k_count,
++                d,
++                k_level,
++                corrected.point.map,
++                beta_level,
++            )?,
++            k_count: k_level,
++            lam: corrected.point.lam,
++            map: corrected.point.map,
++        };
++        let target_level = tol / (prolonged.coeff.len() as f64).sqrt();
++        corrected = match machine.correct(
++            prolonged,
++            Constraint::Fixed,
++            target_level,
++            &mut radius,
++            delta_lam.abs(),
++            None,
++            None,
++            false,
++            false,
++        )? {
++            Outcome::Accepted(corrected) => corrected,
++            Outcome::Rejected => {
++                return Err(SiError::runtime(
++                    "the nested fixed-beta corrector rejected a prolonged step",
++                ))
++            }
++        };
++    }
+     // The cold route doubles the cosines whenever the coarse residual moves
+     // by more than the target on the fine grid, and repeats the check on the
+     // doubled orbit. The seeded route applies the same test and nothing else.
+@@ -1771,8 +1855,16 @@ fn cold_ln_kappa_seeded<P: Pes>(
+             .k_count
+             .checked_mul(2)
+             .ok_or_else(|| SiError::runtime("the recycled cosine basis doubling overflowed"))?;
++        let beta_now = corrected.point.beta();
+         let lifted = Point {
+-            coeff: lift(&corrected.point.coeff, corrected.point.k_count, d, k_new),
++            coeff: spectral_prolong_coeff(
++                &corrected.point.coeff,
++                corrected.point.k_count,
++                d,
++                k_new,
++                corrected.point.map,
++                beta_now,
++            )?,
+             k_count: k_new,
+             lam: corrected.point.lam,
+             map: corrected.point.map,
+@@ -2152,6 +2244,24 @@ fn native_cosines(minimum: usize, d: usize) -> Result<usize, SiError> {
+     Ok(k)
+ }
+ 
++fn nested_levels(k_count: usize) -> Result<Vec<usize>, SiError> {
++    if k_count < 3 {
++        return Err(SiError::value("nested iteration requires at least three cosine modes"));
++    }
++    let mut levels = vec![k_count];
++    let mut current = k_count;
++    while current % 2 == 0 {
++        let half = current / 2;
++        if half < 3 {
++            break;
++        }
++        levels.push(half);
++        current = half;
++    }
++    levels.reverse();
++    Ok(levels)
++}
++
+ struct Marched {
+     point: Point,
+     local: Local,
+@@ -4068,6 +4178,23 @@ mod tests {
+         ));
+     }
+ 
++    #[test]
++    fn nested_levels_follow_the_native_halving_ladder() -> Result<(), SiError> {
++        let levels = nested_levels(24)?;
++        assert_eq!(levels, vec![3, 6, 12, 24]);
++        Ok(())
++    }
++
++    #[test]
++    fn spectral_prolongation_adds_modes_without_non_finite_coefficients() -> Result<(), SiError> {
++        let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
++        let coeff = vec![0.0, 0.0, 0.2, -0.1, 0.03, -0.02];
++        let prolonged = spectral_prolong_coeff(&coeff, 3, 2, 6, map, 12.0)?;
++        assert_eq!(prolonged.len(), 12);
++        assert!(prolonged.iter().all(|value| value.is_finite()));
++        Ok(())
++    }
++
+     /// The orbit continuation's cosine check is this supremum.
+     #[test]
+     fn the_orbit_cosine_shift_refuses_a_non_finite_residual() {
+@@ -4982,6 +5109,291 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[derive(Clone, Copy)]
++    struct BenchSample {
++        newton_steps: usize,
++        hvps: u64,
++        forces: u64,
++        wall_s: f64,
++        log_kappa: f64,
++        bar: f64,
++    }
++
++    fn mean(values: &[f64]) -> Result<f64, SiError> {
++        if values.is_empty() {
++            return Err(SiError::runtime("mean of an empty sample"));
++        }
++        let sum: f64 = values.iter().sum();
++        Ok(sum / values.len() as f64)
++    }
++
++    fn proton_default_sample(temperature: f64) -> Result<BenchSample, SiError> {
++        let masses = coupled_masses();
++        let mut pes = CoupledWell::new(1.0);
++        let x_ts = vec![0.0, 0.0];
++        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
++        let beta = 1.0 / (spectral::KB_DEFAULT * spectral::pre_codata_kelvin(temperature));
++        let system = ColdSystem {
++            masses: &masses,
++            x_ts: &x_ts,
++            e_ts,
++            molecule: false,
++        };
++        let started = std::time::Instant::now();
++        let rate = cold_ln_kappa(&mut pes, &system, beta)?;
++        let wall_s = started.elapsed().as_secs_f64();
++        Ok(BenchSample {
++            newton_steps: rate.newton_steps,
++            hvps: rate.hvps,
++            forces: rate.forces,
++            wall_s,
++            log_kappa: rate.log_kappa,
++            bar: rate.bar,
++        })
++    }
++
++    fn proton_multigrid_sample(temperature: f64) -> Result<BenchSample, SiError> {
++        let masses = coupled_masses();
++        let mut pes = CoupledWell::new(1.0);
++        let x_ts = vec![0.0, 0.0];
++        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
++        let system = ColdSystem {
++            masses: &masses,
++            x_ts: &x_ts,
++            e_ts,
++            molecule: false,
++        };
++        let temperatures: Vec<f64> = [150.0, 100.0, 50.0, 20.0, 10.0]
++            .into_iter()
++            .filter(|t| *t >= temperature)
++            .collect();
++        let betas: Vec<f64> = temperatures
++            .iter()
++            .map(|t| 1.0 / (spectral::KB_DEFAULT * spectral::pre_codata_kelvin(*t)))
++            .collect();
++        let started = std::time::Instant::now();
++        let ladder = cold_ladder(
++            &mut pes,
++            &system,
++            &betas,
++            ColdLadderRoute::BetaRecycledMultigrid,
++        );
++        let wall_s = started.elapsed().as_secs_f64();
++        let row = ladder
++            .last()
++            .ok_or_else(|| SiError::runtime("empty proton multigrid ladder"))?
++            .as_ref()
++            .map_err(|error| SiError::runtime(error.to_string()))?;
++        Ok(BenchSample {
++            newton_steps: row.newton_steps,
++            hvps: row.hvps,
++            forces: row.forces,
++            wall_s,
++            log_kappa: row.log_kappa,
++            bar: row.bar,
++        })
++    }
++
++    fn cbe_default_sample(temperature: f64) -> Result<BenchSample, SiError> {
++        let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("CBE test lock");
++        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
++        let mut pes = crate::cbe::CbePes::open(&root.join("../../build/libcbe.so"))?;
++        let x_ts = read_le_f64(&root.join("testdata/cbe_saddle_x.f64"))?;
++        let masses = crate::cbe::masses();
++        let e_ts = pes.evaluate(&x_ts, 1, x_ts.len(), 0).energy[0];
++        let beta = 1.0 / (spectral::KB_DEFAULT * spectral::pre_codata_kelvin(temperature));
++        let system = ColdSystem {
++            masses: &masses,
++            x_ts: &x_ts,
++            e_ts,
++            molecule: true,
++        };
++        let started = std::time::Instant::now();
++        let rate = cold_ln_kappa(&mut pes, &system, beta)?;
++        let wall_s = started.elapsed().as_secs_f64();
++        Ok(BenchSample {
++            newton_steps: rate.newton_steps,
++            hvps: rate.hvps,
++            forces: rate.forces,
++            wall_s,
++            log_kappa: rate.log_kappa,
++            bar: rate.bar,
++        })
++    }
++
++    fn cbe_multigrid_sample(temperature: f64) -> Result<BenchSample, SiError> {
++        let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("CBE test lock");
++        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
++        let mut pes = crate::cbe::CbePes::open(&root.join("../../build/libcbe.so"))?;
++        let x_ts = read_le_f64(&root.join("testdata/cbe_saddle_x.f64"))?;
++        let masses = crate::cbe::masses();
++        let e_ts = pes.evaluate(&x_ts, 1, x_ts.len(), 0).energy[0];
++        let system = ColdSystem {
++            masses: &masses,
++            x_ts: &x_ts,
++            e_ts,
++            molecule: true,
++        };
++        let temperatures: Vec<f64> = [300.0, 150.0, 100.0]
++            .into_iter()
++            .filter(|t| *t >= temperature)
++            .collect();
++        let betas: Vec<f64> = temperatures
++            .iter()
++            .map(|t| 1.0 / (spectral::KB_DEFAULT * spectral::pre_codata_kelvin(*t)))
++            .collect();
++        let started = std::time::Instant::now();
++        let ladder = cold_ladder(
++            &mut pes,
++            &system,
++            &betas,
++            ColdLadderRoute::BetaRecycledMultigrid,
++        );
++        let wall_s = started.elapsed().as_secs_f64();
++        let row = ladder
++            .last()
++            .ok_or_else(|| SiError::runtime("empty CBE multigrid ladder"))?
++            .as_ref()
++            .map_err(|error| SiError::runtime(error.to_string()))?;
++        Ok(BenchSample {
++            newton_steps: row.newton_steps,
++            hvps: row.hvps,
++            forces: row.forces,
++            wall_s,
++            log_kappa: row.log_kappa,
++            bar: row.bar,
++        })
++    }
++
++    fn assert_proton_referee(sample: BenchSample, temperature: f64) -> Result<(), SiError> {
++        let referee = match temperature {
++            50.0 => 5_274.948_415_490_536,
++            20.0 => 14_647.750_782_643_439_461,
++            10.0 => 30_268.254_155_744_762_329,
++            _ => return Err(SiError::value("unsupported proton referee temperature")),
++        };
++        let gap = (sample.log_kappa - referee).abs();
++        if gap > sample.bar {
++            return Err(SiError::runtime(format!(
++                "proton {temperature} K left bar: gap {gap:.6e}, bar {:.6e}",
++                sample.bar
++            )));
++        }
++        Ok(())
++    }
++
++    fn assert_cbe_referee(sample: BenchSample, temperature: f64) -> Result<(), SiError> {
++        let (lo, hi) = match temperature {
++            100.0 => (28.5439038, 28.5439040),
++            150.0 => (11.4502260, 11.4502262),
++            _ => return Err(SiError::value("unsupported CBE referee temperature")),
++        };
++        if sample.log_kappa < lo || sample.log_kappa > hi {
++            let gap = if sample.log_kappa < lo {
++                lo - sample.log_kappa
++            } else {
++                sample.log_kappa - hi
++            };
++            if gap <= sample.bar {
++                return Ok(());
++            }
++            return Err(SiError::runtime(format!(
++                "hch4 {temperature} K out of referee window: {:.13} not in [{lo:.7}, {hi:.7}]",
++                sample.log_kappa
++            )));
++        }
++        Ok(())
++    }
++
++    fn print_bench_summary(system: &str, temperature: f64, route: &str, samples: &[BenchSample]) -> Result<(), SiError> {
++        let newton: Vec<f64> = samples.iter().map(|s| s.newton_steps as f64).collect();
++        let hvps: Vec<f64> = samples.iter().map(|s| s.hvps as f64).collect();
++        let forces: Vec<f64> = samples.iter().map(|s| s.forces as f64).collect();
++        let wall: Vec<f64> = samples.iter().map(|s| s.wall_s).collect();
++        let ln: Vec<f64> = samples.iter().map(|s| s.log_kappa).collect();
++        let bars: Vec<f64> = samples.iter().map(|s| s.bar).collect();
++        eprintln!(
++            "bench,{system},{temperature},{route},n={},newton_mean={:.6},hvp_mean={:.6},force_mean={:.6},wall_s_mean={:.6},ln_mean={:.13},bar_mean={:.6e}",
++            samples.len(),
++            mean(&newton)?,
++            mean(&hvps)?,
++            mean(&forces)?,
++            mean(&wall)?,
++            mean(&ln)?,
++            mean(&bars)?,
++        );
++        Ok(())
++    }
++
++    #[test]
++    #[ignore]
++    fn bead_multigrid_lane_records_serial_benchmarks_against_default() -> Result<(), SiError> {
++        const RUNS: usize = 6;
++        let proton_temps = [50.0, 20.0, 10.0];
++        let cbe_temps = [150.0, 100.0];
++        for &temperature in &proton_temps {
++            let mut baseline = Vec::with_capacity(RUNS);
++            let mut multigrid = Vec::with_capacity(RUNS);
++            for run in 0..RUNS {
++                let base = proton_default_sample(temperature);
++                let mg = proton_multigrid_sample(temperature);
++                match (base, mg) {
++                    (Ok(base), Ok(mg)) => {
++                        assert_proton_referee(base, temperature)?;
++                        assert_proton_referee(mg, temperature)?;
++                        baseline.push(base);
++                        multigrid.push(mg);
++                    }
++                    (left, right) => {
++                        eprintln!(
++                            "bench,proton,{temperature},run={},refusal,default={:?},multigrid={:?}",
++                            run + 1,
++                            left.as_ref().err(),
++                            right.as_ref().err()
++                        );
++                    }
++                }
++            }
++            if baseline.is_empty() || multigrid.is_empty() {
++                eprintln!("bench,proton,{temperature},no_matched_successes");
++            } else {
++                print_bench_summary("proton", temperature, "default", &baseline)?;
++                print_bench_summary("proton", temperature, "multigrid", &multigrid)?;
++            }
++        }
++        for &temperature in &cbe_temps {
++            let mut baseline = Vec::with_capacity(RUNS);
++            let mut multigrid = Vec::with_capacity(RUNS);
++            for run in 0..RUNS {
++                let base = cbe_default_sample(temperature);
++                let mg = cbe_multigrid_sample(temperature);
++                match (base, mg) {
++                    (Ok(base), Ok(mg)) => {
++                        assert_cbe_referee(base, temperature)?;
++                        assert_cbe_referee(mg, temperature)?;
++                        baseline.push(base);
++                        multigrid.push(mg);
++                    }
++                    (left, right) => {
++                        eprintln!(
++                            "bench,hch4,{temperature},run={},refusal,default={:?},multigrid={:?}",
++                            run + 1,
++                            left.as_ref().err(),
++                            right.as_ref().err()
++                        );
++                    }
++                }
++            }
++            if baseline.is_empty() || multigrid.is_empty() {
++                eprintln!("bench,hch4,{temperature},no_matched_successes");
++            } else {
++                print_bench_summary("hch4", temperature, "default", &baseline)?;
++                print_bench_summary("hch4", temperature, "multigrid", &multigrid)?;
++            }
++        }
++        Ok(())
++    }
++
+     #[test]
+     fn negative_tally_smaller_than_the_border_is_refused() -> Result<(), SiError> {
+         match morse_index(2, 7) {
+-- 
+2.43.0
+

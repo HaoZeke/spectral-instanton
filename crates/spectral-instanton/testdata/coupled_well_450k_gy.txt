@@ -1,0 +1,10 @@
+# written by certify/coupled_well_450k_gy.py
+system = CoupledWell
+temperature_k = 450
+kb_bits = 0x3eca90ad11890cbc
+reference_panels = 64
+check_panels = 128
+digits = 60
+ln_kappa = 6.146736524675733330318924
+check_ln_kappa = 6.146736524675733330318924
+panel_gap = 4.97841e-60

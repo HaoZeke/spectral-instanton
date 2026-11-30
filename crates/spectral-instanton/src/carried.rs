@@ -1,0 +1,650 @@
+//! Nodal curvature for the opt-in [`crate::cold::ColdCurvature::Carried`] route.
+//!
+//! The Newton Jacobian reads Hessians at the orbit's nodes. Between surface
+//! refreshes they are carried by Bofill updates on secant pairs that the
+//! residual evaluations already supply. Such a matrix is a model, labelled
+//! [`Provenance::Carried`], and no bound is claimed for it: it only steers
+//! Newton, whose every test reads the true residual. The Morse index and the
+//! Störmer frequency bound read [`Provenance::Enclosed`] Hessians, one
+//! directional product per mass-weighted column at every node, each with the
+//! surface's reported roundoff.
+
+use crate::cbe::{rounding_gamma, SaddleModes};
+use crate::counter::CallCounter;
+use crate::error::SiError;
+use crate::linalg;
+use crate::pes::Pes;
+
+/// Where a set of nodal Hessians came from.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Provenance {
+    /// Bofill updates of earlier matrices: a Newton model with no error bound.
+    Carried,
+    /// Surface products at every node. For a molecule the rigid-motion
+    /// columns come from the computed gradient, so no bound is claimed.
+    Surface,
+    /// `d` directional products at every node; `errors[t]` bounds
+    /// `‖W_t − W_t^exact‖₂` for the mass-weighted Hessian `W_t`.
+    Enclosed(Vec<f64>),
+}
+
+/// Mass-weighted Hessians `W_t = M^{-1/2} H(x_t) M^{-1/2}` at the nodes of one
+/// path, with the mass-weighted geometry `M^{1/2} x_t` and gradient
+/// `M^{-1/2} ∇V(x_t)` they belong to.
+#[derive(Clone)]
+pub(crate) struct NodalCurvature {
+    d: usize,
+    q: Vec<f64>,
+    f: Vec<f64>,
+    pub hessians: Vec<Vec<f64>>,
+    pub provenance: Provenance,
+}
+
+/// Outcome of one Bofill update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Secant {
+    Updated,
+    /// The secant's gradient change is not above the rounding of the
+    /// subtraction that formed it, or the model already satisfies it; the
+    /// matrix is kept.
+    Unresolved,
+    /// A coefficient or entry of the update is not finite; the matrix is kept
+    /// and the caller rebuilds from the surface.
+    Failed,
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn symmetrize(w: &mut [f64], d: usize) {
+    for a in 0..d {
+        for b in (a + 1)..d {
+            let mean = 0.5 * (w[a * d + b] + w[b * d + a]);
+            w[a * d + b] = mean;
+            w[b * d + a] = mean;
+        }
+    }
+}
+
+fn add_products(counter: &mut CallCounter, products: u64) -> Result<(), SiError> {
+    counter.hessian = counter
+        .hessian
+        .checked_add(products)
+        .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
+    Ok(())
+}
+
+fn check_path(masses: &[f64], path: &[f64], gradient: &[f64]) -> Result<usize, SiError> {
+    let d = masses.len();
+    if d == 0 || path.is_empty() || path.len() % d != 0 || gradient.len() != path.len() {
+        return Err(SiError::value(
+            "the nodal path does not match the coordinates",
+        ));
+    }
+    if !masses.iter().all(|m| m.is_finite() && *m > 0.0) {
+        return Err(SiError::value("a nodal mass is not finite and positive"));
+    }
+    Ok(d)
+}
+
+impl NodalCurvature {
+    pub(crate) fn nodes(&self) -> usize {
+        self.hessians.len()
+    }
+
+    pub(crate) fn is_model(&self) -> bool {
+        self.provenance == Provenance::Carried
+    }
+
+    fn weigh(path: &[f64], gradient: &[f64], masses: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let d = masses.len();
+        let q = path
+            .iter()
+            .enumerate()
+            .map(|(i, x)| x * masses[i % d].sqrt())
+            .collect();
+        let f = gradient
+            .iter()
+            .enumerate()
+            .map(|(i, g)| g / masses[i % d].sqrt())
+            .collect();
+        (q, f)
+    }
+
+    /// Surface Hessians at every node, one product per column, or the
+    /// products of [`invariant_hessian`] for a molecule. Bitwise-identical
+    /// geometries share one evaluation.
+    pub(crate) fn surface<P: Pes>(
+        pes: &mut P,
+        masses: &[f64],
+        molecule: bool,
+        path: &[f64],
+        gradient: &[f64],
+        counter: &mut CallCounter,
+    ) -> Result<Self, SiError> {
+        let d = check_path(masses, path, gradient)?;
+        let (q, f) = Self::weigh(path, gradient, masses);
+        let mut hessians: Vec<Vec<f64>> = Vec::with_capacity(path.len() / d);
+        for (t, (geometry, g)) in path
+            .chunks_exact(d)
+            .zip(gradient.chunks_exact(d))
+            .enumerate()
+        {
+            if let Some(u) = (0..t).find(|u| path[u * d..(u + 1) * d] == *geometry) {
+                let copy = hessians[u].clone();
+                hessians.push(copy);
+                continue;
+            }
+            let mut w = if molecule {
+                let mut products = 0u64;
+                let h = invariant_hessian(pes, geometry, g, &mut products)?;
+                add_products(counter, products)?;
+                (0..d * d)
+                    .map(|ab| h[ab] / (masses[ab / d] * masses[ab % d]).sqrt())
+                    .collect()
+            } else {
+                let mut w = vec![0.0; d * d];
+                for b in 0..d {
+                    let mut direction = vec![0.0; d];
+                    direction[b] = masses[b].sqrt().recip();
+                    let column = pes.product(geometry, &direction)?;
+                    if column.len() != d {
+                        return Err(SiError::value("directional product length"));
+                    }
+                    add_products(counter, 1)?;
+                    for a in 0..d {
+                        w[a * d + b] = column[a] / masses[a].sqrt();
+                    }
+                }
+                w
+            };
+            symmetrize(&mut w, d);
+            hessians.push(w);
+        }
+        Ok(Self {
+            d,
+            q,
+            f,
+            hessians,
+            provenance: Provenance::Surface,
+        })
+    }
+
+    /// Hessians at every node from `d` directional products each, with a
+    /// bound on each mass-weighted Hessian's spectral-norm error.
+    ///
+    /// The surface's `roundoff` bounds every component of its physical
+    /// product, so mass-weighted column `b` is off by at most
+    /// `√d · roundoff_b / √m_min` in the 2-norm; the Frobenius sum over
+    /// columns bounds the spectral norm, and symmetrizing does not increase
+    /// the distance to a symmetric matrix. The scaling of the direction and
+    /// of the image, and the average, are `γ_5` of `‖W‖_F`.
+    pub(crate) fn enclosed<P: Pes>(
+        pes: &mut P,
+        masses: &[f64],
+        path: &[f64],
+        gradient: &[f64],
+        counter: &mut CallCounter,
+    ) -> Result<Self, SiError> {
+        let d = check_path(masses, path, gradient)?;
+        let (q, f) = Self::weigh(path, gradient, masses);
+        let lightest = masses.iter().fold(f64::INFINITY, |a, m| a.min(*m)).sqrt();
+        let gamma = rounding_gamma(5)?;
+        let mut hessians: Vec<Vec<f64>> = Vec::with_capacity(path.len() / d);
+        let mut errors: Vec<f64> = Vec::with_capacity(path.len() / d);
+        for (t, geometry) in path.chunks_exact(d).enumerate() {
+            if let Some(u) = (0..t).find(|u| path[u * d..(u + 1) * d] == *geometry) {
+                let (copy, error) = (hessians[u].clone(), errors[u]);
+                hessians.push(copy);
+                errors.push(error);
+                continue;
+            }
+            let mut w = vec![0.0; d * d];
+            let mut columns = 0.0_f64;
+            for b in 0..d {
+                let mut direction = vec![0.0; d];
+                direction[b] = masses[b].sqrt().recip();
+                let jet = pes.directional(geometry, &direction)?;
+                if jet.value.len() != d {
+                    return Err(SiError::value("directional product length"));
+                }
+                add_products(counter, 1)?;
+                let column = jet.roundoff() / lightest;
+                columns += d as f64 * column * column;
+                for a in 0..d {
+                    w[a * d + b] = jet.value[a] / masses[a].sqrt();
+                }
+            }
+            symmetrize(&mut w, d);
+            let frobenius = w.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let error = columns.sqrt() + gamma * frobenius;
+            if !error.is_finite() || w.iter().any(|v| !v.is_finite()) {
+                return Err(SiError::runtime(
+                    "a nodal Hessian or its error bound is not finite",
+                ));
+            }
+            hessians.push(w);
+            errors.push(error);
+        }
+        Ok(Self {
+            d,
+            q,
+            f,
+            hessians,
+            provenance: Provenance::Enclosed(errors),
+        })
+    }
+
+    /// The saddle's Hessian rebuilt from its Ritz pairs, to seed the carry.
+    /// It is a model: the rigid motions of a molecule are given zero curvature.
+    pub(crate) fn at_saddle(
+        saddle: &SaddleModes,
+        x_ts: &[f64],
+        masses: &[f64],
+        molecule: bool,
+    ) -> Option<Self> {
+        let d = masses.len();
+        if !(molecule || saddle.values.len() == d)
+            || x_ts.len() != d
+            || saddle.vectors.len() != saddle.values.len()
+        {
+            return None;
+        }
+        let mut w = vec![0.0; d * d];
+        for (value, v) in saddle.values.iter().zip(&saddle.vectors) {
+            for a in 0..d {
+                for b in 0..d {
+                    w[a * d + b] += value * v[a] * v[b];
+                }
+            }
+        }
+        let (q, f) = Self::weigh(x_ts, &vec![0.0; d], masses);
+        Some(Self {
+            d,
+            q,
+            f,
+            hessians: vec![w],
+            provenance: Provenance::Carried,
+        })
+    }
+
+    /// Each node of `path` takes the matrix of the nearest node of `from` in
+    /// the mass-weighted metric, updated by [`bofill`] on the secant between
+    /// them. A node whose geometry is bitwise that of its source keeps the
+    /// source's matrix and label; one updated node makes the set a model.
+    /// `None` when an update fails.
+    pub(crate) fn carried(
+        from: &Self,
+        path: &[f64],
+        gradient: &[f64],
+        masses: &[f64],
+    ) -> Result<Option<Self>, SiError> {
+        let d = check_path(masses, path, gradient)?;
+        if d != from.d || from.nodes() == 0 {
+            return Err(SiError::value(
+                "the carried curvature does not match the coordinates",
+            ));
+        }
+        let (q, f) = Self::weigh(path, gradient, masses);
+        let nodes = path.len() / d;
+        let mut hessians = Vec::with_capacity(nodes);
+        let mut sources = Vec::with_capacity(nodes);
+        let mut moved = false;
+        for t in 0..nodes {
+            let qt = &q[t * d..(t + 1) * d];
+            let ft = &f[t * d..(t + 1) * d];
+            let mut best = 0usize;
+            let mut best_distance = f64::INFINITY;
+            for u in 0..from.nodes() {
+                let distance: f64 = qt
+                    .iter()
+                    .zip(&from.q[u * d..(u + 1) * d])
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum();
+                if distance < best_distance {
+                    best_distance = distance;
+                    best = u;
+                }
+            }
+            let qu = &from.q[best * d..(best + 1) * d];
+            let fu = &from.f[best * d..(best + 1) * d];
+            let mut h = from.hessians[best].clone();
+            if qt != qu {
+                moved = true;
+                let s: Vec<f64> = qt.iter().zip(qu).map(|(a, b)| a - b).collect();
+                let y: Vec<f64> = ft.iter().zip(fu).map(|(a, b)| a - b).collect();
+                if bofill(&mut h, &s, &y, dot(fu, fu).sqrt(), dot(ft, ft).sqrt()) == Secant::Failed
+                {
+                    return Ok(None);
+                }
+            }
+            hessians.push(h);
+            sources.push(best);
+        }
+        let provenance = match (&from.provenance, moved) {
+            (_, true) | (Provenance::Carried, false) => Provenance::Carried,
+            (Provenance::Surface, false) => Provenance::Surface,
+            (Provenance::Enclosed(errors), false) => {
+                Provenance::Enclosed(sources.iter().map(|u| errors[*u]).collect())
+            }
+        };
+        Ok(Some(Self {
+            d,
+            q,
+            f,
+            hessians,
+            provenance,
+        }))
+    }
+
+    /// `H(x_t) v` in Cartesian coordinates.
+    pub(crate) fn product(&self, t: usize, v: &[f64], masses: &[f64]) -> Vec<f64> {
+        let d = self.d;
+        let h = &self.hessians[t];
+        let w: Vec<f64> = v.iter().zip(masses).map(|(v, m)| v * m.sqrt()).collect();
+        (0..d)
+            .map(|a| masses[a].sqrt() * (0..d).map(|b| h[a * d + b] * w[b]).sum::<f64>())
+            .collect()
+    }
+}
+
+/// Bofill's update of the symmetric `h` to the secant `h s = y`.
+///
+/// `ξ = y − h s`, `φ = (ξᵀs)² / (‖ξ‖² ‖s‖²)` and `Δ = φ ξξᵀ/(ξᵀs) +
+/// (1 − φ) [(ξsᵀ + sξᵀ)/sᵀs − (ξᵀs) ssᵀ/(sᵀs)²]`. `y` is the difference of
+/// gradients of norms `from_norm` and `to_norm`; the subtraction alone may
+/// move it by `u(from_norm + to_norm)` in the 2-norm and each stored gradient
+/// by as much again, so a `y` within twice that carries no curvature. The
+/// test and the update are homogeneous: scaling `h`, `y` and the gradients
+/// by one power of two and `s` by another changes neither the outcome nor
+/// the rounding of `Δ` beyond that scaling.
+pub(crate) fn bofill(h: &mut [f64], s: &[f64], y: &[f64], from_norm: f64, to_norm: f64) -> Secant {
+    let d = s.len();
+    if h.len() != d * d || y.len() != d {
+        return Secant::Failed;
+    }
+    let ss = dot(s, s);
+    let yy = dot(y, y).sqrt();
+    let rounding = 2.0 * f64::EPSILON * (from_norm + to_norm);
+    if !(ss > 0.0 && ss.is_finite() && yy.is_finite() && rounding.is_finite()) {
+        return Secant::Failed;
+    }
+    if yy <= rounding {
+        return Secant::Unresolved;
+    }
+    let xi: Vec<f64> = (0..d)
+        .map(|a| y[a] - (0..d).map(|b| h[a * d + b] * s[b]).sum::<f64>())
+        .collect();
+    let xs = dot(&xi, s);
+    let xx = dot(&xi, &xi);
+    if !(xx.is_finite() && xs.is_finite()) {
+        return Secant::Failed;
+    }
+    if xx == 0.0 {
+        return Secant::Unresolved;
+    }
+    let phi = xs * xs / (xx * ss);
+    let sr1 = if xs != 0.0 { phi / xs } else { 0.0 };
+    let psb = 1.0 - phi;
+    if !(phi.is_finite() && sr1.is_finite()) {
+        return Secant::Failed;
+    }
+    let mut updated = h.to_vec();
+    for a in 0..d {
+        for b in 0..d {
+            updated[a * d + b] += sr1 * xi[a] * xi[b]
+                + psb * ((xi[a] * s[b] + s[a] * xi[b]) / ss - xs * s[a] * s[b] / (ss * ss));
+        }
+    }
+    if updated.iter().any(|v| !v.is_finite()) {
+        return Secant::Failed;
+    }
+    h.copy_from_slice(&updated);
+    Secant::Updated
+}
+
+/// Cartesian Hessian at `x` of a surface invariant under rigid motions, from
+/// `d − 6` directional products (`d − 5` for a collinear `x`).
+///
+/// Invariance gives `H t = 0` for every translation `t`, and differentiating
+/// `∇V(x)ᵀ L x = 0` gives `H L(x − c) = L ∇V(x)` for every rotation
+/// generator `L` and centre `c`. Only the orthogonal complement of those
+/// columns is asked of the surface. The rigid columns inherit the computed
+/// gradient's error, which the surface does not report.
+pub(crate) fn invariant_hessian<P: Pes>(
+    pes: &mut P,
+    x: &[f64],
+    gradient: &[f64],
+    products: &mut u64,
+) -> Result<Vec<f64>, SiError> {
+    let d = x.len();
+    if d % 3 != 0 || gradient.len() != d {
+        return Err(SiError::value(
+            "a rigid-body Hessian needs three coordinates per atom and a gradient",
+        ));
+    }
+    let nat = d / 3;
+    let mut centre = [0.0; 3];
+    for a in 0..nat {
+        for c in 0..3 {
+            centre[c] += x[3 * a + c] / nat as f64;
+        }
+    }
+    let cross = |e: usize, v: [f64; 3]| -> [f64; 3] {
+        match e {
+            0 => [0.0, -v[2], v[1]],
+            1 => [v[2], 0.0, -v[0]],
+            _ => [-v[1], v[0], 0.0],
+        }
+    };
+    let mut columns: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(d);
+    for axis in 0..3 {
+        let mut t = vec![0.0; d];
+        for a in 0..nat {
+            t[3 * a + axis] = 1.0;
+        }
+        columns.push((t, vec![0.0; d]));
+    }
+    for axis in 0..3 {
+        let mut r = vec![0.0; d];
+        let mut image = vec![0.0; d];
+        for a in 0..nat {
+            let arm = cross(
+                axis,
+                [
+                    x[3 * a] - centre[0],
+                    x[3 * a + 1] - centre[1],
+                    x[3 * a + 2] - centre[2],
+                ],
+            );
+            let force = cross(
+                axis,
+                [gradient[3 * a], gradient[3 * a + 1], gradient[3 * a + 2]],
+            );
+            r[3 * a..3 * a + 3].copy_from_slice(&arm);
+            image[3 * a..3 * a + 3].copy_from_slice(&force);
+        }
+        columns.push((r, image));
+    }
+    // A rotation inside the span of the others (a collinear geometry) adds
+    // no direction: its residual after two Gram-Schmidt passes is at the
+    // rounding of the column it came from.
+    let drop = rounding_gamma(4 * d)?;
+    let mut basis: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(d);
+    for (mut v, mut image) in columns {
+        let scale = dot(&v, &v).sqrt();
+        for _pass in 0..2 {
+            for (q, q_image) in &basis {
+                let c = dot(q, &v);
+                for i in 0..d {
+                    v[i] -= c * q[i];
+                    image[i] -= c * q_image[i];
+                }
+            }
+        }
+        let norm = dot(&v, &v).sqrt();
+        if norm > drop * scale {
+            v.iter_mut().for_each(|value| *value /= norm);
+            image.iter_mut().for_each(|value| *value /= norm);
+            basis.push((v, image));
+        }
+    }
+    while basis.len() < d {
+        let mut best: Option<(f64, Vec<f64>)> = None;
+        for axis in 0..d {
+            let mut v = vec![0.0; d];
+            v[axis] = 1.0;
+            for _pass in 0..2 {
+                for (q, _) in &basis {
+                    let c = dot(q, &v);
+                    for i in 0..d {
+                        v[i] -= c * q[i];
+                    }
+                }
+            }
+            let norm = dot(&v, &v);
+            if best.as_ref().is_none_or(|(old, _)| norm > *old) {
+                best = Some((norm, v));
+            }
+        }
+        let (norm, mut v) =
+            best.ok_or_else(|| SiError::runtime("the rigid complement has no candidate"))?;
+        if norm.is_nan() || norm <= 0.0 {
+            return Err(SiError::runtime(
+                "the rigid complement lost its independent direction",
+            ));
+        }
+        let norm = norm.sqrt();
+        v.iter_mut().for_each(|value| *value /= norm);
+        let image = pes.product(x, &v)?;
+        if image.len() != d {
+            return Err(SiError::value("directional product length"));
+        }
+        *products = products
+            .checked_add(1)
+            .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
+        basis.push((v, image));
+    }
+    let mut hessian = vec![0.0; d * d];
+    for (q, image) in &basis {
+        for a in 0..d {
+            for b in 0..d {
+                hessian[a * d + b] += image[a] * q[b];
+            }
+        }
+    }
+    symmetrize(&mut hessian, d);
+    Ok(hessian)
+}
+
+/// Upper bound on the largest curvature magnitude of `Bᵀ W B`, the
+/// mass-weighted Hessian `w` restricted to the orthonormal `d × dim` basis
+/// `basis` that the determinant propagates, given `‖W − W_exact‖₂ ≤ error`.
+pub(crate) fn propagated_curvature(
+    w: &[f64],
+    error: f64,
+    basis: &[f64],
+    d: usize,
+    dim: usize,
+) -> Result<f64, SiError> {
+    if w.len() != d * d || basis.len() != d * dim || error.is_nan() || error < 0.0 {
+        return Err(SiError::value(
+            "the propagated curvature does not match its basis",
+        ));
+    }
+    let mut wb = vec![0.0; d * dim];
+    for a in 0..d {
+        for j in 0..dim {
+            wb[a * dim + j] = (0..d).map(|b| w[a * d + b] * basis[b * dim + j]).sum();
+        }
+    }
+    let mut restricted = vec![0.0; dim * dim];
+    for i in 0..dim {
+        for j in 0..dim {
+            restricted[i * dim + j] = (0..d).map(|a| basis[a * dim + i] * wb[a * dim + j]).sum();
+        }
+    }
+    symmetrize(&mut restricted, dim);
+    let values = linalg::eigvalsh_values(&restricted, dim)?;
+    let highest = crate::cold::finite_max_abs(&values)
+        .ok_or_else(|| SiError::runtime("a propagated curvature eigenvalue is not finite"))?;
+    let frobenius = restricted.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let arithmetic = rounding_gamma(2 * d + dim * dim + 2)?
+        * (frobenius + w.iter().map(|v| v * v).sum::<f64>().sqrt());
+    let bound = highest + error + arithmetic;
+    if !bound.is_finite() {
+        return Err(SiError::runtime(
+            "the propagated curvature bound is not finite",
+        ));
+    }
+    Ok(bound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bofill_meets_the_secant_and_scales_by_powers_of_two() {
+        let d = 3;
+        let h = vec![2.0, 0.3, -0.1, 0.3, 1.0, 0.2, -0.1, 0.2, -0.5];
+        let s = vec![0.01, -0.02, 0.005];
+        let y = vec![0.03, -0.01, 0.002];
+        let mut updated = h.clone();
+        assert_eq!(bofill(&mut updated, &s, &y, 1.0, 1.1), Secant::Updated);
+        for a in 0..d {
+            let hs: f64 = (0..d).map(|b| updated[a * d + b] * s[b]).sum();
+            assert!((hs - y[a]).abs() <= 1e-14, "{hs} vs {}", y[a]);
+        }
+        // `h → h/4`, `s → 2s`, `y → y/2`, gradients halved.
+        let mut scaled: Vec<f64> = h.iter().map(|v| v / 4.0).collect();
+        let s2: Vec<f64> = s.iter().map(|v| 2.0 * v).collect();
+        let y2: Vec<f64> = y.iter().map(|v| v / 2.0).collect();
+        assert_eq!(bofill(&mut scaled, &s2, &y2, 0.5, 0.55), Secant::Updated);
+        for (a, b) in scaled.iter().zip(&updated) {
+            assert_eq!(*a * 4.0, *b);
+        }
+    }
+
+    #[test]
+    fn bofill_keeps_the_matrix_when_the_secant_is_at_rounding() {
+        let h = vec![1.0, 0.0, 0.0, 1.0];
+        let s = vec![1e-3, 0.0];
+        let y = vec![f64::EPSILON, 0.0];
+        let mut kept = h.clone();
+        assert_eq!(bofill(&mut kept, &s, &y, 1.0, 1.0), Secant::Unresolved);
+        assert_eq!(kept, h);
+        let mut failed = h.clone();
+        assert_eq!(
+            bofill(&mut failed, &s, &[f64::NAN, 0.0], 1.0, 1.0),
+            Secant::Failed
+        );
+        assert_eq!(failed, h);
+    }
+
+    #[test]
+    fn carried_labels_only_unmoved_nodes_with_their_source() {
+        let masses = vec![1.0, 4.0];
+        let path = vec![0.1, 0.2, 0.3, 0.4];
+        let gradient = vec![1.0, 2.0, 3.0, 4.0];
+        let from = NodalCurvature {
+            d: 2,
+            q: NodalCurvature::weigh(&path, &gradient, &masses).0,
+            f: NodalCurvature::weigh(&path, &gradient, &masses).1,
+            hessians: vec![vec![1.0, 0.0, 0.0, 2.0], vec![3.0, 0.0, 0.0, 4.0]],
+            provenance: Provenance::Enclosed(vec![1e-12, 2e-12]),
+        };
+        let same = NodalCurvature::carried(&from, &path, &gradient, &masses)
+            .unwrap()
+            .unwrap();
+        assert_eq!(same.provenance, Provenance::Enclosed(vec![1e-12, 2e-12]));
+        let moved_path = vec![0.1, 0.2, 0.3, 0.41];
+        let moved_gradient = vec![1.0, 2.0, 3.0, 4.2];
+        let moved = NodalCurvature::carried(&from, &moved_path, &moved_gradient, &masses)
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.provenance, Provenance::Carried);
+        assert!(moved.is_model());
+    }
+}

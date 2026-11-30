@@ -1,0 +1,17 @@
+schema_version = 1
+temperatures = [100.0]
+strictness = "certified"
+
+[system]
+name = "malonaldehyde GFN2-xTB"
+geometry = "../../testdata/malonaldehyde_saddle.con"
+molecule = true
+
+[pes]
+kind = "rgpot"
+# Point this at the generic engine shared library built by rgpot's xtb engine.
+engine = "../../../../build/librgpot_xtb_engine.so"
+config = "../../testdata/malonaldehyde_xtb.capnp"
+
+[output]
+format = "json"

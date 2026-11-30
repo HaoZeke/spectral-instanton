@@ -1,0 +1,53 @@
+Gates for this series: 21 commits as one linear series directly on develop 4d858813, no merge commit.
+  11 commits of the pull request (3b0a53b0 .. 30646720), 7 payload commits (35e63ed3 .. 15e5c1c9),
+  2 test commits (5f4ac392, a8f3054f) and 1 docs commit (the last).
+The series is the pull request head 026e7322 rebuilt onto develop with its four conflicting hunks
+resolved in the commit that meets them (orbit.rs in 3b0a53b0, gpridge.rs in 69884d91, error.rs in
+9c71c5bd), the payload added on top.  Resolution: keep both sets of error variants and Display arms,
+keep develop's rustfmt of the ModelPredictBatch type, keep the lease's scan_until_slope_rises call.
+
+Trees (under /tmp on the machine that ran them; none is in the series):
+  base = develop 4d858813 + a one-line overlay (workflow.rs:629, E0063), which the series does not
+         contain; develop does not compile without it:
+           determinant: crate::cold::ColdDeterminant::UniformStormer,
+  head = the head of this series + the same overlay (the code of the last commit; the docs commit adds no code)
+The code was last changed by a8f3054f; the suites and clippy below ran on the head with it.
+
+cargo check --locked --tests --all-targets, with and without --features gpridge, with the overlay
+applied to each commit (check-per-commit.txt): 21 commits, 42 runs, all exit 0.
+
+Serial release --lib suites (cargo test --release --locked --no-fail-fast --lib -- --test-threads=1,
+RUST_MIN_STACK=67108864, OPENBLAS_NUM_THREADS=1), passed / failed / ignored:
+  openblas  base  385 / 13 / 4
+  openblas  head  386 / 13 / 4
+  netlib    base  385 / 13 / 4
+  netlib    head  386 / 13 / 4
+The failing names are the same 13 in all four runs (failing-lib-tests.txt); the head adds one passing
+test, a_converged_orbit_corrected_on_the_same_surface_gives_its_rate_for_less_work.  The gpridge-gated
+tests are not in these runs; they are in the next line.
+BLAS linked (ldd of the test binary, with the update-alternatives target): the OpenBLAS runs link
+libblas.so.3 and liblapack.so.3 resolved to openblas-pthread and libopenblas.so.0; the Netlib runs link
+/usr/lib/x86_64-linux-gnu/blas/libblas.so.3.12.0 and lapack/liblapack.so.3.12.0 with no libopenblas.
+gp_local tests (--features gpridge, serial, head): 37 passed, 0 failed, on both BLAS.
+
+Regression test a_rate_off_by_more_than_the_bar_is_not_reported_converged:
+  at 91499190 (the commit that adds it): FAILED, panic 'converged with ln kappa 1.000318,
+  3.18e-4 from the true 1, for a bar of 1e-4'  (regression-91499190.txt)
+  at 15e5c1c9 (the validated stop): ok  (regression-15e5c1c9.txt)
+
+clippy --release --locked --all-targets --features gpridge, warnings multiset keyed by (file, level,
+message): base 400, head 400; head minus base added 0.  With -D warnings the lib test target already
+fails on base, so -D warnings cannot show a difference; the multiset can.
+rustfmt --check hunks: base 13, head 13 (0 new).
+Added-lines scrub, git diff -U0 4d858813..HEAD: no #[allow, no .max(, no .clamp( in an added line.  The
+only f64::max is a fold in a test that computes a maximum of variances; f64::NAN appears in added lines
+only as test inputs that poison a surface or a rate, and as the initial max sigma of a round with no node.
+
+Mutation:
+  mutants-4-cargo-mutants.txt   cargo-mutants on TrueView, validation_pass and cold_ln_kappa_from_orbit:
+                                45 mutants, 37 caught, 2 timeout (budget removed, the test loops), 0 missed,
+                                6 unviable.  The four mutants the previous gate named as surviving are caught.
+  mutants-5-cold-hand.txt       seven hand-written mutants of cold_ln_kappa_from_orbit, all killed (one only
+                                after its test was strengthened).
+  mutants-1..3.txt              the hand-written mutants of the earlier kits, for the record; they were not
+                                re-run.

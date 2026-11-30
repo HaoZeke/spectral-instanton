@@ -1,0 +1,1252 @@
+   Compiling spectral-instanton v0.2.0 (<repo>/crates/spectral-instanton)
+warning: variable `negative_prev` is assigned to, but never used
+    --> src/climb.rs:1272:17
+     |
+1272 |         let mut negative_prev = 0usize;
+     |                 ^^^^^^^^^^^^^
+     |
+     = note: consider using `_negative_prev` instead
+     = note: `#[warn(unused_variables)]` on by default
+
+warning: variable `lowest_prev` is assigned to, but never used
+    --> src/climb.rs:1273:17
+     |
+1273 |         let mut lowest_prev = 0.0_f64;
+     |                 ^^^^^^^^^^^
+     |
+     = note: consider using `_lowest_prev` instead
+
+warning: variable `negative` is assigned to, but never used
+    --> src/climb.rs:1274:17
+     |
+1274 |         let mut negative = 0usize;
+     |                 ^^^^^^^^
+     |
+     = note: consider using `_negative` instead
+
+warning: value assigned to `negative` is never read
+    --> src/climb.rs:1297:17
+     |
+1297 |                 negative = negative_now;
+     |                 ^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+     = note: `#[warn(unused_assignments)]` on by default
+
+warning: value assigned to `negative_prev` is never read
+    --> src/climb.rs:1302:13
+     |
+1302 |             negative_prev = negative_now;
+     |             ^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: value assigned to `lowest_prev` is never read
+    --> src/climb.rs:1303:13
+     |
+1303 |             lowest_prev = lowest_now;
+     |             ^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: value assigned to `negative` is never read
+    --> src/climb.rs:1304:13
+     |
+1304 |             negative = negative_now;
+     |             ^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: value assigned to `exit_beta` is never read
+    --> src/galerkin.rs:1656:17
+     |
+1656 |         let mut exit_beta = 0.0;
+     |                 ^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+
+warning: type `Ball` is more private than the item `minres_core`
+   --> src/galerkin.rs:803:1
+    |
+803 | / pub(crate) fn minres_core<F>(
+804 | |     mut matvec: F,
+805 | |     rhs: &[f64],
+806 | |     tol: f64,
+...   |
+810 | | where
+811 | |     F: FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
+    | |__________________________________________________^ function `minres_core` is reachable at visibility `pub(crate)`
+    |
+note: but type `Ball` is only usable at visibility `pub(self)`
+   --> src/galerkin.rs:685:1
+    |
+685 | enum Ball {
+    | ^^^^^^^^^
+    = note: `#[warn(private_interfaces)]` on by default
+
+warning: methods `ritz_inertia` and `linear_inf` are never used
+    --> src/climb.rs:1260:8
+     |
+540  | / impl<F> TemperatureClimb<F>
+541  | | where
+542  | |     F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send,
+     | |________________________________________________________________- methods in this implementation
+...
+1260 |       fn ritz_inertia(&self, y: &[f64], beta: f64) -> Result<(usize, f64, Vec<Vec<f64>>), SiError> {
+     |          ^^^^^^^^^^^^
+...
+1524 |       fn linear_inf(&self, y: &[f64], beta: f64, x: &[f64], rhs: &[f64]) -> f64 {
+     |          ^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` on by default
+
+warning: fields `fresh` and `anchor_y` are never read
+    --> src/climb.rs:1850:5
+     |
+1846 | struct ActionModel {
+     |        ----------- fields in this struct
+...
+1850 |     fresh: bool,
+     |     ^^^^^
+1851 |     /// Mass-weighted point the Hessian was last aligned to.
+1852 |     anchor_y: Vec<f64>,
+     |     ^^^^^^^^
+
+warning: associated function `from_point` is never used
+    --> src/climb.rs:1859:8
+     |
+1858 | impl ActionModel {
+     | ---------------- associated function in this implementation
+1859 |     fn from_point<F>(obj: &ActionObjective<'_, F>, x: ArrayView1<f64>, beta: f64, k: usize) -> Self
+     |        ^^^^^^^^^^
+
+warning: function `self_split_rebuild` is never used
+    --> src/climb.rs:1889:4
+     |
+1889 | fn self_split_rebuild(split: &mut OrbitSplit, forces: u64) {
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `linear_or_boundary` is never used
+    --> src/climb.rs:1926:4
+     |
+1926 | fn linear_or_boundary(
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `ritz_pair` is never used
+    --> src/climb.rs:1968:4
+     |
+1968 | fn ritz_pair(alpha: &[f64], beta: &[f64], built: usize) -> Result<(usize, f64, f64, f64), SiError> {
+     |    ^^^^^^^^^
+
+warning: function `sr1_hessian` is never used
+    --> src/climb.rs:2076:4
+     |
+2076 | fn sr1_hessian(hess: &mut [f64], step: &[f64], change: &[f64]) -> bool {
+     |    ^^^^^^^^^^^
+
+warning: function `matvec` is never used
+    --> src/climb.rs:2190:4
+     |
+2190 | fn matvec(hess: &[f64], step: &[f64]) -> Vec<f64> {
+     |    ^^^^^^
+
+warning: function `cauchy_fraction` is never used
+    --> src/climb.rs:2208:4
+     |
+2208 | fn cauchy_fraction(gradient: &[f64], predicted: &[f64]) -> Option<f64> {
+     |    ^^^^^^^^^^^^^^^
+
+warning: function `ts_bfgs` is never used
+    --> src/climb.rs:2228:4
+     |
+2228 | fn ts_bfgs(hess: &mut [f64], step: &[f64], change: &[f64]) -> Result<(), SiError> {
+     |    ^^^^^^^
+
+warning: function `saddle_step` is never used
+    --> src/climb.rs:2290:4
+     |
+2290 | fn saddle_step(
+     |    ^^^^^^^^^^^
+
+warning: function `secular_descent` is never used
+    --> src/climb.rs:2348:4
+     |
+2348 | fn secular_descent(evals: &[f64], gradient: &[f64]) -> Vec<f64> {
+     |    ^^^^^^^^^^^^^^^
+
+warning: method `apply` is never used
+    --> src/climb.rs:2618:8
+     |
+2576 | impl ActionPreconditioner {
+     | ------------------------- method in this implementation
+...
+2618 |     fn apply(&self, direction: &[f64]) -> Vec<f64> {
+     |        ^^^^^
+
+warning: constant `SOURCES_IN_THE_BOUND` is never used
+  --> src/kink_nufft.rs:16:7
+   |
+16 | const SOURCES_IN_THE_BOUND: f64 = 2.0;
+   |       ^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `GaussPlan` is never constructed
+  --> src/kink_nufft.rs:35:12
+   |
+35 | pub struct GaussPlan {
+   |            ^^^^^^^^^
+   |
+   = note: `GaussPlan` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: multiple associated items are never used
+   --> src/kink_nufft.rs:50:12
+    |
+44  | impl GaussPlan {
+    | -------------- associated items in this implementation
+...
+50  |     pub fn fit(n_modes: usize, n_sources: usize, rel_tol: f64) -> Result<Self, SiError> {
+    |            ^^^
+...
+140 |     fn operations(&self, n_sources: usize) -> f64 {
+    |        ^^^^^^^^^^
+...
+147 |     pub fn type1(&self, x: &[f64], re: &[f64], im: &[f64]) -> Result<Vec<Complex<f64>>, SiError> {
+    |            ^^^^^
+...
+161 |     pub fn type2(&self, x: &[f64], modes: &[Complex<f64>]) -> Result<Vec<Complex<f64>>, SiError> {
+    |            ^^^^^
+...
+186 |     fn deposit(
+    |        ^^^^^^^
+...
+205 |     fn interpolate(&self, grid: &[Complex<f64>], x: f64) -> Result<Complex<f64>, SiError> {
+    |        ^^^^^^^^^^^
+...
+220 |     fn kernel_transform(&self) -> Result<Vec<Complex<f64>>, SiError> {
+    |        ^^^^^^^^^^^^^^^^
+...
+227 |     fn kernel_floor(&self, kernel: &[Complex<f64>]) -> f64 {
+    |        ^^^^^^^^^^^^
+...
+232 |     fn read_modes(
+    |        ^^^^^^^^^^
+
+warning: function `gaussian` is never used
+   --> src/kink_nufft.rs:253:4
+    |
+253 | fn gaussian(offset: f64, tau: f64) -> f64 {
+    |    ^^^^^^^^
+
+warning: function `inverse_unnormalized` is never used
+   --> src/kink_nufft.rs:257:4
+    |
+257 | fn inverse_unnormalized(buf: &mut [Complex<f64>]) {
+    |    ^^^^^^^^^^^^^^^^^^^^
+
+warning: function `try_plan` is never used
+   --> src/kink_nufft.rs:267:4
+    |
+267 | fn try_plan(n_modes: usize, sigma: f64, share: f64) -> Option<GaussPlan> {
+    |    ^^^^^^^^
+
+warning: function `alias_sum` is never used
+   --> src/kink_nufft.rs:339:4
+    |
+339 | fn alias_sum(tau: f64, n_fine: f64, k_max: f64) -> Option<f64> {
+    |    ^^^^^^^^^
+
+warning: function `tail_bound` is never used
+   --> src/kink_nufft.rs:368:4
+    |
+368 | fn tail_bound(z: f64) -> Option<f64> {
+    |    ^^^^^^^^^^
+
+warning: function `solve_tail` is never used
+   --> src/kink_nufft.rs:380:4
+    |
+380 | fn solve_tail(share: f64) -> Option<f64> {
+    |    ^^^^^^^^^^
+
+warning: struct `OrbitMeasure` is never constructed
+   --> src/kink_nufft.rs:392:8
+    |
+392 | struct OrbitMeasure {
+    |        ^^^^^^^^^^^^
+
+warning: enum `TransitWay` is never used
+   --> src/kink_nufft.rs:402:6
+    |
+402 | enum TransitWay {
+    |      ^^^^^^^^^^
+
+warning: struct `Velocity` is never constructed
+   --> src/kink_nufft.rs:417:8
+    |
+417 | struct Velocity {
+    |        ^^^^^^^^
+
+warning: associated items `from_cosine`, `derivative`, and `speed` are never used
+   --> src/kink_nufft.rs:427:8
+    |
+426 | impl Velocity {
+    | ------------- associated items in this implementation
+427 |     fn from_cosine(
+    |        ^^^^^^^^^^^
+...
+466 |     fn derivative(&self, coordinate: usize, tau: f64) -> (f64, f64) {
+    |        ^^^^^^^^^^
+...
+485 |     fn speed(&self, tau: f64) -> Result<(f64, f64), SiError> {
+    |        ^^^^^
+
+warning: enum `SpeedLaw` is never used
+   --> src/kink_nufft.rs:515:6
+    |
+515 | enum SpeedLaw {
+    |      ^^^^^^^^
+
+warning: struct `TransitSpeed` is never constructed
+   --> src/kink_nufft.rs:523:8
+    |
+523 | struct TransitSpeed {
+    |        ^^^^^^^^^^^^
+
+warning: struct `AbsoluteSpeed` is never constructed
+   --> src/kink_nufft.rs:594:8
+    |
+594 | struct AbsoluteSpeed {
+    |        ^^^^^^^^^^^^^
+
+warning: function `absolute_coordinate` is never used
+   --> src/kink_nufft.rs:606:4
+    |
+606 | fn absolute_coordinate(
+    |    ^^^^^^^^^^^^^^^^^^^
+
+warning: function `colleague_roots` is never used
+   --> src/kink_nufft.rs:696:4
+    |
+696 | fn colleague_roots(poly: &[f64]) -> Result<Vec<f64>, SiError> {
+    |    ^^^^^^^^^^^^^^^
+
+warning: function `polish_root` is never used
+   --> src/kink_nufft.rs:776:4
+    |
+776 | fn polish_root(poly: &[f64], mut root: f64) -> Result<Option<f64>, SiError> {
+    |    ^^^^^^^^^^^
+
+warning: function `transits_from_absolute` is never used
+   --> src/kink_nufft.rs:816:4
+    |
+816 | fn transits_from_absolute(exact: AbsoluteSpeed, beta: f64) -> Result<[TransitSpeed; 2], SiError> {
+    |    ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `fit_transits` is never used
+   --> src/kink_nufft.rs:886:4
+    |
+886 | fn fit_transits(
+    |    ^^^^^^^^^^^^
+
+warning: struct `RadialPanel` is never constructed
+   --> src/kink_nufft.rs:944:8
+    |
+944 | struct RadialPanel {
+    |        ^^^^^^^^^^^
+
+warning: method `above` is never used
+   --> src/kink_nufft.rs:956:8
+    |
+955 | impl RadialPanel {
+    | ---------------- method in this implementation
+956 |     fn above(&self, u: f64) -> f64 {
+    |        ^^^^^
+
+warning: function `clenshaw_curtis` is never used
+   --> src/kink_nufft.rs:971:4
+    |
+971 | fn clenshaw_curtis(
+    |    ^^^^^^^^^^^^^^^
+
+warning: function `certify_panel` is never used
+    --> src/kink_nufft.rs:1039:4
+     |
+1039 | fn certify_panel(
+     |    ^^^^^^^^^^^^^
+
+warning: function `speed_panels` is never used
+    --> src/kink_nufft.rs:1105:4
+     |
+1105 | fn speed_panels(
+     |    ^^^^^^^^^^^^
+
+warning: function `integral_to` is never used
+    --> src/kink_nufft.rs:1174:4
+     |
+1174 | fn integral_to(panels: &[RadialPanel], half: f64, tau: f64) -> f64 {
+     |    ^^^^^^^^^^^
+
+warning: multiple methods are never used
+    --> src/kink_nufft.rs:1197:8
+     |
+1196 | impl TransitSpeed {
+     | ----------------- methods in this implementation
+1197 |     fn tau_of(&self, z: f64) -> f64 {
+     |        ^^^^^^
+...
+1201 |     fn z_of_u(&self, u: f64) -> Result<f64, SiError> {
+     |        ^^^^^^
+...
+1226 |     fn s_at_z(&self, z: f64) -> Result<f64, SiError> {
+     |        ^^^^^^
+...
+1232 |     fn u_of_tau(&self, tau: f64) -> f64 {
+     |        ^^^^^^^^
+...
+1236 |     fn speed_of_tau(&self, tau: f64) -> Result<(f64, f64), SiError> {
+     |        ^^^^^^^^^^^^
+...
+1246 |     fn outward_tau(&self, u: f64) -> Result<f64, SiError> {
+     |        ^^^^^^^^^^^
+...
+1256 |     fn arclength_at_u(&self, u: f64) -> Result<f64, SiError> {
+     |        ^^^^^^^^^^^^^^
+...
+1277 |     fn piece_masses(&self) -> Vec<f64> {
+     |        ^^^^^^^^^^^^
+...
+1287 |     fn variation(&self, u_lo: f64, u_hi: f64) -> f64 {
+     |        ^^^^^^^^^
+...
+1306 |     fn slop(&self) -> f64 {
+     |        ^^^^
+...
+1315 |     fn invert(&self, target: f64) -> Result<f64, SiError> {
+     |        ^^^^^^
+...
+1363 |     fn invert_newton(&self, target: f64) -> Result<f64, SiError> {
+     |        ^^^^^^^^^^^^^
+
+warning: method `invert` is never used
+    --> src/kink_nufft.rs:1464:8
+     |
+1463 | impl OrbitMeasure {
+     | ----------------- method in this implementation
+1464 |     fn invert(&self, target: f64) -> Result<f64, SiError> {
+     |        ^^^^^^
+
+warning: function `chebyshev_coefficients` is never used
+    --> src/kink_nufft.rs:1473:4
+     |
+1473 | fn chebyshev_coefficients(values: &[f64]) -> Vec<f64> {
+     |    ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `clenshaw` is never used
+    --> src/kink_nufft.rs:1488:4
+     |
+1488 | fn clenshaw(coeff: &[f64], z: f64) -> f64 {
+     |    ^^^^^^^^
+
+warning: function `clenshaw_bound` is never used
+    --> src/kink_nufft.rs:1494:4
+     |
+1494 | fn clenshaw_bound(coeff: &[f64], z: f64) -> (f64, f64) {
+     |    ^^^^^^^^^^^^^^
+
+warning: function `chebyshev_derivative` is never used
+    --> src/kink_nufft.rs:1512:4
+     |
+1512 | fn chebyshev_derivative(coeff: &[f64]) -> Vec<f64> {
+     |    ^^^^^^^^^^^^^^^^^^^^
+
+warning: function `chebyshev_product` is never used
+    --> src/kink_nufft.rs:1540:4
+     |
+1540 | fn chebyshev_product(left: &[f64], right: &[f64]) -> Vec<f64> {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: function `chebyshev_antiderivative` is never used
+    --> src/kink_nufft.rs:1557:4
+     |
+1557 | fn chebyshev_antiderivative(coeff: &[f64]) -> Vec<f64> {
+     |    ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `Projection` is never constructed
+    --> src/kink_nufft.rs:1570:8
+     |
+1570 | struct Projection {
+     |        ^^^^^^^^^^
+
+warning: function `project_cosines` is never used
+    --> src/kink_nufft.rs:1576:4
+     |
+1576 | fn project_cosines(
+     |    ^^^^^^^^^^^^^^^
+
+warning: function `ndct` is never used
+    --> src/kink_nufft.rs:1640:4
+     |
+1640 | fn ndct(
+     |    ^^^^
+
+warning: function `nufft_cosines` is never used
+    --> src/kink_nufft.rs:1673:4
+     |
+1673 | fn nufft_cosines(
+     |    ^^^^^^^^^^^^^
+
+warning: function `evaluate_hill` is never used
+    --> src/kink_nufft.rs:1712:4
+     |
+1712 | fn evaluate_hill<P: Pes>(
+     |    ^^^^^^^^^^^^^
+
+warning: function `evaluate_hill_once` is never used
+    --> src/kink_nufft.rs:1749:4
+     |
+1749 | fn evaluate_hill_once<P: Pes>(
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `lanczos_spectrum` is never used
+    --> src/kink_nufft.rs:1852:4
+     |
+1852 | fn lanczos_spectrum(
+     |    ^^^^^^^^^^^^^^^^
+
+warning: struct `KrylovBlock` is never constructed
+    --> src/kink_nufft.rs:1889:8
+     |
+1889 | struct KrylovBlock {
+     |        ^^^^^^^^^^^
+
+warning: function `direction_outside` is never used
+    --> src/kink_nufft.rs:1895:4
+     |
+1895 | fn direction_outside(locked: &[Vec<f64>], n: usize) -> Result<Vec<f64>, SiError> {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: function `krylov` is never used
+    --> src/kink_nufft.rs:1918:4
+     |
+1918 | fn krylov(
+     |    ^^^^^^
+
+warning: function `ritz` is never used
+    --> src/kink_nufft.rs:2025:4
+     |
+2025 | fn ritz(alpha: &[f64], beta: &[f64]) -> Result<Vec<f64>, SiError> {
+     |    ^^^^
+
+warning: function `dot` is never used
+    --> src/kink_nufft.rs:2038:4
+     |
+2038 | fn dot(a: &[f64], b: &[f64]) -> f64 {
+     |    ^^^
+
+warning: function `saxpy` is never used
+    --> src/kink_nufft.rs:2042:4
+     |
+2042 | fn saxpy(y: &mut [f64], a: f64, x: &[f64]) {
+     |    ^^^^^
+
+warning: struct `Record` is never constructed
+    --> src/kink_nufft.rs:2606:8
+     |
+2606 | struct Record<P> {
+     |        ^^^^^^
+
+warning: struct `GaussianCurvature` is never constructed
+    --> src/kink_nufft.rs:2623:8
+     |
+2623 | struct GaussianCurvature;
+     |        ^^^^^^^^^^^^^^^^^
+
+warning: function `same_geometry` is never used
+    --> src/kink_nufft.rs:2750:4
+     |
+2750 | fn same_geometry(left: &[f64], right: &[f64], k_count: usize) -> bool {
+     |    ^^^^^^^^^^^^^
+
+warning: function `finite_slope` is never used
+    --> src/kink_nufft.rs:2763:4
+     |
+2763 | fn finite_slope(eigenvalues: &[f64], beta: f64, reported: f64) -> Result<f64, SiError> {
+     |    ^^^^^^^^^^^^
+
+warning: function `chebyshev_weights` is never used
+    --> src/kink_nufft.rs:2786:4
+     |
+2786 | fn chebyshev_weights(points: usize) -> Result<Vec<f64>, SiError> {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: function `bordered_jacobian` is never used
+   --> src/galerkin.rs:293:8
+    |
+293 | pub fn bordered_jacobian(jac: &[f64], n: usize, q: &[f64], rank: usize) -> Vec<f64> {
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: function `product_bordered` is never used
+    --> src/galerkin.rs:1122:4
+     |
+1122 | fn product_bordered<P: Pes>(
+     |    ^^^^^^^^^^^^^^^^
+
+warning: struct `SoftScale` is never constructed
+    --> src/galerkin.rs:1162:8
+     |
+1162 | struct SoftScale {
+     |        ^^^^^^^^^
+
+warning: methods `apply` and `apply_bordered` are never used
+    --> src/galerkin.rs:1170:8
+     |
+1169 | impl SoftScale {
+     | -------------- methods in this implementation
+1170 |     fn apply(&self, z: &[f64]) -> Vec<f64> {
+     |        ^^^^^
+...
+1196 |     fn apply_bordered(&self, z: &[f64]) -> Vec<f64> {
+     |        ^^^^^^^^^^^^^^
+
+warning: function `soft_cosine_count` is never used
+    --> src/galerkin.rs:1204:4
+     |
+1204 | fn soft_cosine_count(
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: function `build_soft_scale` is never used
+    --> src/galerkin.rs:1241:4
+     |
+1241 | fn build_soft_scale<P: Pes>(
+     |    ^^^^^^^^^^^^^^^^
+
+warning: function `solve_bordered_with` is never used
+    --> src/galerkin.rs:1497:4
+     |
+1497 | fn solve_bordered_with<P: Pes>(
+     |    ^^^^^^^^^^^^^^^^^^^
+
+warning: function `bordered_negatives` is never used
+    --> src/galerkin.rs:1602:8
+     |
+1602 | pub fn bordered_negatives<P: Pes>(
+     |        ^^^^^^^^^^^^^^^^^^
+
+warning: function `eigvals` is never used
+   --> src/linalg.rs:175:8
+    |
+175 | pub fn eigvals(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    |        ^^^^^^^
+
+warning: function `continuation_seed_beta` is never used
+   --> src/orbit.rs:502:4
+    |
+502 | fn continuation_seed_beta<P: Pes>(
+    |    ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: fields `matrix` and `width` are never read
+  --> src/shooting.rs:41:9
+   |
+40 | pub struct JacobiMonodromy {
+   |            --------------- fields in this struct
+41 |     pub matrix: Vec<f64>,
+   |         ^^^^^^
+42 |     pub width: usize,
+   |         ^^^^^
+   |
+   = note: `JacobiMonodromy` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: function `scalar_transfer` is never used
+   --> src/shooting.rs:352:4
+    |
+352 | fn scalar_transfer(lambda: f64, y: f64, yp: f64, h: f64) -> (f64, f64) {
+    |    ^^^^^^^^^^^^^^^
+
+warning: method `operations` is never used
+   --> src/kink_nufft.rs:140:8
+    |
+44  | impl GaussPlan {
+    | -------------- method in this implementation
+...
+140 |     fn operations(&self, n_sources: usize) -> f64 {
+    |        ^^^^^^^^^^
+
+warning: `spectral-instanton` (lib) generated 87 warnings
+warning: `spectral-instanton` (lib test) generated 68 warnings (67 duplicates)
+warning: function `eq6_ring_product` is never used
+   --> src/bin/si_lineb_2018.rs:932:4
+    |
+932 | fn eq6_ring_product(eigenvalues: &[f64], replicas: usize, zero: usize) -> f64 {
+    |    ^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` on by default
+
+warning: unused import: `cbe_masses`
+  --> src/bin/si_h2h_host.rs:10:19
+   |
+10 |     cbe_ln_kappa, cbe_masses, cold_ln_kappa, coupled_masses, CbePes, ColdSystem, CoupledWell, Pes,
+   |                   ^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` on by default
+
+warning: `spectral-instanton` (bin "si_h2h_host" test) generated 1 warning (run `cargo fix --bin "si_h2h_host" --tests` to apply 1 suggestion)
+warning: `spectral-instanton` (bin "si_h2h_host") generated 1 warning (1 duplicate)
+warning: `spectral-instanton` (bin "si_lineb_2018") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 23.95s
+     Running unittests src/lib.rs (target/release/deps/spectral_instanton-bf63e2cb36f0dfb0)
+
+running 115 tests
+test cartesian::tests::canonical_minimum_refuses_a_missing_gradient ... ok
+test cbe::tests::a_degenerate_pair_is_kept_after_the_eckart_projection ... ok
+test cbe::tests::a_diagonal_curvature_keeps_every_axis ... ok
+test cbe::tests::a_dual_integer_powers_at_zero_are_exact_through_third_order ... ok
+test cbe::tests::cbe_rates_keep_the_100_and_150_kelvin_certificates ... ok
+test cbe::tests::the_cbe_jet_is_symmetric_to_its_roundoff ... ok
+test cbe::tests::the_cbe_saddle_keeps_every_vibrational_copy ... ok
+test chirp::tests::forward_inverts_the_inverse_at_every_node ... ok
+test chirp::tests::quadratic_surface_gives_the_gram_operator ... ok
+test chirp::tests::rate_and_its_slope_satisfy_the_exact_integrals ... ok
+test climb::orbit_tests::continuation_reuses_the_action_hessian ... ok
+test climb::orbit_tests::embed_keeps_the_resolved_block_and_opens_the_new_mode ... ok
+test climb::orbit_tests::krylov_orbit_meets_the_action_tolerance ... ok
+test climb::orbit_tests::prolongation_at_fixed_period_recovers_the_series ... ok
+test climb::orbit_tests::retune_scales_the_potential_and_replaces_the_kinetic ... ok
+test climb::orbit_tests::split_preconditioner_recovers_a_newton_step ... ok
+test climb::orbit_tests::sr1_meets_the_secant_and_skips_a_zero_increment ... ok
+test cold::tests::cbe_rates_match_external_referees ... ok
+test cold::tests::collinear_cbe_50k_is_refused ... ok
+test cold::tests::default_options_preserve_cold_rate ... ok
+test cold::tests::invalid_minimum_cosines_are_rejected ... ok
+test cold::tests::negative_tally_smaller_than_the_border_is_refused ... ok
+test cold::tests::proton_rates_match_external_referees ... ok
+test cold::tests::proton_sector_determinant_matches_the_dense_hill_ratio ... ok
+test cold::tests::requested_minima_select_distinct_native_basis_rows ... ok
+test cold::tests::resumed_fixed_beta_miss_is_refused ... ok
+test cold::tests::the_assembled_jacobian_matches_the_directional_product ... ok
+test dct::tests::fft_projection_matches_the_direct_weights ... ok
+test dct::tests::fft_synthesis_matches_the_direct_cosine_and_the_endpoints ... ok
+test dct::tests::retained_modes_do_not_see_the_nyquist_sample ... ok
+test dct::tests::serial_eight_degree_batch_reports_setup_and_memory ... ok
+test dct::tests::sine_transforms_match_the_direct_sums ... ok
+test detprime::tests::a_cosine_average_uses_each_reflected_bead_once ... ok
+test detprime::tests::a_zero_curvature_mode_is_refused ... ok
+test detprime::tests::kinetic_sine_has_the_first_matsubara_curvature ... ok
+test detprime::tests::removing_more_modes_than_the_spectrum_is_refused ... ok
+test detprime::tests::the_bead_ring_limits_to_the_free_ring_ratio ... ok
+test detprime::tests::the_matsubara_series_matches_sinh_within_its_truncation ... ok
+test dual::tests::a_three_atom_jet_matches_the_dense_oracle ... ok
+test galerkin::matvec_tests::bordered_product_matches_the_dense_border_and_krylov_matches_the_factorization ... ok
+test galerkin::matvec_tests::directional_difference_matches_the_matvec ... ok
+test galerkin::matvec_tests::gmres_solves_a_nonsymmetric_bordered_system ... ok
+test galerkin::matvec_tests::matvec_matches_dense_contraction_on_a_coupled_sample ... ok
+test galerkin::matvec_tests::minres_solves_an_indefinite_diagonal ... ok
+test galerkin::matvec_tests::serial_matvec_and_dense_apply_report_matched_times ... ok
+test galerkin::matvec_tests::zero_mode_has_no_kinetic_term_and_a_negative_curvature_stays_negative ... ok
+test gamma2::tests::approximate_time_translation_is_a_typed_refusal ... ok
+test gamma2::tests::complete_ritz_space_has_a_success_path ... ok
+test gamma2::tests::deterministic_sunset_matches_the_dense_green_oracle ... ok
+test gamma2::tests::dgks_reorthogonalizes_against_the_collective_kernel ... ok
+test gamma2::tests::krylov_green_matches_the_factor_with_a_zero_mode_removed ... ok
+test gamma2::tests::krylov_green_matches_the_factored_bead_operator ... ok
+test gamma2::tests::missing_cubic_jet_is_a_typed_refusal ... ok
+test gamma2::tests::nonorthogonal_ritz_gram_is_enclosed ... ok
+test gamma2::tests::nonzero_reactant_residual_is_a_typed_refusal ... ok
+test gamma2::tests::orbit_wick_is_zero_on_a_harmonic_six_dimensional_path ... ok
+test gamma2::tests::schur_temple_gap_survives_adversarial_two_by_two_blocks ... ok
+test gamma2::tests::static_anharmonic_gamma2_matches_the_independent_mpmath_value ... ok
+test gamma2::tests::stationary_reactant_maximum_is_a_typed_refusal ... ok
+test gamma2::tests::the_eckart_correction_agrees_with_independent_boltzmann_quadrature ... ok
+test gamma2::tests::the_quartic_wick_coefficient_meets_the_two_loop_value ... ok
+test gamma2::tests::truncated_ritz_tail_bounds_a_fourier_diagonal_operator ... ok
+test hill::double_frequency_nyquist::a_double_frequency_on_the_nyquist_bin_is_refused ... ok
+test hill::double_frequency_nyquist::audit_reports_matching_modes_and_footprint ... ok
+test hill::sinh_tail_tests::cached_fft_matches_a_direct_sum_and_a_second_call ... ok
+test hill::sinh_tail_tests::tail_decays_as_curvature_over_modes ... ok
+test hill::sinh_tail_tests::tail_matches_brute_force_remainder_for_both_curvature_signs ... ok
+test kink_nufft::tests::a_constant_curvature_matches_the_matsubara_product ... ok
+test kink_nufft::tests::cbe_kink_matches_the_direct_prefactor_down_to_five_kelvin ... ok
+test kink_nufft::tests::colleague_roots_match_known_polynomials ... ok
+test kink_nufft::tests::coupled_shooting_matches_cold_rate_and_sector_determinant ... ok
+test kink_nufft::tests::host_prefactor_follows_the_mass_weighted_speed_down_to_five_kelvin ... ok
+test kink_nufft::tests::nufft_matches_the_direct_exponential_sum ... ok
+test kink_nufft::tests::proton_well_shooting_matches_the_doubled_grid_oracle ... ok
+test linalg::tests::bordered_kernel_is_the_nonzero_product ... ok
+test linalg::tests::cancelled_shift_drops_the_listed_modes_at_finite_alpha ... ok
+test linalg::tests::ldl_matches_scipy_sample ... ok
+test linalg::tests::svd_rank_matches_numpy ... ok
+test morse_index::tests::index_tracker_refuses_a_change ... ok
+test morse_index::tests::maslov_sign_flips_once_per_conjugate_crossing ... ok
+test morse_index::tests::one_unstable_mode_is_certified_on_the_barrier ... ok
+test morse_index::tests::primed_det_still_runs_beside_the_certificate ... ok
+test morse_index::tests::stable_curvature_has_no_conjugate_points ... ok
+test orbit::crossover_tests::a_cold_double_well_is_not_reported_as_above_the_crossover ... ok
+test orbit::crossover_tests::a_colder_period_is_further_below_the_crossover ... ok
+test orbit::stall_ratio_tests::default_stall_ratio_is_four_fifths ... ok
+test pimc::tests::gauss_legendre_integrates_polynomials_exactly ... ok
+test pimc::tests::inflated_proposal_leaves_the_open_chain_exact ... ok
+test pimc::tests::kink_mean_slices_reproduce_the_referee ... ok
+test pimc::tests::normal_quantile_inverts_the_cdf ... ok
+test pimc::tests::open_chain_reproduces_the_dense_partition_function ... ok
+test pimc::tests::sobol_axes_are_nets_and_scrambling_is_deterministic ... ok
+test pimc::tests::unstable_and_rigid_paths_are_refused ... ok
+test quantum_rate::tests::cold_scattering_conversion_matches_the_analytic_instanton ... ok
+test quantum_rate::tests::crossover_roundoff_refuses_the_instanton ... FAILED
+test quantum_rate::tests::eckart_products_do_not_form_a_hessian ... ok
+test quantum_rate::tests::exact_thermal_rate_has_a_derived_bar ... ok
+test quantum_rate::tests::scattering_conversion_matches_the_analytic_instanton ... ok
+test sector_det::tests::constant_curvature_gives_the_harmonic_ratio ... ok
+test sector_det::tests::free_translation_gives_zero ... ok
+test shooting::tests::a_bordered_varying_mode_matches_the_hill_raw ... ok
+test shooting::tests::a_bordered_zero_mode_leaves_the_positive_sinh ... ok
+test shooting::tests::a_constant_curvature_matches_the_saddle_ring ... ok
+test shooting::tests::a_constant_norm_phase_mode_has_the_forman_identity ... ok
+test shooting::tests::a_large_period_keeps_the_one_mode_sinh ... ok
+test shooting::tests::a_negative_curvature_stays_signed ... ok
+test shooting::tests::a_varying_curvature_matches_the_hill_determinant ... ok
+test shooting::tests::several_hyperbolic_modes_and_one_zero_match_the_sinh_sum ... ok
+test shooting::tests::two_cartesian_zeros_leave_the_one_positive_sinh ... ok
+test shooting::tests::two_constant_modes_add_their_sinh_factors ... ok
+test spectral::zero_mode_phase::bead_limit_at_100_k_resolves_the_two_pi ... ok
+test spectral::zero_mode_phase::log_two_sinh_matches_the_small_argument_and_stays_finite ... ok
+test spectral::zero_mode_phase::thermal_rate_keeps_half_ln_two_pi_b ... ok
+test surface::tests::a_poisoned_band_lock_is_an_error ... ok
+test units::tests::constants_come_from_pinned_rgpot_units_hpp ... ok
+
+failures:
+
+---- quantum_rate::tests::crossover_roundoff_refuses_the_instanton stdout ----
+
+thread 'quantum_rate::tests::crossover_roundoff_refuses_the_instanton' panicked at src/quantum_rate.rs:558:9:
+assertion `left == right` failed
+  left: 4622945017495814144
+ right: 4622945017495814143
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    quantum_rate::tests::crossover_roundoff_refuses_the_instanton
+
+test result: FAILED. 114 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 588.90s
+
+
+
+  Reactant #1
+  H C H H H 
+
+  Reactant #2
+  H 
+
+  The default units are:
+     BOHR FOR DISTANCE
+     HARTREE FOR ENERGY
+
+
+  The user has chosen units :
+     BOHR                 FOR DISTANCE
+     HARTREE              FOR ENERGY
+
+
+  To reset the zero-of-energy, assign a
+  non-zero value to the variable ANUZERO.
+  The value of ANUZERO will be SUBTRACTED from
+  the energy calculated by this routine.
+
+error: test failed, to rerun pass `--lib`
+     Running unittests src/bin/si_cpmd_point.rs (target/release/deps/si_cpmd_point-6305f997f2f3c1bf)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/si_hill_oracle.rs (target/release/deps/si_hill_oracle-c0f2dca91383505d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/si_kink_kappa.rs (target/release/deps/si_kink_kappa-b8b4f387038a2849)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/si_morse_index.rs (target/release/deps/si_morse_index-540a5770616ac45f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/si_pimc.rs (target/release/deps/si_pimc-daba772565def832)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/si_prefactor_hill.rs (target/release/deps/si_prefactor_hill-b84eca671ab2dd03)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/si_quantum_eckart.rs (target/release/deps/si_quantum_eckart-46c67aef98ab72d2)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/si_same_host.rs (target/release/deps/si_same_host-d6299582e75c8226)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/si_cbe_hill_tail.rs (target/release/deps/si_cbe_hill_tail-c0b68618ac32699c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/si_h2h_host.rs (target/release/deps/si_h2h_host-63424cb2e0a2523a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/si_lineb_2018.rs (target/release/deps/si_lineb_2018-9fca9d9bc6ff1019)
+
+running 7 tests
+test tests::block_ring_determinant_matches_dense_bordering ... ok
+test tests::energy_proposal_extrapolates_by_secant_before_bracketing ... ok
+test tests::energy_proposal_is_false_position_inside_a_bracket ... ok
+test tests::eq6_uses_the_dimensionless_np_minus_one_product ... ok
+test tests::force_metric_counts_rows_and_fd_displacements_even_on_gate_hits ... ok
+test tests::published_controls_use_the_absolute_mass_scaled_chart ... ok
+test tests::replicas_start_at_the_published_zero_time ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/cpmd_ladder.rs (target/release/deps/cpmd_ladder-b5f82bbf79bae0b2)
+
+running 1 test
+test cpmd_ladder_runs_six_serial_samples ... ignored, serial CPMD ladder, six samples, after the gpridge directional exists
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/parity.rs (target/release/deps/parity-bef65a7b1c991bd2)
+
+running 4 tests
+test cbe_kappa_matches_python ... ok
+test double_well_pes_matches_analytic_samples ... ok
+test double_well_splitting_matches_python ... ok
+test quadrature_is_exact_for_retained_products ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+
+
+
+  J. Espinosa-Garcia and J. C. Corchado                                      
+  Unpublished results, 1999.                                                 
+                                                                             
+                                                                             
+                                                                             
+
+
+   MAX. AND ACTUAL NO. OF EXCITED SURFACES:   0       0
+   MAX. AND ACTUAL ORDER OF DERIVATIVES:      1       1
+
+  The potential routine in POTLIB assumes a
+  default labeling of the atoms.  The user has
+  made the following selection of atomic labels:
+
+               DEFAULT                         USER-SELECTED
+
+  Atom  1 is       H                                   H 
+  Atom  2 is       C                                   C 
+  Atom  3 is       H                                   H 
+  Atom  4 is       H                                   H 
+  Atom  5 is       H                                   H 
+  Atom  6 is       H                                   H 
+
+
+  Atom  1  H  is a member of Reactant #1
+  Atom  2  C  is a member of Reactant #1
+  Atom  3  H  is a member of Reactant #1
+  Atom  4  H  is a member of Reactant #1
+  Atom  5  H  is a member of Reactant #1
+  Atom  6  H  is a member of Reactant #2
+
+  The Potential Energy is Zero for the following
+  geometric arrangement:  The reactants are at
+  their equilibrium geometries, widely separated.
+
+
+  Reactant #1
+  H C H H H 
+
+  Reactant #2
+  H 
+
+  The default units are:
+     BOHR FOR DISTANCE
+     HARTREE FOR ENERGY
+
+
+  The user has chosen units :
+     BOHR                 FOR DISTANCE
+     HARTREE              FOR ENERGY
+
+
+  To reset the zero-of-energy, assign a
+  non-zero value to the variable ANUZERO.
+  The value of ANUZERO will be SUBTRACTED from
+  the energy calculated by this routine.
+
+
+
+  J. Espinosa-Garcia and J. C. Corchado                                      
+  Unpublished results, 1999.                                                 
+                                                                             
+                                                                             
+                                                                             
+
+
+   MAX. AND ACTUAL NO. OF EXCITED SURFACES:   0       0
+   MAX. AND ACTUAL ORDER OF DERIVATIVES:      1       1
+
+  The potential routine in POTLIB assumes a
+  default labeling of the atoms.  The user has
+  made the following selection of atomic labels:
+
+               DEFAULT                         USER-SELECTED
+
+  Atom  1 is       H                                   H 
+  Atom  2 is       C                                   C 
+  Atom  3 is       H                                   H 
+  Atom  4 is       H                                   H 
+  Atom  5 is       H                                   H 
+  Atom  6 is       H                                   H 
+
+
+  Atom  1  H  is a member of Reactant #1
+  Atom  2  C  is a member of Reactant #1
+  Atom  3  H  is a member of Reactant #1
+  Atom  4  H  is a member of Reactant #1
+  Atom  5  H  is a member of Reactant #1
+  Atom  6  H  is a member of Reactant #2
+
+  The Potential Energy is Zero for the following
+  geometric arrangement:  The reactants are at
+  their equilibrium geometries, widely separated.
+
+
+  Reactant #1
+  H C H H H 
+
+  Reactant #2
+  H 
+
+  The default units are:
+     BOHR FOR DISTANCE
+     HARTREE FOR ENERGY
+
+
+  The user has chosen units :
+     BOHR                 FOR DISTANCE
+     HARTREE              FOR ENERGY
+
+
+  To reset the zero-of-energy, assign a
+  non-zero value to the variable ANUZERO.
+  The value of ANUZERO will be SUBTRACTED from
+  the energy calculated by this routine.
+
+     Running tests/resurgence_cells.rs (target/release/deps/resurgence_cells-b059179685b9e40c)
+
+running 2 tests
+test cbe_single_mode_diagnostic_refuses_without_a_jet ... ok
+test proton_single_mode_diagnostic_refuses_without_a_jet ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+
+  J. Espinosa-Garcia and J. C. Corchado                                      
+  Unpublished results, 1999.                                                 
+                                                                             
+                                                                             
+                                                                             
+
+
+   MAX. AND ACTUAL NO. OF EXCITED SURFACES:   0       0
+   MAX. AND ACTUAL ORDER OF DERIVATIVES:      1       1
+
+  The potential routine in POTLIB assumes a
+  default labeling of the atoms.  The user has
+  made the following selection of atomic labels:
+
+               DEFAULT                         USER-SELECTED
+
+  Atom  1 is       H                                   H 
+  Atom  2 is       C                                   C 
+  Atom  3 is       H                                   H 
+  Atom  4 is       H                                   H 
+  Atom  5 is       H                                   H 
+  Atom  6 is       H                                   H 
+
+
+  Atom  1  H  is a member of Reactant #1
+  Atom  2  C  is a member of Reactant #1
+  Atom  3  H  is a member of Reactant #1
+  Atom  4  H  is a member of Reactant #1
+  Atom  5  H  is a member of Reactant #1
+  Atom  6  H  is a member of Reactant #2
+
+  The Potential Energy is Zero for the following
+  geometric arrangement:  The reactants are at
+  their equilibrium geometries, widely separated.
+
+
+  Reactant #1
+  H C H H H 
+
+  Reactant #2
+  H 
+
+  The default units are:
+     BOHR FOR DISTANCE
+     HARTREE FOR ENERGY
+
+
+  The user has chosen units :
+     BOHR                 FOR DISTANCE
+     HARTREE              FOR ENERGY
+
+
+  To reset the zero-of-energy, assign a
+  non-zero value to the variable ANUZERO.
+  The value of ANUZERO will be SUBTRACTED from
+  the energy calculated by this routine.
+
+
+
+  J. Espinosa-Garcia and J. C. Corchado                                      
+  Unpublished results, 1999.                                                 
+                                                                             
+                                                                             
+                                                                             
+
+
+   MAX. AND ACTUAL NO. OF EXCITED SURFACES:   0       0
+   MAX. AND ACTUAL ORDER OF DERIVATIVES:      1       1
+
+  The potential routine in POTLIB assumes a
+  default labeling of the atoms.  The user has
+  made the following selection of atomic labels:
+
+               DEFAULT                         USER-SELECTED
+
+  Atom  1 is       H                                   H 
+  Atom  2 is       C                                   C 
+  Atom  3 is       H                                   H 
+  Atom  4 is       H                                   H 
+  Atom  5 is       H                                   H 
+  Atom  6 is       H                                   H 
+
+
+  Atom  1  H  is a member of Reactant #1
+  Atom  2  C  is a member of Reactant #1
+  Atom  3  H  is a member of Reactant #1
+  Atom  4  H  is a member of Reactant #1
+  Atom  5  H  is a member of Reactant #1
+  Atom  6  H  is a member of Reactant #2
+
+  The Potential Energy is Zero for the following
+  geometric arrangement:  The reactants are at
+  their equilibrium geometries, widely separated.
+
+
+  Reactant #1
+  H C H H H 
+
+  Reactant #2
+  H 
+
+  The default units are:
+     BOHR FOR DISTANCE
+     HARTREE FOR ENERGY
+
+
+  The user has chosen units :
+     BOHR                 FOR DISTANCE
+     HARTREE              FOR ENERGY
+
+
+  To reset the zero-of-energy, assign a
+  non-zero value to the variable ANUZERO.
+  The value of ANUZERO will be SUBTRACTED from
+  the energy calculated by this routine.
+
+     Running tests/resurgence_hvp.rs (target/release/deps/resurgence_hvp-4635627c702651c8)
+
+running 15 tests
+test a_coefficient_that_contains_zero_ends_the_series ... ok
+test a_witness_for_another_model_is_refused ... ok
+test an_order_whose_enclosure_contains_zero_ends_the_series ... ok
+test no_curvature_and_no_jet_are_typed_refusals ... ok
+test one_correction_is_bracketed_by_its_first_two_convergents ... ok
+test the_analytic_surfaces_refuse_their_jets ... ok
+test the_double_well_minimum_is_not_stieltjes ... ok
+test the_double_well_top_jet_is_proven_by_its_quartic ... ok
+test the_eckart_series_is_proven_and_encloses_its_sum ... ok
+test the_eckart_top_jets_are_proven_by_their_sech_squared ... ok
+test the_gaussian_moments_give_the_closed_rationals ... ok
+test the_quartic_series_is_proven_and_encloses_its_sum ... ok
+test the_sign_of_each_fraction_coefficient_is_read_from_its_enclosure ... ok
+test too_few_coefficients_are_refused ... ok
+test without_a_witness_the_bracket_is_conditional ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/spectator.rs (target/release/deps/spectator-0b06ddf31047d7e4)
+
+running 1 test
+test decoupled_spectator_modes_leave_kappa_unchanged ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+
+     Running tests/spectral_fft.rs (target/release/deps/spectral_fft-6fc50cc6175f417b)
+
+running 1 test
+test public_double_well_still_matches_after_the_fft_grid ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/stack.rs (target/release/deps/stack-a163912ffecc06a9)
+
+running 13 tests
+test action_stepper_follows_the_stack_and_lowers_the_well ... ok
+test cartesian_lbfgs_lowers_the_double_well ... ok
+test hilbert_share_partitions_two_ranks ... ok
+test hvp_is_the_supplied_product ... ok
+test lanczos_index_is_one_negative_curvature ... ok
+test linkcell_row_is_not_wrapped_twice ... ok
+test mass_weighted_climb_meets_the_action_tolerance ... ok
+test ortho_displacement_keeps_the_negative_half ... ok
+test rgpot_gradient_is_minus_the_force ... ok
+test ring_list_omits_the_instanton_springs ... ok
+test skin_vector_is_one_lattice_shift ... ok
+test tabulated_grid_matches_a_fresh_cosine ... ok
+test warm_lbfgs_lowers_the_well_in_one_session ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests spectral_instanton
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: 1 target failed:
+    `--lib`
+
+real	10m14.147s
+user	12m10.289s
+sys	0m11.796s

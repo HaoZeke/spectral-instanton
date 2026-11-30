@@ -1,0 +1,4 @@
+== no inflation :: --log2 10,7,5,4 --refine 4
+kink v0 1 omega_t 10 T 17.677670 end 4.933071491 ln_k_stay -5.7139282846 ln_k_cross -12.1565361949 bar_kink 4.117e-3 (stat 2.486e-3 bead 4.774e-5 lambda 1.581e-3 quad 2.925e-6) bar_vac 2.747e-3 (stat 2.717e-3 bead 1.364e-5 lambda 1.654e-5)
+ln_k_cross_leading -12.2012093839
+cost kink forces 152130 hvps 152130 mc 13597440 total 13901700 | vacuum forces 4780 hvps 4780 mc 14503936

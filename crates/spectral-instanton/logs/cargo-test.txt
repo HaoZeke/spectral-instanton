@@ -1,0 +1,109 @@
+HEAD f43c421087a15fb162c5236e10c2e4a17b348831
+TREE 365c671d916994ce4be9baed2a691a0ba427e4a3
+BASE f3d89957261229909eb3720ae1305c6c7648a8fa
+HOST buildhost
+Linux buildhost 6.12.113+ #1 SMP PREEMPT_DYNAMIC Thu Nov  5 16:04:51 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+NPROC 8
+DATE 2026-11-06T14:00:31Z
+COMMAND cargo test --release -- --test-threads=2
+   Compiling spectral-instanton v0.2.0 (<repo>/crates/spectral-instanton)
+    Finished `release` profile [optimized] target(s) in 6.68s
+     Running unittests src/lib.rs (target/release/deps/spectral_instanton-c14795d8837e9eac)
+
+running 2 tests
+test linalg::tests::ldl_matches_scipy_sample ... ok
+test linalg::tests::svd_rank_matches_numpy ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/parity.rs (target/release/deps/parity-f827aa7a5f1bcf1d)
+
+running 4 tests
+test double_well_pes_matches_analytic_samples ... ok
+test double_well_splitting_matches_python ... ok
+test quadrature_is_exact_for_retained_products ... ok
+test cbe_kappa_matches_python ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+
+
+
+  J. Espinosa-Garcia and J. C. Corchado
+  Unpublished results, 1999.
+
+
+
+
+
+   MAX. AND ACTUAL NO. OF EXCITED SURFACES:   0       0
+   MAX. AND ACTUAL ORDER OF DERIVATIVES:      1       1
+
+  The potential routine in POTLIB assumes a
+  default labeling of the atoms.  The user has
+  made the following selection of atomic labels:
+
+               DEFAULT                         USER-SELECTED
+
+  Atom  1 is       H                                   H
+  Atom  2 is       C                                   C
+  Atom  3 is       H                                   H
+  Atom  4 is       H                                   H
+  Atom  5 is       H                                   H
+  Atom  6 is       H                                   H
+
+
+  Atom  1  H  is a member of Reactant #1
+  Atom  2  C  is a member of Reactant #1
+  Atom  3  H  is a member of Reactant #1
+  Atom  4  H  is a member of Reactant #1
+  Atom  5  H  is a member of Reactant #1
+  Atom  6  H  is a member of Reactant #2
+
+  The Potential Energy is Zero for the following
+  geometric arrangement:  The reactants are at
+  their equilibrium geometries, widely separated.
+
+
+  Reactant #1
+  H C H H H
+
+  Reactant #2
+  H
+
+  The default units are:
+     BOHR FOR DISTANCE
+     HARTREE FOR ENERGY
+
+
+  The user has chosen units :
+     BOHR                 FOR DISTANCE
+     HARTREE              FOR ENERGY
+
+
+  To reset the zero-of-energy, assign a
+  non-zero value to the variable ANUZERO.
+  The value of ANUZERO will be SUBTRACTED from
+  the energy calculated by this routine.
+
+     Running tests/stack.rs (target/release/deps/stack-513ba0a7070acaa5)
+
+running 9 tests
+test action_stepper_follows_the_stack_and_lowers_the_well ... ok
+test cartesian_lbfgs_lowers_the_double_well ... ok
+test hilbert_share_partitions_two_ranks ... ok
+test ortho_displacement_keeps_the_negative_half ... ok
+test rgpot_gradient_is_minus_the_force ... ok
+test ring_list_omits_the_instanton_springs ... ok
+test skin_vector_is_one_lattice_shift ... ok
+test tabulated_grid_matches_a_fresh_cosine ... ok
+test linkcell_row_is_not_wrapped_twice ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests spectral_instanton
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+EXIT 0

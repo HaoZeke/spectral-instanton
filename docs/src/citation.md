@@ -1,0 +1,13 @@
+# Citation
+
+If you use this software, please cite the article given as the preferred
+citation in `CITATION.cff` at the repository root. That file is in the
+Citation File Format, version 1.2.0, and reads:
+
+```yaml
+{{#include ../../CITATION.cff}}
+```
+
+The software is licensed under either of the Apache License, Version 2.0
+or the MIT licence, at your option. The texts are `LICENSE-APACHE` and
+`LICENSE-MIT` at the repository root.

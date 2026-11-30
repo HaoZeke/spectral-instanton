@@ -1,0 +1,456 @@
+=== 1. ts_terms (log_2sinh & unstable count) vs mpmath ===
+
+proton_150K_ts_terms_eigvalsh_0 (rank=0): mpmath unstable=1 log_2sinh=1.3891812474734223e+01 (0x402bc89ba50a4bf0)
+  netlib   dsyevd_V: unstable=1 log_2sinh=1.3891812474734223e+01 (0x402bc89ba50a4bf0) ulp_vs_mp=0 ulp_vs_V=0
+  netlib   dsyevd_N: unstable=1 log_2sinh=1.3891812474734223e+01 (0x402bc89ba50a4bf0) ulp_vs_mp=0 ulp_vs_V=0
+  netlib   dsyevr_N: unstable=1 log_2sinh=1.3891812474734223e+01 (0x402bc89ba50a4bf0) ulp_vs_mp=0 ulp_vs_V=0
+  netlib   dsyevr_V: unstable=1 log_2sinh=1.3891812474734223e+01 (0x402bc89ba50a4bf0) ulp_vs_mp=0 ulp_vs_V=0
+  netlib   dsyev_N : unstable=1 log_2sinh=1.3891812474734223e+01 (0x402bc89ba50a4bf0) ulp_vs_mp=0 ulp_vs_V=0
+  netlib   dsyev_V : unstable=1 log_2sinh=1.3891812474734223e+01 (0x402bc89ba50a4bf0) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyevd_V: unstable=1 log_2sinh=1.3891812474734223e+01 (0x402bc89ba50a4bf0) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyevd_N: unstable=1 log_2sinh=1.3891812474734223e+01 (0x402bc89ba50a4bf0) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyevr_N: unstable=1 log_2sinh=1.3891812474734223e+01 (0x402bc89ba50a4bf0) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyevr_V: unstable=1 log_2sinh=1.3891812474734223e+01 (0x402bc89ba50a4bf0) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyev_N : unstable=1 log_2sinh=1.3891812474734223e+01 (0x402bc89ba50a4bf0) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyev_V : unstable=1 log_2sinh=1.3891812474734223e+01 (0x402bc89ba50a4bf0) ulp_vs_mp=0 ulp_vs_V=0
+
+proton_100K_ts_terms_eigvalsh_0 (rank=0): mpmath unstable=1 log_2sinh=2.0837718712102625e+01 (0x4034d674bbc7ba5f)
+  netlib   dsyevd_V: unstable=1 log_2sinh=2.0837718712102625e+01 (0x4034d674bbc7ba5f) ulp_vs_mp=0 ulp_vs_V=0
+  netlib   dsyevd_N: unstable=1 log_2sinh=2.0837718712102625e+01 (0x4034d674bbc7ba5f) ulp_vs_mp=0 ulp_vs_V=0
+  netlib   dsyevr_N: unstable=1 log_2sinh=2.0837718712102625e+01 (0x4034d674bbc7ba5f) ulp_vs_mp=0 ulp_vs_V=0
+  netlib   dsyevr_V: unstable=1 log_2sinh=2.0837718712102625e+01 (0x4034d674bbc7ba5f) ulp_vs_mp=0 ulp_vs_V=0
+  netlib   dsyev_N : unstable=1 log_2sinh=2.0837718712102625e+01 (0x4034d674bbc7ba5f) ulp_vs_mp=0 ulp_vs_V=0
+  netlib   dsyev_V : unstable=1 log_2sinh=2.0837718712102625e+01 (0x4034d674bbc7ba5f) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyevd_V: unstable=1 log_2sinh=2.0837718712102625e+01 (0x4034d674bbc7ba5f) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyevd_N: unstable=1 log_2sinh=2.0837718712102625e+01 (0x4034d674bbc7ba5f) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyevr_N: unstable=1 log_2sinh=2.0837718712102625e+01 (0x4034d674bbc7ba5f) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyevr_V: unstable=1 log_2sinh=2.0837718712102625e+01 (0x4034d674bbc7ba5f) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyev_N : unstable=1 log_2sinh=2.0837718712102625e+01 (0x4034d674bbc7ba5f) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyev_V : unstable=1 log_2sinh=2.0837718712102625e+01 (0x4034d674bbc7ba5f) ulp_vs_mp=0 ulp_vs_V=0
+
+cbe_300K_ts_terms_eigvalsh_0 (rank=6): mpmath unstable=1 log_2sinh=4.4278405228001652e+01 (0x404623a2c852a6b9)
+  netlib   dsyevd_V: unstable=1 log_2sinh=4.4278405228001667e+01 (0x404623a2c852a6bb) ulp_vs_mp=2 ulp_vs_V=0
+  netlib   dsyevd_N: unstable=1 log_2sinh=4.4278405228001667e+01 (0x404623a2c852a6bb) ulp_vs_mp=2 ulp_vs_V=0
+  netlib   dsyevr_N: unstable=1 log_2sinh=4.4278405228001667e+01 (0x404623a2c852a6bb) ulp_vs_mp=2 ulp_vs_V=0
+  netlib   dsyevr_V: unstable=1 log_2sinh=4.4278405228001631e+01 (0x404623a2c852a6b6) ulp_vs_mp=3 ulp_vs_V=5
+  netlib   dsyev_N : unstable=1 log_2sinh=4.4278405228001667e+01 (0x404623a2c852a6bb) ulp_vs_mp=2 ulp_vs_V=0
+  netlib   dsyev_V : unstable=1 log_2sinh=4.4278405228001667e+01 (0x404623a2c852a6bb) ulp_vs_mp=2 ulp_vs_V=0
+  openblas dsyevd_V: unstable=1 log_2sinh=4.4278405228001652e+01 (0x404623a2c852a6b9) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyevd_N: unstable=1 log_2sinh=4.4278405228001652e+01 (0x404623a2c852a6b9) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyevr_N: unstable=1 log_2sinh=4.4278405228001652e+01 (0x404623a2c852a6b9) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyevr_V: unstable=1 log_2sinh=4.4278405228001631e+01 (0x404623a2c852a6b6) ulp_vs_mp=3 ulp_vs_V=3
+  openblas dsyev_N : unstable=1 log_2sinh=4.4278405228001652e+01 (0x404623a2c852a6b9) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyev_V : unstable=1 log_2sinh=4.4278405228001652e+01 (0x404623a2c852a6b9) ulp_vs_mp=0 ulp_vs_V=0
+
+cbe_150K_ts_terms_eigvalsh_0 (rank=6): mpmath unstable=1 log_2sinh=8.8887404569644104e+01 (0x405638cb3c893c50)
+  netlib   dsyevd_V: unstable=1 log_2sinh=8.8887404569644133e+01 (0x405638cb3c893c52) ulp_vs_mp=2 ulp_vs_V=0
+  netlib   dsyevd_N: unstable=1 log_2sinh=8.8887404569644133e+01 (0x405638cb3c893c52) ulp_vs_mp=2 ulp_vs_V=0
+  netlib   dsyevr_N: unstable=1 log_2sinh=8.8887404569644133e+01 (0x405638cb3c893c52) ulp_vs_mp=2 ulp_vs_V=0
+  netlib   dsyevr_V: unstable=1 log_2sinh=8.8887404569644076e+01 (0x405638cb3c893c4e) ulp_vs_mp=2 ulp_vs_V=4
+  netlib   dsyev_N : unstable=1 log_2sinh=8.8887404569644133e+01 (0x405638cb3c893c52) ulp_vs_mp=2 ulp_vs_V=0
+  netlib   dsyev_V : unstable=1 log_2sinh=8.8887404569644133e+01 (0x405638cb3c893c52) ulp_vs_mp=2 ulp_vs_V=0
+  openblas dsyevd_V: unstable=1 log_2sinh=8.8887404569644119e+01 (0x405638cb3c893c51) ulp_vs_mp=1 ulp_vs_V=0
+  openblas dsyevd_N: unstable=1 log_2sinh=8.8887404569644104e+01 (0x405638cb3c893c50) ulp_vs_mp=0 ulp_vs_V=1
+  openblas dsyevr_N: unstable=1 log_2sinh=8.8887404569644104e+01 (0x405638cb3c893c50) ulp_vs_mp=0 ulp_vs_V=1
+  openblas dsyevr_V: unstable=1 log_2sinh=8.8887404569644062e+01 (0x405638cb3c893c4d) ulp_vs_mp=3 ulp_vs_V=4
+  openblas dsyev_N : unstable=1 log_2sinh=8.8887404569644104e+01 (0x405638cb3c893c50) ulp_vs_mp=0 ulp_vs_V=1
+  openblas dsyev_V : unstable=1 log_2sinh=8.8887404569644119e+01 (0x405638cb3c893c51) ulp_vs_mp=1 ulp_vs_V=0
+
+cbe_100K_ts_terms_eigvalsh_0 (rank=6): mpmath unstable=1 log_2sinh=1.3334697434326017e+02 (0x4060ab1a69f01b50)
+  netlib   dsyevd_V: unstable=1 log_2sinh=1.3334697434326023e+02 (0x4060ab1a69f01b52) ulp_vs_mp=2 ulp_vs_V=0
+  netlib   dsyevd_N: unstable=1 log_2sinh=1.3334697434326020e+02 (0x4060ab1a69f01b51) ulp_vs_mp=1 ulp_vs_V=1
+  netlib   dsyevr_N: unstable=1 log_2sinh=1.3334697434326020e+02 (0x4060ab1a69f01b51) ulp_vs_mp=1 ulp_vs_V=1
+  netlib   dsyevr_V: unstable=1 log_2sinh=1.3334697434326011e+02 (0x4060ab1a69f01b4e) ulp_vs_mp=2 ulp_vs_V=4
+  netlib   dsyev_N : unstable=1 log_2sinh=1.3334697434326020e+02 (0x4060ab1a69f01b51) ulp_vs_mp=1 ulp_vs_V=1
+  netlib   dsyev_V : unstable=1 log_2sinh=1.3334697434326023e+02 (0x4060ab1a69f01b52) ulp_vs_mp=2 ulp_vs_V=0
+  openblas dsyevd_V: unstable=1 log_2sinh=1.3334697434326017e+02 (0x4060ab1a69f01b50) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyevd_N: unstable=1 log_2sinh=1.3334697434326017e+02 (0x4060ab1a69f01b50) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyevr_N: unstable=1 log_2sinh=1.3334697434326017e+02 (0x4060ab1a69f01b50) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyevr_V: unstable=1 log_2sinh=1.3334697434326011e+02 (0x4060ab1a69f01b4e) ulp_vs_mp=2 ulp_vs_V=2
+  openblas dsyev_N : unstable=1 log_2sinh=1.3334697434326017e+02 (0x4060ab1a69f01b50) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyev_V : unstable=1 log_2sinh=1.3334697434326017e+02 (0x4060ab1a69f01b50) ulp_vs_mp=0 ulp_vs_V=0
+
+malo_100K_ts_terms_eigvalsh_0 (rank=6): mpmath unstable=1 log_2sinh=1.9094917652621476e+02 (0x4067de5fa7734725)
+  netlib   dsyevd_V: unstable=1 log_2sinh=1.9094917652621479e+02 (0x4067de5fa7734726) ulp_vs_mp=1 ulp_vs_V=0
+  netlib   dsyevd_N: unstable=1 log_2sinh=1.9094917652621476e+02 (0x4067de5fa7734725) ulp_vs_mp=0 ulp_vs_V=1
+  netlib   dsyevr_N: unstable=1 log_2sinh=1.9094917652621476e+02 (0x4067de5fa7734725) ulp_vs_mp=0 ulp_vs_V=1
+  netlib   dsyevr_V: unstable=1 log_2sinh=1.9094917652621473e+02 (0x4067de5fa7734724) ulp_vs_mp=1 ulp_vs_V=2
+  netlib   dsyev_N : unstable=1 log_2sinh=1.9094917652621476e+02 (0x4067de5fa7734725) ulp_vs_mp=0 ulp_vs_V=1
+  netlib   dsyev_V : unstable=1 log_2sinh=1.9094917652621479e+02 (0x4067de5fa7734726) ulp_vs_mp=1 ulp_vs_V=0
+  openblas dsyevd_V: unstable=1 log_2sinh=1.9094917652621476e+02 (0x4067de5fa7734725) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyevd_N: unstable=1 log_2sinh=1.9094917652621481e+02 (0x4067de5fa7734727) ulp_vs_mp=2 ulp_vs_V=2
+  openblas dsyevr_N: unstable=1 log_2sinh=1.9094917652621481e+02 (0x4067de5fa7734727) ulp_vs_mp=2 ulp_vs_V=2
+  openblas dsyevr_V: unstable=1 log_2sinh=1.9094917652621476e+02 (0x4067de5fa7734725) ulp_vs_mp=0 ulp_vs_V=0
+  openblas dsyev_N : unstable=1 log_2sinh=1.9094917652621481e+02 (0x4067de5fa7734727) ulp_vs_mp=2 ulp_vs_V=2
+  openblas dsyev_V : unstable=1 log_2sinh=1.9094917652621476e+02 (0x4067de5fa7734725) ulp_vs_mp=0 ulp_vs_V=0
+
+=== 2. primed_logabs (Hill unbordered logdet & n_neg) vs mpmath ===
+(omitted in this deposit; same matrices as §2.1, cited from summary.tsv)
+
+=== 3. detprime::mean_spectrum -> matsubara_raw (raw & slope) vs mpmath ===
+
+proton_150K_detprime_mean_eigvalsh_0 (r=1): mpmath raw=-2.3145010286935921e+01 (0xc037251f64e7f92e) slope=2.3934574845801348e+04 (0x40d75fa4ca460b42)
+  netlib   dsyevd_V: raw=-2.3145010286935921e+01 (ulp_mp=0, ulp_V=0) slope=2.3934574845801344e+04 (ulp_mp=1, ulp_V=0)
+  netlib   dsyevd_N: raw=-2.3145010286935921e+01 (ulp_mp=0, ulp_V=0) slope=2.3934574845801344e+04 (ulp_mp=1, ulp_V=0)
+  netlib   dsyevr_N: raw=-2.3145010286935921e+01 (ulp_mp=0, ulp_V=0) slope=2.3934574845801344e+04 (ulp_mp=1, ulp_V=0)
+  netlib   dsyevr_V: raw=-2.3145010286935921e+01 (ulp_mp=0, ulp_V=0) slope=2.3934574845801344e+04 (ulp_mp=1, ulp_V=0)
+  netlib   dsyev_N : raw=-2.3145010286935921e+01 (ulp_mp=0, ulp_V=0) slope=2.3934574845801344e+04 (ulp_mp=1, ulp_V=0)
+  netlib   dsyev_V : raw=-2.3145010286935921e+01 (ulp_mp=0, ulp_V=0) slope=2.3934574845801344e+04 (ulp_mp=1, ulp_V=0)
+  openblas dsyevd_V: raw=-2.3145010286935921e+01 (ulp_mp=0, ulp_V=0) slope=2.3934574845801344e+04 (ulp_mp=1, ulp_V=0)
+  openblas dsyevd_N: raw=-2.3145010286935921e+01 (ulp_mp=0, ulp_V=0) slope=2.3934574845801344e+04 (ulp_mp=1, ulp_V=0)
+  openblas dsyevr_N: raw=-2.3145010286935921e+01 (ulp_mp=0, ulp_V=0) slope=2.3934574845801344e+04 (ulp_mp=1, ulp_V=0)
+  openblas dsyevr_V: raw=-2.3145010286935921e+01 (ulp_mp=0, ulp_V=0) slope=2.3934574845801344e+04 (ulp_mp=1, ulp_V=0)
+  openblas dsyev_N : raw=-2.3145010286935921e+01 (ulp_mp=0, ulp_V=0) slope=2.3934574845801344e+04 (ulp_mp=1, ulp_V=0)
+  openblas dsyev_V : raw=-2.3145010286935921e+01 (ulp_mp=0, ulp_V=0) slope=2.3934574845801344e+04 (ulp_mp=1, ulp_V=0)
+
+proton_100K_detprime_mean_eigvalsh_0 (r=1): mpmath raw=-3.8088819717004689e+01 (0xc0430b5e71c9e337) slope=3.2724129194726236e+04 (0x40dff50844b9f500)
+  netlib   dsyevd_V: raw=-3.8088819717004696e+01 (ulp_mp=1, ulp_V=0) slope=3.2724129194726233e+04 (ulp_mp=1, ulp_V=0)
+  netlib   dsyevd_N: raw=-3.8088819717004696e+01 (ulp_mp=1, ulp_V=0) slope=3.2724129194726233e+04 (ulp_mp=1, ulp_V=0)
+  netlib   dsyevr_N: raw=-3.8088819717004696e+01 (ulp_mp=1, ulp_V=0) slope=3.2724129194726233e+04 (ulp_mp=1, ulp_V=0)
+  netlib   dsyevr_V: raw=-3.8088819717004696e+01 (ulp_mp=1, ulp_V=0) slope=3.2724129194726233e+04 (ulp_mp=1, ulp_V=0)
+  netlib   dsyev_N : raw=-3.8088819717004696e+01 (ulp_mp=1, ulp_V=0) slope=3.2724129194726233e+04 (ulp_mp=1, ulp_V=0)
+  netlib   dsyev_V : raw=-3.8088819717004696e+01 (ulp_mp=1, ulp_V=0) slope=3.2724129194726233e+04 (ulp_mp=1, ulp_V=0)
+  openblas dsyevd_V: raw=-3.8088819717004696e+01 (ulp_mp=1, ulp_V=0) slope=3.2724129194726233e+04 (ulp_mp=1, ulp_V=0)
+  openblas dsyevd_N: raw=-3.8088819717004696e+01 (ulp_mp=1, ulp_V=0) slope=3.2724129194726233e+04 (ulp_mp=1, ulp_V=0)
+  openblas dsyevr_N: raw=-3.8088819717004696e+01 (ulp_mp=1, ulp_V=0) slope=3.2724129194726233e+04 (ulp_mp=1, ulp_V=0)
+  openblas dsyevr_V: raw=-3.8088819717004696e+01 (ulp_mp=1, ulp_V=0) slope=3.2724129194726233e+04 (ulp_mp=1, ulp_V=0)
+  openblas dsyev_N : raw=-3.8088819717004696e+01 (ulp_mp=1, ulp_V=0) slope=3.2724129194726233e+04 (ulp_mp=1, ulp_V=0)
+  openblas dsyev_V : raw=-3.8088819717004696e+01 (ulp_mp=1, ulp_V=0) slope=3.2724129194726233e+04 (ulp_mp=1, ulp_V=0)
+
+cbe_300K_detprime_mean_eigvalsh_0 (r=7): mpmath raw=-1.9997481682961148e+01 (0xc033ff5af5a6ad5b) slope=6.4381957375105863e+04 (0x40ef6fbea2d11e36)
+  netlib   dsyevd_V: raw=-1.9997481682961151e+01 (ulp_mp=1, ulp_V=0) slope=6.4381957375105849e+04 (ulp_mp=2, ulp_V=0)
+  netlib   dsyevd_N: raw=-1.9997481682961151e+01 (ulp_mp=1, ulp_V=0) slope=6.4381957375105849e+04 (ulp_mp=2, ulp_V=0)
+  netlib   dsyevr_N: raw=-1.9997481682961151e+01 (ulp_mp=1, ulp_V=0) slope=6.4381957375105849e+04 (ulp_mp=2, ulp_V=0)
+  netlib   dsyevr_V: raw=-1.9997481682961144e+01 (ulp_mp=1, ulp_V=2) slope=6.4381957375105878e+04 (ulp_mp=2, ulp_V=4)
+  netlib   dsyev_N : raw=-1.9997481682961151e+01 (ulp_mp=1, ulp_V=0) slope=6.4381957375105849e+04 (ulp_mp=2, ulp_V=0)
+  netlib   dsyev_V : raw=-1.9997481682961151e+01 (ulp_mp=1, ulp_V=0) slope=6.4381957375105849e+04 (ulp_mp=2, ulp_V=0)
+  openblas dsyevd_V: raw=-1.9997481682961151e+01 (ulp_mp=1, ulp_V=0) slope=6.4381957375105849e+04 (ulp_mp=2, ulp_V=0)
+  openblas dsyevd_N: raw=-1.9997481682961151e+01 (ulp_mp=1, ulp_V=0) slope=6.4381957375105849e+04 (ulp_mp=2, ulp_V=0)
+  openblas dsyevr_N: raw=-1.9997481682961151e+01 (ulp_mp=1, ulp_V=0) slope=6.4381957375105849e+04 (ulp_mp=2, ulp_V=0)
+  openblas dsyevr_V: raw=-1.9997481682961144e+01 (ulp_mp=1, ulp_V=2) slope=6.4381957375105878e+04 (ulp_mp=2, ulp_V=4)
+  openblas dsyev_N : raw=-1.9997481682961151e+01 (ulp_mp=1, ulp_V=0) slope=6.4381957375105849e+04 (ulp_mp=2, ulp_V=0)
+  openblas dsyev_V : raw=-1.9997481682961151e+01 (ulp_mp=1, ulp_V=0) slope=6.4381957375105849e+04 (ulp_mp=2, ulp_V=0)
+
+cbe_150K_detprime_mean_eigvalsh_0 (r=7): mpmath raw=-4.6229391698475524e+01 (0xc0471d5cb5097690) slope=1.0804621275796254e+05 (0x40fa60e36774e4b1)
+  netlib   dsyevd_V: raw=-4.6229391698475524e+01 (ulp_mp=0, ulp_V=0) slope=1.0804621275796252e+05 (ulp_mp=1, ulp_V=0)
+  netlib   dsyevd_N: raw=-4.6229391698475524e+01 (ulp_mp=0, ulp_V=0) slope=1.0804621275796255e+05 (ulp_mp=1, ulp_V=2)
+  netlib   dsyevr_N: raw=-4.6229391698475524e+01 (ulp_mp=0, ulp_V=0) slope=1.0804621275796255e+05 (ulp_mp=1, ulp_V=2)
+  netlib   dsyevr_V: raw=-4.6229391698475517e+01 (ulp_mp=1, ulp_V=1) slope=1.0804621275796255e+05 (ulp_mp=1, ulp_V=2)
+  netlib   dsyev_N : raw=-4.6229391698475524e+01 (ulp_mp=0, ulp_V=0) slope=1.0804621275796255e+05 (ulp_mp=1, ulp_V=2)
+  netlib   dsyev_V : raw=-4.6229391698475524e+01 (ulp_mp=0, ulp_V=0) slope=1.0804621275796252e+05 (ulp_mp=1, ulp_V=0)
+  openblas dsyevd_V: raw=-4.6229391698475524e+01 (ulp_mp=0, ulp_V=0) slope=1.0804621275796252e+05 (ulp_mp=1, ulp_V=0)
+  openblas dsyevd_N: raw=-4.6229391698475524e+01 (ulp_mp=0, ulp_V=0) slope=1.0804621275796255e+05 (ulp_mp=1, ulp_V=2)
+  openblas dsyevr_N: raw=-4.6229391698475524e+01 (ulp_mp=0, ulp_V=0) slope=1.0804621275796255e+05 (ulp_mp=1, ulp_V=2)
+  openblas dsyevr_V: raw=-4.6229391698475517e+01 (ulp_mp=1, ulp_V=1) slope=1.0804621275796255e+05 (ulp_mp=1, ulp_V=2)
+  openblas dsyev_N : raw=-4.6229391698475524e+01 (ulp_mp=0, ulp_V=0) slope=1.0804621275796255e+05 (ulp_mp=1, ulp_V=2)
+  openblas dsyev_V : raw=-4.6229391698475524e+01 (ulp_mp=0, ulp_V=0) slope=1.0804621275796252e+05 (ulp_mp=1, ulp_V=0)
+
+cbe_100K_detprime_mean_eigvalsh_0 (r=7): mpmath raw=-7.2013619083250475e+01 (0xc05200df22934a63) slope=1.5693564681354718e+05 (0x4103283d2cac94be)
+  netlib   dsyevd_V: raw=-7.2013619083250489e+01 (ulp_mp=1, ulp_V=0) slope=1.5693564681354715e+05 (ulp_mp=1, ulp_V=0)
+  netlib   dsyevd_N: raw=-7.2013619083250489e+01 (ulp_mp=1, ulp_V=0) slope=1.5693564681354715e+05 (ulp_mp=1, ulp_V=0)
+  netlib   dsyevr_N: raw=-7.2013619083250489e+01 (ulp_mp=1, ulp_V=0) slope=1.5693564681354715e+05 (ulp_mp=1, ulp_V=0)
+  netlib   dsyevr_V: raw=-7.2013619083250489e+01 (ulp_mp=1, ulp_V=0) slope=1.5693564681354718e+05 (ulp_mp=0, ulp_V=1)
+  netlib   dsyev_N : raw=-7.2013619083250489e+01 (ulp_mp=1, ulp_V=0) slope=1.5693564681354715e+05 (ulp_mp=1, ulp_V=0)
+  netlib   dsyev_V : raw=-7.2013619083250489e+01 (ulp_mp=1, ulp_V=0) slope=1.5693564681354715e+05 (ulp_mp=1, ulp_V=0)
+  openblas dsyevd_V: raw=-7.2013619083250489e+01 (ulp_mp=1, ulp_V=0) slope=1.5693564681354715e+05 (ulp_mp=1, ulp_V=0)
+  openblas dsyevd_N: raw=-7.2013619083250489e+01 (ulp_mp=1, ulp_V=0) slope=1.5693564681354715e+05 (ulp_mp=1, ulp_V=0)
+  openblas dsyevr_N: raw=-7.2013619083250489e+01 (ulp_mp=1, ulp_V=0) slope=1.5693564681354715e+05 (ulp_mp=1, ulp_V=0)
+  openblas dsyevr_V: raw=-7.2013619083250489e+01 (ulp_mp=1, ulp_V=0) slope=1.5693564681354718e+05 (ulp_mp=0, ulp_V=1)
+  openblas dsyev_N : raw=-7.2013619083250489e+01 (ulp_mp=1, ulp_V=0) slope=1.5693564681354715e+05 (ulp_mp=1, ulp_V=0)
+  openblas dsyev_V : raw=-7.2013619083250489e+01 (ulp_mp=1, ulp_V=0) slope=1.5693564681354715e+05 (ulp_mp=1, ulp_V=0)
+
+=== 4. cold::projected_morse_index (eigvalsh_values) & Malonaldehyde vs mpmath ===
+
+cbe_100K_cold_eigvalsh_values_0 (n=1728, r=6): mpmath n_neg=1 strict_neg=3 logabs=3.6846610159125189e+03
+  netlib   dsyevd_V: n_neg=1 strict_neg=4 logabs_err_mp=3.183e-12 ulp_mp=    7 ulp_vs_V=    0 max_rel_norm=1.419e-15
+  netlib   dsyevd_N: n_neg=1 strict_neg=4 logabs_err_mp=2.728e-12 ulp_mp=    6 ulp_vs_V=    1 max_rel_norm=6.332e-15
+  netlib   dsyevr_N: n_neg=1 strict_neg=3 logabs_err_mp=1.910e-11 ulp_mp=   42 ulp_vs_V=   49 max_rel_norm=6.987e-15
+  netlib   dsyevr_V: n_neg=1 strict_neg=3 logabs_err_mp=3.502e-11 ulp_mp=   77 ulp_vs_V=   84 max_rel_norm=1.419e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=4 logabs_err_mp=2.728e-12 ulp_mp=    6 ulp_vs_V=    1 max_rel_norm=6.332e-15
+  netlib   dsyev_V : n_neg=1 strict_neg=4 logabs_err_mp=3.956e-11 ulp_mp=   87 ulp_vs_V=   80 max_rel_norm=9.826e-15
+  openblas dsyevd_V: n_neg=1 strict_neg=2 logabs_err_mp=3.638e-12 ulp_mp=    8 ulp_vs_V=    0 max_rel_norm=1.201e-15
+  openblas dsyevd_N: n_neg=1 strict_neg=2 logabs_err_mp=1.319e-11 ulp_mp=   29 ulp_vs_V=   21 max_rel_norm=7.861e-15
+  openblas dsyevr_N: n_neg=1 strict_neg=3 logabs_err_mp=4.093e-12 ulp_mp=    9 ulp_vs_V=    1 max_rel_norm=5.677e-15
+  openblas dsyevr_V: n_neg=1 strict_neg=3 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    8 max_rel_norm=9.826e-16
+  openblas dsyev_N : n_neg=1 strict_neg=2 logabs_err_mp=1.319e-11 ulp_mp=   29 ulp_vs_V=   21 max_rel_norm=7.861e-15
+  openblas dsyev_V : n_neg=1 strict_neg=2 logabs_err_mp=1.819e-11 ulp_mp=   40 ulp_vs_V=   32 max_rel_norm=6.769e-15
+
+cbe_100K_cold_eigvalsh_values_1 (n=1728, r=0): mpmath n_neg=1 strict_neg=1 logabs=3.7090551990020181e+03
+  netlib   dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=3.138e-11 ulp_mp=   69 ulp_vs_V=    0 max_rel_norm=2.620e-15
+  netlib   dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=2.365e-11 ulp_mp=   52 ulp_vs_V=   17 max_rel_norm=6.878e-15
+  netlib   dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=1.683e-11 ulp_mp=   37 ulp_vs_V=  106 max_rel_norm=6.332e-15
+  netlib   dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=5.002e-12 ulp_mp=   11 ulp_vs_V=   80 max_rel_norm=1.856e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=2.365e-11 ulp_mp=   52 ulp_vs_V=   17 max_rel_norm=6.878e-15
+  netlib   dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=5.275e-11 ulp_mp=  116 ulp_vs_V=   47 max_rel_norm=1.070e-14
+  openblas dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=9.550e-12 ulp_mp=   21 ulp_vs_V=    0 max_rel_norm=1.528e-15
+  openblas dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=8.640e-12 ulp_mp=   19 ulp_vs_V=    2 max_rel_norm=7.751e-15
+  openblas dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=9.550e-12 ulp_mp=   21 ulp_vs_V=    0 max_rel_norm=1.092e-14
+  openblas dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=7.276e-12 ulp_mp=   16 ulp_vs_V=    5 max_rel_norm=1.528e-15
+  openblas dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=8.640e-12 ulp_mp=   19 ulp_vs_V=    2 max_rel_norm=7.751e-15
+  openblas dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=3.229e-11 ulp_mp=   71 ulp_vs_V=   50 max_rel_norm=8.079e-15
+
+cbe_100K_cold_eigvalsh_values_2 (n=1728, r=6): mpmath n_neg=1 strict_neg=4 logabs=3.7394225611187594e+03
+  netlib   dsyevd_V: n_neg=1 strict_neg=4 logabs_err_mp=6.821e-12 ulp_mp=   15 ulp_vs_V=    0 max_rel_norm=1.666e-15
+  netlib   dsyevd_N: n_neg=1 strict_neg=3 logabs_err_mp=3.183e-12 ulp_mp=    7 ulp_vs_V=    8 max_rel_norm=1.092e-14
+  netlib   dsyevr_N: n_neg=1 strict_neg=4 logabs_err_mp=1.046e-11 ulp_mp=   23 ulp_vs_V=    8 max_rel_norm=9.808e-15
+  netlib   dsyevr_V: n_neg=1 strict_neg=4 logabs_err_mp=1.364e-12 ulp_mp=    3 ulp_vs_V=   18 max_rel_norm=1.666e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=3 logabs_err_mp=3.183e-12 ulp_mp=    7 ulp_vs_V=    8 max_rel_norm=1.092e-14
+  netlib   dsyev_V : n_neg=1 strict_neg=4 logabs_err_mp=3.183e-12 ulp_mp=    7 ulp_vs_V=   22 max_rel_norm=5.737e-15
+  openblas dsyevd_V: n_neg=1 strict_neg=3 logabs_err_mp=3.183e-12 ulp_mp=    7 ulp_vs_V=    0 max_rel_norm=7.403e-16
+  openblas dsyevd_N: n_neg=1 strict_neg=3 logabs_err_mp=1.364e-12 ulp_mp=    3 ulp_vs_V=   10 max_rel_norm=8.883e-15
+  openblas dsyevr_N: n_neg=1 strict_neg=4 logabs_err_mp=9.550e-12 ulp_mp=   21 ulp_vs_V=   28 max_rel_norm=7.773e-15
+  openblas dsyevr_V: n_neg=1 strict_neg=4 logabs_err_mp=2.274e-12 ulp_mp=    5 ulp_vs_V=    2 max_rel_norm=1.481e-15
+  openblas dsyev_N : n_neg=1 strict_neg=3 logabs_err_mp=1.364e-12 ulp_mp=    3 ulp_vs_V=   10 max_rel_norm=8.883e-15
+  openblas dsyev_V : n_neg=1 strict_neg=2 logabs_err_mp=2.592e-11 ulp_mp=   57 ulp_vs_V=   64 max_rel_norm=5.922e-15
+
+cbe_100K_cold_eigvalsh_values_3 (n=1728, r=0): mpmath n_neg=1 strict_neg=1 logabs=3.7641728186154342e+03
+  netlib   dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=3.774e-11 ulp_mp=   83 ulp_vs_V=    0 max_rel_norm=3.331e-15
+  netlib   dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=4.593e-11 ulp_mp=  101 ulp_vs_V=   18 max_rel_norm=8.698e-15
+  netlib   dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=5.912e-12 ulp_mp=   13 ulp_vs_V=   70 max_rel_norm=7.403e-15
+  netlib   dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=9.095e-13 ulp_mp=    2 ulp_vs_V=   81 max_rel_norm=1.851e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=4.593e-11 ulp_mp=  101 ulp_vs_V=   18 max_rel_norm=8.698e-15
+  netlib   dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=1.683e-11 ulp_mp=   37 ulp_vs_V=   46 max_rel_norm=5.922e-15
+  openblas dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=8.640e-12 ulp_mp=   19 ulp_vs_V=    0 max_rel_norm=5.552e-16
+  openblas dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=1.364e-11 ulp_mp=   30 ulp_vs_V=   11 max_rel_norm=9.253e-15
+  openblas dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=1.683e-11 ulp_mp=   37 ulp_vs_V=   18 max_rel_norm=8.698e-15
+  openblas dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=2.274e-12 ulp_mp=    5 ulp_vs_V=   14 max_rel_norm=1.666e-15
+  openblas dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=1.364e-11 ulp_mp=   30 ulp_vs_V=   11 max_rel_norm=9.253e-15
+  openblas dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=5.730e-11 ulp_mp=  126 ulp_vs_V=  107 max_rel_norm=6.107e-15
+
+cbe_150K_cold_eigvalsh_values_0 (n=864, r=6): mpmath n_neg=1 strict_neg=4 logabs=1.0105634784274139e+03
+  netlib   dsyevd_V: n_neg=1 strict_neg=3 logabs_err_mp=6.821e-13 ulp_mp=    6 ulp_vs_V=    0 max_rel_norm=2.169e-15
+  netlib   dsyevd_N: n_neg=1 strict_neg=4 logabs_err_mp=1.137e-13 ulp_mp=    1 ulp_vs_V=    5 max_rel_norm=5.577e-15
+  netlib   dsyevr_N: n_neg=1 strict_neg=5 logabs_err_mp=5.230e-12 ulp_mp=   46 ulp_vs_V=   52 max_rel_norm=3.563e-15
+  netlib   dsyevr_V: n_neg=1 strict_neg=5 logabs_err_mp=2.274e-12 ulp_mp=   20 ulp_vs_V=   26 max_rel_norm=1.549e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=4 logabs_err_mp=1.137e-13 ulp_mp=    1 ulp_vs_V=    5 max_rel_norm=5.577e-15
+  netlib   dsyev_V : n_neg=1 strict_neg=3 logabs_err_mp=2.956e-12 ulp_mp=   26 ulp_vs_V=   20 max_rel_norm=3.718e-15
+  openblas dsyevd_V: n_neg=1 strict_neg=3 logabs_err_mp=4.547e-13 ulp_mp=    4 ulp_vs_V=    0 max_rel_norm=1.007e-15
+  openblas dsyevd_N: n_neg=1 strict_neg=4 logabs_err_mp=6.821e-13 ulp_mp=    6 ulp_vs_V=    2 max_rel_norm=4.803e-15
+  openblas dsyevr_N: n_neg=1 strict_neg=4 logabs_err_mp=1.251e-12 ulp_mp=   11 ulp_vs_V=    7 max_rel_norm=4.957e-15
+  openblas dsyevr_V: n_neg=1 strict_neg=4 logabs_err_mp=7.958e-13 ulp_mp=    7 ulp_vs_V=    3 max_rel_norm=1.704e-15
+  openblas dsyev_N : n_neg=1 strict_neg=4 logabs_err_mp=6.821e-13 ulp_mp=    6 ulp_vs_V=    2 max_rel_norm=4.803e-15
+  openblas dsyev_V : n_neg=1 strict_neg=5 logabs_err_mp=1.546e-11 ulp_mp=  136 ulp_vs_V=  132 max_rel_norm=3.408e-15
+
+cbe_150K_cold_eigvalsh_values_1 (n=864, r=0): mpmath n_neg=1 strict_neg=1 logabs=1.0289103432216602e+03
+  netlib   dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=2.956e-12 ulp_mp=   13 ulp_vs_V=    0 max_rel_norm=2.169e-15
+  netlib   dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=2.501e-12 ulp_mp=   11 ulp_vs_V=    2 max_rel_norm=4.648e-15
+  netlib   dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=4.547e-13 ulp_mp=    2 ulp_vs_V=   11 max_rel_norm=5.887e-15
+  netlib   dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=4.547e-13 ulp_mp=    2 ulp_vs_V=   15 max_rel_norm=1.859e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=2.501e-12 ulp_mp=   11 ulp_vs_V=    2 max_rel_norm=4.648e-15
+  netlib   dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=3.638e-12 ulp_mp=   16 ulp_vs_V=    3 max_rel_norm=4.493e-15
+  openblas dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=4.547e-13 ulp_mp=    2 ulp_vs_V=    0 max_rel_norm=9.295e-16
+  openblas dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=4.093e-12 ulp_mp=   18 ulp_vs_V=   16 max_rel_norm=6.042e-15
+  openblas dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=4.093e-12 ulp_mp=   18 ulp_vs_V=   16 max_rel_norm=7.281e-15
+  openblas dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=1.137e-12 ulp_mp=    5 ulp_vs_V=    3 max_rel_norm=1.704e-15
+  openblas dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=4.093e-12 ulp_mp=   18 ulp_vs_V=   16 max_rel_norm=6.042e-15
+  openblas dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=7.958e-12 ulp_mp=   35 ulp_vs_V=   33 max_rel_norm=3.718e-15
+
+cbe_150K_cold_eigvalsh_values_2 (n=864, r=6): mpmath n_neg=1 strict_neg=2 logabs=1.0344811527076522e+03
+  netlib   dsyevd_V: n_neg=1 strict_neg=5 logabs_err_mp=2.274e-13 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=1.623e-15
+  netlib   dsyevd_N: n_neg=1 strict_neg=4 logabs_err_mp=6.821e-13 ulp_mp=    3 ulp_vs_V=    2 max_rel_norm=4.598e-15
+  netlib   dsyevr_N: n_neg=1 strict_neg=5 logabs_err_mp=2.274e-13 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=6.626e-15
+  netlib   dsyevr_V: n_neg=1 strict_neg=5 logabs_err_mp=6.821e-13 ulp_mp=    3 ulp_vs_V=    2 max_rel_norm=1.623e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=4 logabs_err_mp=6.821e-13 ulp_mp=    3 ulp_vs_V=    2 max_rel_norm=4.598e-15
+  netlib   dsyev_V : n_neg=1 strict_neg=3 logabs_err_mp=4.547e-12 ulp_mp=   20 ulp_vs_V=   19 max_rel_norm=3.786e-15
+  openblas dsyevd_V: n_neg=1 strict_neg=5 logabs_err_mp=1.137e-12 ulp_mp=    5 ulp_vs_V=    0 max_rel_norm=8.114e-16
+  openblas dsyevd_N: n_neg=1 strict_neg=4 logabs_err_mp=1.592e-12 ulp_mp=    7 ulp_vs_V=   12 max_rel_norm=5.815e-15
+  openblas dsyevr_N: n_neg=1 strict_neg=3 logabs_err_mp=2.274e-13 ulp_mp=    1 ulp_vs_V=    4 max_rel_norm=5.274e-15
+  openblas dsyevr_V: n_neg=1 strict_neg=4 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    5 max_rel_norm=1.352e-15
+  openblas dsyev_N : n_neg=1 strict_neg=4 logabs_err_mp=1.592e-12 ulp_mp=    7 ulp_vs_V=   12 max_rel_norm=5.815e-15
+  openblas dsyev_V : n_neg=1 strict_neg=4 logabs_err_mp=6.821e-12 ulp_mp=   30 ulp_vs_V=   25 max_rel_norm=2.705e-15
+
+cbe_150K_cold_eigvalsh_values_3 (n=864, r=0): mpmath n_neg=1 strict_neg=1 logabs=1.0531345176892808e+03
+  netlib   dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=2.501e-12 ulp_mp=   11 ulp_vs_V=    0 max_rel_norm=1.352e-15
+  netlib   dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=9.095e-13 ulp_mp=    4 ulp_vs_V=    7 max_rel_norm=5.815e-15
+  netlib   dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=4.320e-12 ulp_mp=   19 ulp_vs_V=    8 max_rel_norm=8.114e-15
+  netlib   dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=4.547e-12 ulp_mp=   20 ulp_vs_V=    9 max_rel_norm=1.893e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=9.095e-13 ulp_mp=    4 ulp_vs_V=    7 max_rel_norm=5.815e-15
+  netlib   dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=1.091e-11 ulp_mp=   48 ulp_vs_V=   37 max_rel_norm=3.516e-15
+  openblas dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=1.592e-12 ulp_mp=    7 ulp_vs_V=    0 max_rel_norm=5.409e-16
+  openblas dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=3.411e-12 ulp_mp=   15 ulp_vs_V=    8 max_rel_norm=4.057e-15
+  openblas dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    7 max_rel_norm=4.868e-15
+  openblas dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    7 max_rel_norm=1.082e-15
+  openblas dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=3.411e-12 ulp_mp=   15 ulp_vs_V=    8 max_rel_norm=4.057e-15
+  openblas dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=6.139e-12 ulp_mp=   27 ulp_vs_V=   20 max_rel_norm=3.381e-15
+
+cbe_300K_cold_eigvalsh_values_0 (n=216, r=6): mpmath n_neg=1 strict_neg=5 logabs=-1.7287302521224143e+02
+  netlib   dsyevd_V: n_neg=1 strict_neg=4 logabs_err_mp=2.274e-13 ulp_mp=    8 ulp_vs_V=    0 max_rel_norm=7.310e-16
+  netlib   dsyevd_N: n_neg=1 strict_neg=4 logabs_err_mp=3.979e-13 ulp_mp=   14 ulp_vs_V=    6 max_rel_norm=2.741e-15
+  netlib   dsyevr_N: n_neg=1 strict_neg=5 logabs_err_mp=5.684e-14 ulp_mp=    2 ulp_vs_V=    6 max_rel_norm=2.284e-15
+  netlib   dsyevr_V: n_neg=1 strict_neg=5 logabs_err_mp=5.684e-14 ulp_mp=    2 ulp_vs_V=    6 max_rel_norm=2.010e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=4 logabs_err_mp=3.979e-13 ulp_mp=   14 ulp_vs_V=    6 max_rel_norm=2.741e-15
+  netlib   dsyev_V : n_neg=1 strict_neg=4 logabs_err_mp=8.527e-14 ulp_mp=    3 ulp_vs_V=   11 max_rel_norm=2.558e-15
+  openblas dsyevd_V: n_neg=1 strict_neg=6 logabs_err_mp=1.421e-13 ulp_mp=    5 ulp_vs_V=    0 max_rel_norm=9.137e-16
+  openblas dsyevd_N: n_neg=1 strict_neg=6 logabs_err_mp=1.990e-13 ulp_mp=    7 ulp_vs_V=    2 max_rel_norm=1.919e-15
+  openblas dsyevr_N: n_neg=1 strict_neg=4 logabs_err_mp=8.527e-14 ulp_mp=    3 ulp_vs_V=    8 max_rel_norm=3.838e-15
+  openblas dsyevr_V: n_neg=1 strict_neg=4 logabs_err_mp=5.684e-14 ulp_mp=    2 ulp_vs_V=    7 max_rel_norm=2.558e-15
+  openblas dsyev_N : n_neg=1 strict_neg=6 logabs_err_mp=1.990e-13 ulp_mp=    7 ulp_vs_V=    2 max_rel_norm=1.919e-15
+  openblas dsyev_V : n_neg=1 strict_neg=4 logabs_err_mp=3.411e-13 ulp_mp=   12 ulp_vs_V=    7 max_rel_norm=1.736e-15
+
+cbe_300K_cold_eigvalsh_values_1 (n=216, r=0): mpmath n_neg=1 strict_neg=1 logabs=-1.6776329630152242e+02
+  netlib   dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=8.527e-14 ulp_mp=    3 ulp_vs_V=    0 max_rel_norm=7.310e-16
+  netlib   dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=2.274e-13 ulp_mp=    8 ulp_vs_V=   11 max_rel_norm=2.193e-15
+  netlib   dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=1.705e-13 ulp_mp=    6 ulp_vs_V=    3 max_rel_norm=2.010e-15
+  netlib   dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=1.421e-13 ulp_mp=    5 ulp_vs_V=    2 max_rel_norm=1.462e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=2.274e-13 ulp_mp=    8 ulp_vs_V=   11 max_rel_norm=2.193e-15
+  netlib   dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=1.421e-13 ulp_mp=    5 ulp_vs_V=    2 max_rel_norm=2.193e-15
+  openblas dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=1.990e-13 ulp_mp=    7 ulp_vs_V=    0 max_rel_norm=7.310e-16
+  openblas dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=8.527e-14 ulp_mp=    3 ulp_vs_V=    4 max_rel_norm=2.010e-15
+  openblas dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=1.137e-13 ulp_mp=    4 ulp_vs_V=    3 max_rel_norm=2.558e-15
+  openblas dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    7 max_rel_norm=1.279e-15
+  openblas dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=8.527e-14 ulp_mp=    3 ulp_vs_V=    4 max_rel_norm=2.010e-15
+  openblas dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=1.137e-13 ulp_mp=    4 ulp_vs_V=   11 max_rel_norm=2.010e-15
+
+cbe_300K_cold_eigvalsh_values_2 (n=216, r=6): mpmath n_neg=1 strict_neg=4 logabs=-1.7465521581679559e+02
+  netlib   dsyevd_V: n_neg=1 strict_neg=4 logabs_err_mp=1.705e-13 ulp_mp=    6 ulp_vs_V=    0 max_rel_norm=9.306e-16
+  netlib   dsyevd_N: n_neg=1 strict_neg=5 logabs_err_mp=8.527e-14 ulp_mp=    3 ulp_vs_V=    3 max_rel_norm=2.047e-15
+  netlib   dsyevr_N: n_neg=1 strict_neg=5 logabs_err_mp=8.527e-14 ulp_mp=    3 ulp_vs_V=    9 max_rel_norm=2.140e-15
+  netlib   dsyevr_V: n_neg=1 strict_neg=5 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    6 max_rel_norm=1.861e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=5 logabs_err_mp=8.527e-14 ulp_mp=    3 ulp_vs_V=    3 max_rel_norm=2.047e-15
+  netlib   dsyev_V : n_neg=1 strict_neg=4 logabs_err_mp=3.695e-13 ulp_mp=   13 ulp_vs_V=   19 max_rel_norm=1.489e-15
+  openblas dsyevd_V: n_neg=1 strict_neg=4 logabs_err_mp=8.527e-14 ulp_mp=    3 ulp_vs_V=    0 max_rel_norm=7.445e-16
+  openblas dsyevd_N: n_neg=1 strict_neg=4 logabs_err_mp=1.421e-13 ulp_mp=    5 ulp_vs_V=    2 max_rel_norm=2.233e-15
+  openblas dsyevr_N: n_neg=1 strict_neg=4 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    4 max_rel_norm=2.233e-15
+  openblas dsyevr_V: n_neg=1 strict_neg=5 logabs_err_mp=8.527e-14 ulp_mp=    3 ulp_vs_V=    0 max_rel_norm=1.675e-15
+  openblas dsyev_N : n_neg=1 strict_neg=4 logabs_err_mp=1.421e-13 ulp_mp=    5 ulp_vs_V=    2 max_rel_norm=2.233e-15
+  openblas dsyev_V : n_neg=1 strict_neg=5 logabs_err_mp=3.411e-13 ulp_mp=   12 ulp_vs_V=   15 max_rel_norm=1.316e-15
+
+cbe_300K_cold_eigvalsh_values_3 (n=216, r=0): mpmath n_neg=1 strict_neg=1 logabs=-1.6960316681183716e+02
+  netlib   dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=1.137e-13 ulp_mp=    4 ulp_vs_V=    0 max_rel_norm=9.306e-16
+  netlib   dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=2.842e-13 ulp_mp=   10 ulp_vs_V=    6 max_rel_norm=2.420e-15
+  netlib   dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=1.421e-13 ulp_mp=    5 ulp_vs_V=    1 max_rel_norm=2.233e-15
+  netlib   dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=3.126e-13 ulp_mp=   11 ulp_vs_V=    7 max_rel_norm=2.420e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=2.842e-13 ulp_mp=   10 ulp_vs_V=    6 max_rel_norm=2.420e-15
+  netlib   dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=4.832e-13 ulp_mp=   17 ulp_vs_V=   21 max_rel_norm=1.675e-15
+  openblas dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=1.705e-13 ulp_mp=    6 ulp_vs_V=    0 max_rel_norm=1.117e-15
+  openblas dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=1.990e-13 ulp_mp=    7 ulp_vs_V=    1 max_rel_norm=2.606e-15
+  openblas dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=2.842e-13 ulp_mp=   10 ulp_vs_V=    4 max_rel_norm=1.861e-15
+  openblas dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=1.705e-13 ulp_mp=    6 ulp_vs_V=    0 max_rel_norm=2.047e-15
+  openblas dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=1.990e-13 ulp_mp=    7 ulp_vs_V=    1 max_rel_norm=2.606e-15
+  openblas dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=6.537e-13 ulp_mp=   23 ulp_vs_V=   29 max_rel_norm=3.909e-15
+
+eigh_malo_saddle_eckart_0 (n=3, r=0): mpmath n_neg=0 strict_neg=0 logabs=3.9722057544287274e+01
+  netlib   dsyevd_V: n_neg=0 strict_neg=0 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    0 max_rel_norm=2.538e-16
+  netlib   dsyevd_N: n_neg=0 strict_neg=0 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    0 max_rel_norm=2.538e-16
+  netlib   dsyevr_N: n_neg=0 strict_neg=0 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    0 max_rel_norm=2.538e-16
+  netlib   dsyevr_V: n_neg=0 strict_neg=0 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    0 max_rel_norm=3.807e-16
+  netlib   dsyev_N : n_neg=0 strict_neg=0 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    0 max_rel_norm=2.538e-16
+  netlib   dsyev_V : n_neg=0 strict_neg=0 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    0 max_rel_norm=2.538e-16
+  openblas dsyevd_V: n_neg=0 strict_neg=0 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    0 max_rel_norm=2.538e-16
+  openblas dsyevd_N: n_neg=0 strict_neg=0 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    0 max_rel_norm=2.538e-16
+  openblas dsyevr_N: n_neg=0 strict_neg=0 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    0 max_rel_norm=2.538e-16
+  openblas dsyevr_V: n_neg=0 strict_neg=0 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    0 max_rel_norm=3.807e-16
+  openblas dsyev_N : n_neg=0 strict_neg=0 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    0 max_rel_norm=2.538e-16
+  openblas dsyev_V : n_neg=0 strict_neg=0 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    0 max_rel_norm=2.538e-16
+
+eigh_malo_saddle_imag_0 (n=27, r=6): mpmath n_neg=1 strict_neg=5 logabs=-2.2181688083354541e+02
+  netlib   dsyevd_V: n_neg=1 strict_neg=5 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=9.168e-16
+  netlib   dsyevd_N: n_neg=1 strict_neg=5 logabs_err_mp=8.527e-14 ulp_mp=    3 ulp_vs_V=    2 max_rel_norm=3.172e-16
+  netlib   dsyevr_N: n_neg=1 strict_neg=5 logabs_err_mp=8.527e-14 ulp_mp=    3 ulp_vs_V=    2 max_rel_norm=3.172e-16
+  netlib   dsyevr_V: n_neg=1 strict_neg=4 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=2.619e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=5 logabs_err_mp=8.527e-14 ulp_mp=    3 ulp_vs_V=    2 max_rel_norm=3.172e-16
+  netlib   dsyev_V : n_neg=1 strict_neg=5 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=3.929e-16
+  openblas dsyevd_V: n_neg=1 strict_neg=5 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=2.619e-16
+  openblas dsyevd_N: n_neg=1 strict_neg=5 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=7.858e-16
+  openblas dsyevr_N: n_neg=1 strict_neg=5 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=7.858e-16
+  openblas dsyevr_V: n_neg=1 strict_neg=5 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=2.357e-15
+  openblas dsyev_N : n_neg=1 strict_neg=5 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=7.858e-16
+  openblas dsyev_V : n_neg=1 strict_neg=5 logabs_err_mp=8.527e-14 ulp_mp=    3 ulp_vs_V=    2 max_rel_norm=3.929e-16
+
+malo_100K_min_projected_eigvalsh_0 (n=27, r=6): mpmath n_neg=0 strict_neg=4 logabs=-2.2352860177798752e+02
+  netlib   dsyevd_V: n_neg=0 strict_neg=2 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=2.646e-16
+  netlib   dsyevd_N: n_neg=0 strict_neg=3 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=6.616e-16
+  netlib   dsyevr_N: n_neg=0 strict_neg=3 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=6.616e-16
+  netlib   dsyevr_V: n_neg=0 strict_neg=2 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=3.970e-15
+  netlib   dsyev_N : n_neg=0 strict_neg=3 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=6.616e-16
+  netlib   dsyev_V : n_neg=0 strict_neg=2 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=7.939e-16
+  openblas dsyevd_V: n_neg=0 strict_neg=1 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=5.293e-16
+  openblas dsyevd_N: n_neg=0 strict_neg=2 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=9.262e-16
+  openblas dsyevr_N: n_neg=0 strict_neg=2 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=9.262e-16
+  openblas dsyevr_V: n_neg=0 strict_neg=2 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=4.367e-15
+  openblas dsyev_N : n_neg=0 strict_neg=2 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=9.262e-16
+  openblas dsyev_V : n_neg=0 strict_neg=3 logabs_err_mp=8.527e-14 ulp_mp=    3 ulp_vs_V=    2 max_rel_norm=6.616e-16
+
+malo_100K_ts_terms_eigvalsh_0 (n=27, r=6): mpmath n_neg=1 strict_neg=4 logabs=-2.2181688083354541e+02
+  netlib   dsyevd_V: n_neg=1 strict_neg=4 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=5.239e-16
+  netlib   dsyevd_N: n_neg=1 strict_neg=4 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=7.858e-16
+  netlib   dsyevr_N: n_neg=1 strict_neg=4 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=7.858e-16
+  netlib   dsyevr_V: n_neg=1 strict_neg=4 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    1 max_rel_norm=3.274e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=4 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=7.858e-16
+  netlib   dsyev_V : n_neg=1 strict_neg=5 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=6.549e-16
+  openblas dsyevd_V: n_neg=1 strict_neg=5 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=7.858e-16
+  openblas dsyevd_N: n_neg=1 strict_neg=5 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=3.929e-16
+  openblas dsyevr_N: n_neg=1 strict_neg=5 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=3.929e-16
+  openblas dsyevr_V: n_neg=1 strict_neg=5 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=2.488e-15
+  openblas dsyev_N : n_neg=1 strict_neg=5 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=3.929e-16
+  openblas dsyev_V : n_neg=1 strict_neg=5 logabs_err_mp=8.527e-14 ulp_mp=    3 ulp_vs_V=    2 max_rel_norm=1.179e-15
+
+malo_minimum_mw_hessian (n=27, r=6): mpmath n_neg=0 strict_neg=2 logabs=-2.2352860177798752e+02
+  netlib   dsyevd_V: n_neg=0 strict_neg=1 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=7.939e-16
+  netlib   dsyevd_N: n_neg=0 strict_neg=2 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    2 max_rel_norm=6.616e-16
+  netlib   dsyevr_N: n_neg=0 strict_neg=2 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    2 max_rel_norm=6.616e-16
+  netlib   dsyevr_V: n_neg=0 strict_neg=2 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    0 max_rel_norm=4.102e-15
+  netlib   dsyev_N : n_neg=0 strict_neg=2 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    2 max_rel_norm=6.616e-16
+  netlib   dsyev_V : n_neg=0 strict_neg=2 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    2 max_rel_norm=4.135e-16
+  openblas dsyevd_V: n_neg=0 strict_neg=2 logabs_err_mp=0.000e+00 ulp_mp=    0 ulp_vs_V=    0 max_rel_norm=7.939e-16
+  openblas dsyevd_N: n_neg=0 strict_neg=3 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    1 max_rel_norm=1.323e-15
+  openblas dsyevr_N: n_neg=0 strict_neg=3 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    1 max_rel_norm=1.323e-15
+  openblas dsyevr_V: n_neg=0 strict_neg=4 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    1 max_rel_norm=3.043e-15
+  openblas dsyev_N : n_neg=0 strict_neg=3 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    1 max_rel_norm=1.323e-15
+  openblas dsyev_V : n_neg=0 strict_neg=3 logabs_err_mp=2.842e-14 ulp_mp=    1 ulp_vs_V=    1 max_rel_norm=6.616e-16
+
+proton_100K_cold_eigvalsh_values_0 (n=192, r=0): mpmath n_neg=1 strict_neg=1 logabs=4.3504407212045339e+02
+  netlib   dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=7.418e-11 ulp_mp= 1305 ulp_vs_V=    0 max_rel_norm=8.418e-16
+  netlib   dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=2.617e-10 ulp_mp= 4604 ulp_vs_V= 3299 max_rel_norm=2.736e-15
+  netlib   dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=4.718e-11 ulp_mp=  830 ulp_vs_V=  475 max_rel_norm=5.051e-15
+  netlib   dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=9.095e-13 ulp_mp=   16 ulp_vs_V= 1289 max_rel_norm=1.578e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=2.617e-10 ulp_mp= 4604 ulp_vs_V= 3299 max_rel_norm=2.736e-15
+  netlib   dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=1.656e-10 ulp_mp= 2913 ulp_vs_V= 4218 max_rel_norm=1.894e-15
+  openblas dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=2.154e-11 ulp_mp=  379 ulp_vs_V=    0 max_rel_norm=3.157e-16
+  openblas dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=3.234e-10 ulp_mp= 5690 ulp_vs_V= 6069 max_rel_norm=3.998e-15
+  openblas dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=1.253e-10 ulp_mp= 2204 ulp_vs_V= 1825 max_rel_norm=4.840e-15
+  openblas dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=3.644e-11 ulp_mp=  641 ulp_vs_V=  262 max_rel_norm=1.473e-15
+  openblas dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=3.234e-10 ulp_mp= 5690 ulp_vs_V= 6069 max_rel_norm=3.998e-15
+  openblas dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=2.609e-11 ulp_mp=  459 ulp_vs_V=   80 max_rel_norm=1.578e-15
+
+proton_100K_cold_eigvalsh_values_1 (n=192, r=0): mpmath n_neg=1 strict_neg=1 logabs=4.3504407212045339e+02
+  netlib   dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=7.418e-11 ulp_mp= 1305 ulp_vs_V=    0 max_rel_norm=8.418e-16
+  netlib   dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=2.617e-10 ulp_mp= 4604 ulp_vs_V= 3299 max_rel_norm=2.736e-15
+  netlib   dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=4.718e-11 ulp_mp=  830 ulp_vs_V=  475 max_rel_norm=5.051e-15
+  netlib   dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=9.095e-13 ulp_mp=   16 ulp_vs_V= 1289 max_rel_norm=1.578e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=2.617e-10 ulp_mp= 4604 ulp_vs_V= 3299 max_rel_norm=2.736e-15
+  netlib   dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=1.656e-10 ulp_mp= 2913 ulp_vs_V= 4218 max_rel_norm=1.894e-15
+  openblas dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=2.154e-11 ulp_mp=  379 ulp_vs_V=    0 max_rel_norm=3.157e-16
+  openblas dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=3.234e-10 ulp_mp= 5690 ulp_vs_V= 6069 max_rel_norm=3.998e-15
+  openblas dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=1.253e-10 ulp_mp= 2204 ulp_vs_V= 1825 max_rel_norm=4.840e-15
+  openblas dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=3.644e-11 ulp_mp=  641 ulp_vs_V=  262 max_rel_norm=1.473e-15
+  openblas dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=3.234e-10 ulp_mp= 5690 ulp_vs_V= 6069 max_rel_norm=3.998e-15
+  openblas dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=2.609e-11 ulp_mp=  459 ulp_vs_V=   80 max_rel_norm=1.578e-15
+
+proton_150K_cold_eigvalsh_values_0 (n=96, r=0): mpmath n_neg=1 strict_neg=1 logabs=1.2550191409831480e+02
+  netlib   dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=8.384e-13 ulp_mp=   59 ulp_vs_V=    0 max_rel_norm=1.454e-15
+  netlib   dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=4.547e-13 ulp_mp=   32 ulp_vs_V=   27 max_rel_norm=1.778e-15
+  netlib   dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=2.558e-13 ulp_mp=   18 ulp_vs_V=   41 max_rel_norm=1.454e-15
+  netlib   dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=4.121e-13 ulp_mp=   29 ulp_vs_V=   30 max_rel_norm=1.616e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=4.547e-13 ulp_mp=   32 ulp_vs_V=   27 max_rel_norm=1.778e-15
+  netlib   dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=7.120e-12 ulp_mp=  501 ulp_vs_V=  442 max_rel_norm=1.131e-15
+  openblas dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=2.345e-12 ulp_mp=  165 ulp_vs_V=    0 max_rel_norm=8.080e-16
+  openblas dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=2.302e-12 ulp_mp=  162 ulp_vs_V=  327 max_rel_norm=2.747e-15
+  openblas dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=8.043e-12 ulp_mp=  566 ulp_vs_V=  731 max_rel_norm=2.909e-15
+  openblas dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=4.547e-13 ulp_mp=   32 ulp_vs_V=  133 max_rel_norm=1.131e-15
+  openblas dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=2.302e-12 ulp_mp=  162 ulp_vs_V=  327 max_rel_norm=2.747e-15
+  openblas dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=1.421e-14 ulp_mp=    1 ulp_vs_V=  164 max_rel_norm=1.293e-15
+
+proton_150K_cold_eigvalsh_values_1 (n=96, r=0): mpmath n_neg=1 strict_neg=1 logabs=1.2550191409831480e+02
+  netlib   dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=8.384e-13 ulp_mp=   59 ulp_vs_V=    0 max_rel_norm=1.454e-15
+  netlib   dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=4.547e-13 ulp_mp=   32 ulp_vs_V=   27 max_rel_norm=1.778e-15
+  netlib   dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=2.558e-13 ulp_mp=   18 ulp_vs_V=   41 max_rel_norm=1.454e-15
+  netlib   dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=4.121e-13 ulp_mp=   29 ulp_vs_V=   30 max_rel_norm=1.616e-15
+  netlib   dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=4.547e-13 ulp_mp=   32 ulp_vs_V=   27 max_rel_norm=1.778e-15
+  netlib   dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=7.120e-12 ulp_mp=  501 ulp_vs_V=  442 max_rel_norm=1.131e-15
+  openblas dsyevd_V: n_neg=1 strict_neg=1 logabs_err_mp=2.345e-12 ulp_mp=  165 ulp_vs_V=    0 max_rel_norm=8.080e-16
+  openblas dsyevd_N: n_neg=1 strict_neg=1 logabs_err_mp=2.302e-12 ulp_mp=  162 ulp_vs_V=  327 max_rel_norm=2.747e-15
+  openblas dsyevr_N: n_neg=1 strict_neg=1 logabs_err_mp=8.043e-12 ulp_mp=  566 ulp_vs_V=  731 max_rel_norm=2.909e-15
+  openblas dsyevr_V: n_neg=1 strict_neg=1 logabs_err_mp=4.547e-13 ulp_mp=   32 ulp_vs_V=  133 max_rel_norm=1.131e-15
+  openblas dsyev_N : n_neg=1 strict_neg=1 logabs_err_mp=2.302e-12 ulp_mp=  162 ulp_vs_V=  327 max_rel_norm=2.747e-15
+  openblas dsyev_V : n_neg=1 strict_neg=1 logabs_err_mp=1.421e-14 ulp_mp=    1 ulp_vs_V=  164 max_rel_norm=1.293e-15

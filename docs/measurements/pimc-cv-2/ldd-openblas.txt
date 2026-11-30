@@ -1,0 +1,5 @@
+openblas: target/release/deps/spectral_instanton-bf63e2cb36f0dfb0
+	liblapack.so.3 => /lib/x86_64-linux-gnu/liblapack.so.3 (0x00007f4bcc600000)
+	libopenblas.so.0 => /lib/x86_64-linux-gnu/libopenblas.so.0 (0x00007f4bc9e20000)
+/usr/lib/x86_64-linux-gnu/openblas-pthread/libblas.so.3
+/usr/lib/x86_64-linux-gnu/openblas-pthread/liblapack.so.3

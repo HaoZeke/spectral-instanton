@@ -1,0 +1,4 @@
+== pseudo-random sampler :: --log2 10,7,5,4 --refine 4 --inflate-modes 4 --inflate 1.5 --sampler pseudo
+kink v0 1 omega_t 10 T 17.677670 end 4.933071491 ln_k_stay -5.7117771275 ln_k_cross -12.1382708447 bar_kink 3.220e-2 (stat 3.056e-2 bead 5.808e-5 lambda 1.580e-3 quad 2.925e-6) bar_vac 5.552e-3 (stat 5.531e-3 bead 4.178e-6 lambda 1.654e-5)
+ln_k_cross_leading -12.2012093839
+cost kink forces 152130 hvps 152130 mc 13597440 total 13901700 | vacuum forces 4780 hvps 4780 mc 14503936

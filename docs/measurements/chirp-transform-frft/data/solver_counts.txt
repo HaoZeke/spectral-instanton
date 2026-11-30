@@ -1,0 +1,12 @@
+LAB COUNTS cbe_100 chirp: k 96 forces 3947 orbit_hvps 33407 hvps Some(51467) newton 34 rungs 7 ln Some(28.54396912858011) bar Some(5.8334953783500266e-5) action -23.682809904 wall 5.560732777s
+LAB COUNTS cbe_100 cosine: k 96 forces 4243 orbit_hvps 35957 hvps Some(54017) newton 36 rungs 7 ln Some(28.543968828204548) bar Some(6.559311230685717e-5) action -23.682809904 wall 5.716210338s
+LAB COUNTS cbe_150 chirp: k 48 forces 2065 orbit_hvps 10076 hvps Some(21458) newton 24 rungs 6 ln Some(11.450259563994736) bar Some(5.295952806312962e-5) action -8.821378066 wall 2.113402702s
+LAB COUNTS cbe_150 cosine: k 48 forces 2156 orbit_hvps 13363 hvps Some(24745) newton 24 rungs 6 ln Some(11.450259473639434) bar Some(5.5021867515197e-5) action -8.821378066 wall 2.264182917s
+LAB COUNTS proton_100 chirp: k 96 forces 4424 orbit_hvps 32488 hvps Some(35900) newton 35 rungs 8 ln Some(2150.6254288063565) bar Some(5.441749480329981e-5) action -2169.763656767 wall 95.282639ms
+LAB COUNTS proton_100 cosine: k 96 forces 3907 orbit_hvps 33927 hvps Some(37339) newton 29 rungs 8 ln Some(2150.625428804606) bar Some(5.4417494227264715e-5) action -2169.763656767 wall 92.370502ms
+LAB COUNTS proton_150 chirp: k 48 forces 2122 orbit_hvps 7201 hvps Some(9341) newton 27 rungs 8 ln Some(1114.399448606298) bar Some(5.238653716319047e-5) action -1122.680968094 wall 14.647495ms
+LAB COUNTS proton_150 cosine: k 48 forces 2053 orbit_hvps 10640 hvps Some(12780) newton 25 rungs 8 ln Some(1114.399448696708) bar Some(5.2386537295345974e-5) action -1122.680968094 wall 16.564416ms
+LAB COUNTS proton_20 chirp: k 192 forces 12476 orbit_hvps 105940 hvps None newton 53 rungs 10 ln None bar None action -14800.436974371 wall 516.60058ms
+LAB COUNTS proton_20 cosine: error fixed-beta Newton did not decrease the merit: actual -1.252e3, certified 1.562e4
+LAB COUNTS proton_50 chirp: k 192 forces 5847 orbit_hvps 43350 hvps Some(55466) newton 39 rungs 8 ln Some(5274.955592633044) bar Some(7.015284896161249e-5) action -5327.186288711 wall 466.302255ms
+LAB COUNTS proton_50 cosine: k 192 forces 5943 orbit_hvps 123487 hvps Some(135603) newton 34 rungs 8 ln Some(5274.9555926193725) bar Some(7.013146517706889e-5) action -5327.186288711 wall 494.963003ms

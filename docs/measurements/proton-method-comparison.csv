@@ -1,0 +1,21 @@
+temperature_K,method,independent_of_synthesis,ln_kappa,bar_type,bar,diff_vs_gy,status,note
+50,gy-referee,yes,5274.9484154905357382,convergence_estimate,2.82021e-45,0.0,reference,Pure-mpmath parity-separated GY (dps 80/160)
+50,certified-50k,no,5274.948415518365,published_bar,6.9e-8,+2.783e-8,consistent_within_bar,Certified 50 K reference
+50,dense-hill-f64,no,5274.948415486945,derived_f64_bar,9.28524e-7,-3.591e-9,consistent_within_bar,Shares solve_coupled and phase with synthesis
+20,gy-referee,yes,14647.750782643439461,convergence_estimate,9.02205e-39,0.0,reference,Pure-mpmath parity-separated GY (dps 100/200)
+20,synthesis,no,14647.750782643,claimed_bar,5.1e-8,-4.395e-10,consistent_within_bar,Method A (branch-tangent G)
+20,zeta-contour-one-sided,yes,14647.75082632699,claimed_bar,3.1e-6,+4.36836e-5,excluded_by_bar,Superseded one-sided zeta-contour
+20,zeta-contour-3-two-sided,yes,14647.7507830,cold_zeta_bar,1.461e-5,+3.566e-7,consistent_within_bar,zeta-gap-1 traced residual to Herring amplitude in -1/2 ln|lambda_-|
+20,cold-validate-1,yes,14647.156056143478,none,,-0.5947265,excluded_negative_floor,Negative eigenvalue plateaued near -9.18e-23
+20,dense-hill-f64,no,14644.845005984707,failed_conditioning,,-2.90578,failed_conditioning,f64 roundoff loses negative mode; shares solve_coupled/phase
+10,gy-referee,yes,30268.254155744762329,convergence_estimate,1.25057e-28,0.0,reference,Pure-mpmath parity-separated GY (dps 120/240)
+10,zeta-contour-one-sided,yes,30268.254191521,claimed_bar,3.8e-6,+3.57762e-5,excluded_by_bar,Superseded one-sided zeta-contour
+10,zeta-contour-3-two-sided,yes,30268.25415592701,cold_zeta_bar,1.462e-5,+1.822e-7,consistent_within_bar,zeta-gap-1 traced residual to Herring amplitude in -1/2 ln|lambda_-|
+10,cold-validate-1,yes,30246.262772309153,none,,-21.991383,excluded_negative_floor,Negative eigenvalue plateaued near -9.18e-23
+10,dense-hill-f64,no,30242.838117914293,failed_conditioning,,-25.4160,failed_conditioning,f64 roundoff loses negative mode; shares solve_coupled/phase
+5,gy-referee,yes,61508.567754766848121,convergence_estimate,4.35283e-14,0.0,reference,Pure-mpmath parity-separated GY (dps 180/360)
+5,synthesis,no,61508.567754767,claimed_bar,5.6e-8,+1.519e-10,consistent_within_bar,Method A (branch-tangent G)
+5,zeta-contour-one-sided,yes,61508.56789246476,claimed_bar,1.55e-5,+1.37698e-4,excluded_by_bar,Superseded one-sided zeta-contour
+5,zeta-contour-3-two-sided,yes,61508.56776699430,cold_zeta_bar,4.795e-4,+1.223e-5,consistent_within_bar,zeta-gap-1 traced residual to Herring amplitude in -1/2 ln|lambda_-|
+5,cold-validate-1,yes,61443.420191448142,none,,-65.147563,excluded_negative_floor,Negative eigenvalue plateaued near -9.18e-23
+5,dense-hill-f64,no,,failed_conditioning_and_memory,,,failed_conditioning_and_memory,24 GiB peak exceeds RAM and f64 determinant overflows; shares solve_coupled/phase

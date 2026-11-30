@@ -1,0 +1,18 @@
+batch 2 task 4
+{"con_spec_minor":1,"con_spec_version":3,"units":{"energy":"eV","length":"angstrom","mass":"amu"}}
+10.0 11.0 12.0
+90.0 90.0 90.0
+
+
+3
+1 1 1
+14.0067 15.9999 1.007825
+N
+Coordinates of Component 1
+1.0 2.0 3.0 7 0
+O
+Coordinates of Component 2
+4.0 5.0 6.0 0 1
+H
+Coordinates of Component 3
+7.0 8.0 9.0 0 2

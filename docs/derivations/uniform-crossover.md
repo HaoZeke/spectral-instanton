@@ -1,0 +1,215 @@
+# Uniform rate through the crossover
+
+This note derives the opt-in rate in
+`crates/spectral-instanton/src/uniform_crossover.rs`. The driver is
+`si-uniform-crossover`. It does not replace `cold_ln_kappa`,
+`semiclassical_eckart_rate`, or the Dunham–Kemble factor in
+`goswami_factor.rs`. Those stay on their own domains. The one-dimensional
+parabolic integral `uniform_kappa` in `generic-pes-rate` is a different
+object and is not spliced in here.
+
+## What breaks at \(T_c\)
+
+The instanton exists for \(\beta>\beta_c=2\pi/\omega_b\). Its Gaussian
+fluctuation prefactor uses a positive eigenvalue for every Matsubara mode.
+At \(\beta_c\) the softest spring \((2\pi/\beta)^2\) cancels the barrier
+curvature, the eigenvalue is zero, and
+`Series::from_jet` returns `Refusal::Curvature`. The parabolic-barrier
+transmission \(\kappa_{\mathrm{pb}}=(\beta\omega_b/2)/\sin(\beta\omega_b/2)\)
+has a pole at the same point, and again at every \(\beta=n\beta_c\).
+
+## The connection
+
+Lawrence, J. Chem. Phys. **161**, 184115 (2024), Eq. (51)
+([10.1063/5.0237368](https://doi.org/10.1063/5.0237368)) is one expression on
+both sides of \(T_c\). In the normalization used by
+`semiclassical_eckart_rate`, where classical TST is \(\kappa\to 1\) and
+\(\hbar=1\),
+
+\[
+\begin{aligned}
+\kappa &\sim \kappa_{\mathrm{pb}}
++\sum_{n=1}^{\infty}(-1)^{n+1}\operatorname{sgn}(\beta-n\beta_c)
+\frac{\kappa_{n}\,e^{-\Delta S_n}}{\sqrt{4\pi\Delta S_n}}\\
+&\quad+\sum_{n=1}^{\infty}(-1)^{n+1}\kappa_{n}\,
+\frac12\operatorname{erfc}\!\left[
+\operatorname{sgn}(n\beta_c-\beta)\sqrt{\Delta S_n}
+\right].
+\end{aligned}
+\]
+
+The \(n\)-orbit is the one-orbit at period \(\beta/n\):
+\(S_n(\beta)=n S(\beta/n)\), \(\Delta S_n=n\Delta S_1(\beta/n)\), and
+\(\kappa_n=\sqrt{n}\,\kappa_1(\beta/n)\exp[(n-1)\Delta S_1(\beta/n)]\).
+For a one-dimensional barrier the transverse partition function is empty, so
+\(\kappa_1=\beta e^{\Delta S}\sqrt{2\pi/W''(E)}\) with \(W'(E)=-\beta\) and
+\(\Delta S=\beta(V^\ddagger-E)-W(E)\). The complementary error function is the
+parabolic-cylinder connection for an endpoint coalescence. An Airy connection
+would be a fold, and this formula does not cover it.
+
+Deep below an orbit's own crossover the boundary term is exponentially small
+and \(\operatorname{erfc}(-\sqrt{\Delta S_n})\to 2\), so the \(n=1\) piece
+tends to \(\kappa_{\mathrm{inst}}\) (Lawrence Eq. (61)). Above that orbit's
+crossover the same two pieces cancel down to the subdominant remainder in
+Eq. (63). The implementation subtracts that shared \(1/(\phi\sqrt{\pi})\) tail
+before multiplying by the prefactor, because each piece separately overflows
+while the difference falls as \(1/n^2\) and alternates.
+
+## The pole
+
+At \(\beta=n\beta_c\) both \(\kappa_{\mathrm{pb}}\) and the boundary term
+diverge. Lawrence Eqs. (56)–(60) expand them. In one dimension there is no
+transverse partition function, so its temperature derivative drops out and
+the finite part of the pair is
+
+\[
+(-1)^{n+1}\frac{\beta_c}{3}\frac{S'''(\beta_c)}{S''(\beta_c)}
+=(-1)^{n+1}\frac{\beta_c\, s_3}{3 s_2},
+\]
+
+with \(s_2=\mathrm{d}^2\Delta S/\mathrm{d}\beta^2=1/W''(V^\ddagger)\) and
+\(s_3=W'''(V^\ddagger)/W''(V^\ddagger)^3\). The error function at zero
+contributes an extra half of the collapsed instanton,
+\((-1)^{n+1}\kappa_n/2\), and \(\kappa_n=\sqrt{n}\,\beta_c\sqrt{2\pi s_2}\).
+The code uses this limit when \(\beta/\beta_c\) is an integer, instead of
+subtracting the two divergent values. It also uses the limit when the
+period solver returns the barrier, \(\Delta S=0\). For \(T/T_c=1/10\) the
+reduced period is the integer 10, but \(\beta/10\) differs from \(\beta_c\)
+by an ulp, so an equality on the period misses the collapsed orbit and the
+zero gap was refused as an unbracketed root.
+
+Off an integer the identity
+\(\pi z/\sin(\pi z)=(-1)^n z/\delta+(-1)^n z\,g(\delta)\) with
+\(\delta=z-n\) and \(g(\delta)=\pi/\sin(\pi\delta)-1/\delta\) removes the
+same pole from the boundary. \(g\) is \(\pi(x-\sin x)/(x\sin x)\) for
+\(x=\pi\delta\), and the Bernoulli series of \(x\csc x\) when that quotient
+cancels. The boundary's finite piece is the power series of
+\((n-|\delta|M)/\delta\) in the period deficit, with the constant fixed by
+the Laurent limit above. The tenths grid keeps the direct sum when that
+sum and this pair agree to within an ulp of the rate. A neighbourhood of
+each pole, down to \(10^{-12}\), is covered by a regression test.
+
+Above twice the crossover, \(z=\beta/\beta_c<1/2\), the nearest integer is
+0. The local series about \(n=1\) is outside its radius, so agreement with
+that series is not an accuracy certificate. The direct sum is still finite:
+\(\kappa_{\mathrm{pb}}\) is regular and tends to 1. Its logarithm is a
+different question. The parabolic departure from 1 begins at \(O(z^2)\),
+while the exact Eckart correction is larger, and on this family the leading
+sum at \(T/T_c=100\) is negative where the exact logarithm is positive. The
+public function therefore returns `Uncontrolled` for \(T/T_c>2\). The erfc
+tail of an orbit above its own crossover is unchanged; it is not published
+as \(\ln\kappa\) in that window.
+
+The on-shell gap is \(\Delta S=\beta(1-E)-W(E)\). Near \(E=V^\ddagger\) those
+two terms cancel, so the error is an ulp of \(2\gamma\) and of \(\beta E\),
+not an ulp of the remainder. When the subtraction is not strictly larger
+than that error the code uses the identity
+\(\Delta S=(c/2)(1-E)^2 Q(E)\), with
+\[
+Q(E)=\frac{1}{\sqrt{E}(1+\sqrt{E})^2}
++\frac{1}{\sqrt{E-A}(\sqrt{1-A}+\sqrt{E-A})^2},
+\]
+which is exact for \(E>A\), including above the barrier.
+
+The period bracket starts from \((c/\beta)^2\). For an endothermic barrier
+that seed falls below \(A\) once \(\beta>c/\sqrt{A}\) (about \(0.54\,T_c\)
+at \(A=1/4\), \(\gamma=12\)). The bracket is then lifted to
+\(A+(c/\beta)^2\) and the gap above \(A\) is doubled. A root whose period
+residual is at most \(|W''|\) times one ulp of \(E\) is accepted: the energy
+is resolved, and the colder asymmetric orbits are not refused.
+
+A below-crossover weight \(\mathrm{e}^{\Delta S_n}\) overflows while
+\(\ln\kappa\) is still representable. The sum is accumulated as a scaled
+signed logarithm and the public function returns that logarithm. When the
+running sum cancels exactly, the scale follows the next nonzero term: the
+cancelled partial sum does not set the scale of the residual. On that
+side \(\operatorname{erfc}(-\phi)/2\to 1\), so the logarithm of the full
+instanton weight is the contribution. An overflow is a typed non-finite
+refusal, not an infinity.
+
+Above the orbit's own crossover the same overflow is not the instanton.
+The two Lawrence pieces cancel down to
+\[
+(-1)^{n+1}\frac{\mathrm{bare}}{2}\left(
+\mathrm{e}^{\phi^2}\operatorname{erfc}(\phi)-\frac{1}{\phi\sqrt{\pi}}
+\right),
+\]
+with \(\phi=\sqrt{\Delta S_n}\). When \(\ln(\mathrm{bare})+\Delta S_n\)
+exceeds \(\ln\) of the largest finite value, the code adds this tail, in
+value or as \(\ln|\mathrm{bare}|+\ln|\mathrm{gap}|-\ln 2\). Substituting
+the instanton logarithm there inserts a term of size \(\mathrm{e}^{\Delta S_n}\).
+
+The product \(\mathrm{e}^{\phi^2}\operatorname{erfc}(\phi)\) is used while
+both factors are finite and nonzero. Its absolute error is an ulp of the
+product plus an ulp of the leading term. Past the overflow of
+\(\mathrm{e}^{\phi^2}\) the continued fraction
+\[
+D=1+\frac{1/2}{\phi^2+\frac{1}{1+\frac{3/2}{\phi^2+\cdots}}}
+\]
+is evaluated with every power scaled by \(1/\phi^2\), so a finite \(\phi\)
+cannot overflow an intermediate square. The correction is
+\(-\mathrm{lead}\cdot\mathrm{tail}/(1+\mathrm{tail})\). The form
+\(\mathrm{lead}\,(1-D)/D\) is the same expression and rounds a representable
+tail to zero once the tail drops below half an ulp; that zero is a typed
+non-finite refusal whenever the first asymptotic term
+\(-\mathrm{lead}/(2\phi^2)\) is a nonzero finite value. A zero correction is
+returned only when that term itself underflows. Successive even convergents
+bound the truncation. There is no fixed switch at \(\phi=4\). The two-term
+asymptotic at that point differs from libm by \(1.12\times 10^{-8}\).
+
+## The jet
+
+The branch is read from the static fluctuation jet at the barrier top,
+\(J_2=V''\), \(J_3=V'''\), \(J_4=V''''\), stored as a `FluctuationJet`.
+The soft amplitude is
+\(q_0+\sqrt{2}\rho\cos(\omega\tau)+\sqrt{2}\sigma\cos(2\omega\tau)\).
+The cubic drives \(\sigma\). At collapse the second-harmonic spring is
+\(\lambda_2=J_2+4\omega^2=-3J_2\). Eliminating \(q_0\) and \(\sigma\) leaves
+
+\[
+A_4=\frac{J_4}{16}-\frac{5 J_3^2}{48 J_2}.
+\]
+
+The constant-shift-only quartic \(J_4/16-J_3^2/(8 J_2)\) drops the
+\(J_3^2/(48 J_2)\) piece. Because \(J_2<0\), that piece lowers \(A_4\), and
+the shorter formula can be positive while the full quartic is not. \(A_4\le 0\),
+or a curvature that is not strictly negative, is a typed `FirstOrder` or
+`Curvature` refusal. A cubic whose square overflows is a typed non-finite
+refusal, not a zero opening. The opening implied by the full quartic is
+\(s_2=\omega^4/(2 A_4\beta_c)\). On this Eckart family it equals
+\(1/W''(V^\ddagger)\) to roundoff, which is the value that cancels the
+parabolic pole. The rate uses that action opening. The jet remains the gate.
+
+The Eckart family does not implement `Pes::taylor_jet`. The analytic
+surfaces already refuse that call, and this note does not change them. The
+jet here is built from the closed derivatives of
+\(V=(A+B)u-Bu^2\), \(u=\xi/(1+\xi)\).
+
+## Eckart comparison
+
+The benchmark family is \(V^\ddagger=1\), opacity \(\gamma=12\), product
+asymptote \(A=0\) or \(A=1/4\), the same barrier as
+`certify/beyond_rpi_scoreboard.py` and `notes/net-saddle.md`. The reduced
+action is \(W(E)=2\gamma-2\pi L(\sqrt{E}+\sqrt{E-A})\) with
+\(L=\gamma/(\pi\sqrt{B})\) and \(B=2-A+2\sqrt{1-A}\). Above \(T_c\) the
+Eckart \(W\) is still real for \(E>V^\ddagger\), so the benchmark uses that
+Legendre transform on both sides. Lawrence Eq. (75) is the continuation
+when a general surface only supplies the jet at the barrier; it is not
+needed for this family.
+
+The instanton column is \(\ln\kappa_1\) and is refused for \(T\ge T_c\).
+The symmetric RPI+PC column adds `eckart_penetration`, which is
+\(-\frac12\ln(b-1)+\pi^2/(4\gamma)\) and is the correction already on
+develop. The asymmetric column adds the Laplace \(\Gamma_1\) of the same
+scoreboard,
+
+\[
+\Gamma_1=\frac{\pi^2}{4\gamma}-\frac{W''''}{8(W'')^2}+\frac{5(W''')^2}{24(W'')^3},
+\]
+
+and is likewise refused once the steepest-descent saddle reaches the
+barrier. Neither correction is extended above \(T_c\).
+
+The exact column is a separate mpmath quadrature of the thermal
+transmission, `scripts/exact_eckart_crossover.py`. The Rust driver does not
+compute it.

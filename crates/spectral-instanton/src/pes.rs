@@ -1,0 +1,1005 @@
+use std::fmt;
+
+use maryada::IntervalOps;
+
+use crate::error::{ShapeContext, ShapeRefusal, SiError};
+
+/// Why a surface returns no Taylor jet.
+#[derive(Debug, Clone)]
+pub enum TaylorRefusal {
+    /// The surface has no exact Taylor mode.
+    NoJet,
+    /// The point, the direction or the order does not fit the surface.
+    Shape(&'static str),
+    /// The enclosure of a compared value contains the threshold.
+    Branch {
+        test: &'static str,
+        value: maryada::Interval,
+    },
+    /// The enclosure of an argument reaches the edge of the function's analytic domain.
+    Domain {
+        function: &'static str,
+        value: maryada::Interval,
+    },
+}
+
+impl fmt::Display for TaylorRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TaylorRefusal::NoJet => f.write_str("the surface has no exact Taylor jet"),
+            TaylorRefusal::Shape(what) => write!(f, "Taylor jet shape: {what}"),
+            TaylorRefusal::Branch { test, value } => write!(
+                f,
+                "branch {test}: [{:e}, {:e}] contains the threshold",
+                value.inf(),
+                value.sup()
+            ),
+            TaylorRefusal::Domain { function, value } => write!(
+                f,
+                "{function} at [{:e}, {:e}] is outside its analytic domain",
+                value.inf(),
+                value.sup()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TaylorRefusal {}
+
+/// One directional jet of the gradient along `v`.
+///
+/// `value` is `H v`. `cubic` is `D³V(v, v)`. `quartic` is `D⁴V(v, v, v)`.
+/// A potential whose Hessian does not depend on position has both of those
+/// vectors equal to zero, because those derivatives vanish identically.
+/// `roundoff` is `ops * eps * scale`.
+#[derive(Debug, Clone)]
+pub struct DirectionalProduct {
+    pub value: Vec<f64>,
+    pub cubic: Vec<f64>,
+    pub quartic: Vec<f64>,
+    pub ops: u64,
+    pub scale: f64,
+}
+
+impl DirectionalProduct {
+    pub fn roundoff(&self) -> f64 {
+        self.ops as f64 * f64::EPSILON * self.scale
+    }
+
+    /// Hessian-vector product of a position-independent Hessian.
+    ///
+    /// The third and fourth directional derivatives of a quadratic potential
+    /// are the zero vector.
+    pub fn quadratic(value: Vec<f64>, ops: u64, scale: f64) -> Self {
+        let cubic = vec![0.0; value.len()];
+        let quartic = vec![0.0; value.len()];
+        Self {
+            value,
+            cubic,
+            quartic,
+            ops,
+            scale,
+        }
+    }
+}
+
+/// A nominal Hessian-vector product and a rigorous componentwise enclosure.
+#[derive(Debug, Clone)]
+pub struct EnclosedProduct {
+    pub value: Vec<f64>,
+    pub enclosure: Vec<maryada::Interval>,
+}
+
+/// Whether a predictive variance may be stored.
+///
+/// A negative sample is refused, including one that is only a few ulps below
+/// zero. Callers do not replace it with zero: a zero variance is a certain
+/// prediction.
+pub(crate) fn predictive_variance_is_usable(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+/// Values returned by a surface call.
+///
+/// `energy` has length `n_geom`. `gradient`, when present, is row-major
+/// `(n_geom, n_dof)` and is the derivative of the energy, not the force.
+/// `hessian`, when present, is row-major `(n_geom, n_dof, n_dof)`.
+#[derive(Debug, Clone)]
+pub struct PesDeriv {
+    pub energy: Vec<f64>,
+    pub gradient: Option<Vec<f64>>,
+    pub hessian: Option<Vec<f64>>,
+}
+
+/// Python `pes(xs, deriv)` with `xs` of shape `(n_geom, n_dof)` and `deriv` in {0, 1, 2}.
+///
+/// A thread-local surface plugs in here. An rgpot CPMD evaluator and a gpridge
+/// GP mean both speak this batch layout. The hot path never calls Python.
+/// One `&mut self` call is the batch a device backend can own later.
+pub trait Pes {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv;
+
+    /// Fallible batch. The default is [`Self::evaluate`].
+    ///
+    /// A callback that can refuse overrides this and returns that refusal.
+    /// It does not publish a placeholder energy or gradient.
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<PesDeriv, SiError> {
+        Ok(self.evaluate(xs, n_geom, n_dof, deriv))
+    }
+
+    /// `H(x) v`. The default asks the directional jet for the value.
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        Ok(self.directional(x, v)?.value)
+    }
+
+    /// Batched Hessian-vector products.
+    ///
+    /// `points` is `(n_points, n_dof)` and `directions` is
+    /// `(n_directions, n_points, n_dof)`, both row-major. The default calls
+    /// [`Self::product`] once for each point of each direction. A point, a
+    /// direction, or a returned entry that is not finite is refused.
+    fn products(
+        &mut self,
+        points: &[f64],
+        directions: &[f64],
+        n_points: usize,
+        n_dof: usize,
+        n_directions: usize,
+    ) -> Result<Vec<f64>, SiError> {
+        let Some(point_cells) = n_points.checked_mul(n_dof) else {
+            return Err(SiError::Shape(ShapeRefusal::Overflow {
+                context: ShapeContext::BatchedHvpPoints,
+            }));
+        };
+        let Some(direction_cells) = n_directions.checked_mul(point_cells) else {
+            return Err(SiError::Shape(ShapeRefusal::Overflow {
+                context: ShapeContext::BatchedHvpDirections,
+            }));
+        };
+        if points.len() != point_cells {
+            return Err(SiError::Shape(ShapeRefusal::Mismatch {
+                context: ShapeContext::BatchedHvpPoints,
+                expected: point_cells,
+                found: points.len(),
+            }));
+        }
+        if directions.len() != direction_cells {
+            return Err(SiError::Shape(ShapeRefusal::Mismatch {
+                context: ShapeContext::BatchedHvpDirections,
+                expected: direction_cells,
+                found: directions.len(),
+            }));
+        }
+        if points.iter().any(|value| !value.is_finite()) {
+            return Err(SiError::Shape(ShapeRefusal::NonFinite {
+                context: ShapeContext::BatchedHvpPoints,
+            }));
+        }
+        if directions.iter().any(|value| !value.is_finite()) {
+            return Err(SiError::Shape(ShapeRefusal::NonFinite {
+                context: ShapeContext::BatchedHvpDirections,
+            }));
+        }
+        let mut products = vec![0.0; direction_cells];
+        for direction in 0..n_directions {
+            for point in 0..n_points {
+                let point_begin = point * n_dof;
+                let direction_begin = direction * point_cells + point_begin;
+                let product = self.product(
+                    &points[point_begin..point_begin + n_dof],
+                    &directions[direction_begin..direction_begin + n_dof],
+                )?;
+                if product.len() != n_dof {
+                    return Err(SiError::Shape(ShapeRefusal::Mismatch {
+                        context: ShapeContext::BatchedHvpProduct,
+                        expected: n_dof,
+                        found: product.len(),
+                    }));
+                }
+                if product.iter().any(|value| !value.is_finite()) {
+                    return Err(SiError::Shape(ShapeRefusal::NonFinite {
+                        context: ShapeContext::BatchedHvpProduct,
+                    }));
+                }
+                products[direction_begin..direction_begin + n_dof].copy_from_slice(&product);
+            }
+        }
+        Ok(products)
+    }
+
+    /// Exact `H(x) v` from a forward-mode jet of the force along `v`.
+    ///
+    /// A surface implements this by evaluating its force on dual numbers.
+    /// The default has no jet, so it does not fall back to a difference.
+    fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+        let _ = (x, v);
+        Err(SiError::NoDirectional)
+    }
+
+    /// Whether orbit-phase Hessian products are answered without a surface
+    /// evaluation, as a surrogate's posterior curvature is. The orbit Newton
+    /// iteration then rebuilds its Jacobian at every iterate, where the
+    /// surrogate has just learnt the new gradients, instead of reusing one
+    /// factor per cosine count.
+    fn curvature_without_surface_calls(&self) -> bool {
+        false
+    }
+
+    /// Rigorously enclosed `H(x) v` for finite-space inertia certification.
+    ///
+    /// Each entry of `x` and `v` is an outward enclosure, not a nominal
+    /// floating-point point. Implementations must propagate both input widths.
+    /// The nominal `value` may use interval midpoints but must lie inside the
+    /// returned componentwise `enclosure`.
+    ///
+    /// A force-only product, a finite-difference product, or an operation-count
+    /// heuristic is not a certificate. Surfaces without an interval jet refuse.
+    fn enclosed_product(
+        &mut self,
+        x: &[maryada::Interval],
+        v: &[maryada::Interval],
+    ) -> Result<EnclosedProduct, SiError> {
+        let _ = (x, v);
+        Err(SiError::morse_index(
+            crate::error::MorseIndexRefusal::MissingProductEnclosure,
+        ))
+    }
+
+    /// Whether saddle vibrations should request the directional jet.
+    ///
+    /// Existing analytic surfaces provide this operation. A force-only
+    /// adapter overrides the capability and supplies [`Self::product`].
+    fn has_directional_second_derivative(&self) -> bool {
+        true
+    }
+
+    /// Enclosures of the Taylor coefficients of `V(x + t v)` in `t`, `0..=order`.
+    ///
+    /// Coefficient `k` is `D^k V(x)[v, …, v] / k!`, enclosed rigorously.
+    /// The default has no Taylor mode and refuses; it does not difference.
+    fn taylor_jet(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        order: usize,
+    ) -> Result<Vec<maryada::Interval>, TaylorRefusal> {
+        let _ = (x, v, order);
+        Err(TaylorRefusal::NoJet)
+    }
+
+    /// Which part of the calculation the next calls serve. A surface that
+    /// answers Hessians differently for the Newton Jacobian and for the Hill
+    /// determinant reads this; the default ignores it.
+    fn set_phase(&mut self, _phase: Phase) {}
+
+    /// Token for the curvature this surface currently answers.
+    ///
+    /// Analytic surfaces stay at 0. A surface that refits its Hessian
+    /// advances the token when a new observation joins the fit, before the
+    /// next product. A cache of `H(x) v` includes the token in its key, so a
+    /// refit cannot serve a product from the previous curvature.
+    fn generation(&self) -> u64 {
+        0
+    }
+
+    /// Whether `product(x, v)` is a linear map in `v` at one generation.
+    ///
+    /// The sector determinant forms `H(x) y` from stored columns only when
+    /// this is true, and only after a mixed direction matches that
+    /// combination inside an outward roundoff model. The default is false.
+    /// A generation token does not turn the cache on. A true answer that
+    /// fails the comparison is [`crate::SiError::InconsistentCurvature`].
+    fn linear_product(&self) -> bool {
+        false
+    }
+
+    /// Spatial dimension of a free Cartesian molecule or a periodic cell.
+    ///
+    /// `None`, the default, leaves the cold and uniform frames on
+    /// [`crate::ColdSystem`]. A free molecule or a periodic cell returns the
+    /// length of one atom's coordinate block. The cold rate accepts that
+    /// length for a one-dimensional free molecule, a periodic cell, or a
+    /// pure translation. Dimension three stays on the system frame, which
+    /// already certifies linear rotors and periodic cells.
+    fn spatial_dimension(&self) -> Option<usize> {
+        None
+    }
+
+    /// A periodic cell has translations and no free rotation.
+    ///
+    /// The default is a free molecule, or an anchored surface when
+    /// [`Self::spatial_dimension`] is `None`.
+    fn periodic(&self) -> bool {
+        false
+    }
+
+    /// Translation and rotation symmetry of the geometry `x`.
+    ///
+    /// An anchored surface has no symmetry. A periodic cell has one
+    /// translation per declared axis and no rotation. A free molecule
+    /// declares [`Self::spatial_dimension`]; the translation count is that
+    /// dimension, and the rotation count follows the centred coordinate
+    /// span, including a linear molecule.
+    fn rigid_symmetry(
+        &self,
+        x: &[f64],
+        masses: &[f64],
+    ) -> Result<crate::rigid::RigidSymmetry, SiError> {
+        match self.spatial_dimension() {
+            None => {
+                let _ = (x, masses);
+                Ok(crate::rigid::RigidSymmetry::ANCHORED)
+            }
+            Some(spatial_dimension) if self.periodic() => {
+                crate::rigid::periodic_rigid_symmetry(x, masses, spatial_dimension)
+            }
+            Some(spatial_dimension) => {
+                crate::rigid::cartesian_rigid_symmetry(x, masses, spatial_dimension)
+            }
+        }
+    }
+}
+
+pub use crate::rigid::{cartesian_rigid_symmetry, RigidSymmetry};
+
+/// A surface whose coordinates are a free Cartesian molecule or a periodic cell.
+///
+/// `spatial_dimension` is the length of one atom's coordinate block. A
+/// periodic inner surface keeps that periodicity: the translation count is
+/// the block length and the rotation count stays zero. A free inner surface
+/// takes its translation count and rotation rank from the block length and
+/// the geometry.
+pub struct FreeCartesian<P> {
+    pub surface: P,
+    pub spatial_dimension: usize,
+}
+
+impl<P: Pes> Pes for FreeCartesian<P> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        self.surface.evaluate(xs, n_geom, n_dof, deriv)
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.surface.product(x, v)
+    }
+
+    fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+        self.surface.directional(x, v)
+    }
+
+    fn curvature_without_surface_calls(&self) -> bool {
+        self.surface.curvature_without_surface_calls()
+    }
+
+    fn enclosed_product(
+        &mut self,
+        x: &[maryada::Interval],
+        v: &[maryada::Interval],
+    ) -> Result<EnclosedProduct, SiError> {
+        self.surface.enclosed_product(x, v)
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        self.surface.has_directional_second_derivative()
+    }
+
+    fn taylor_jet(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        order: usize,
+    ) -> Result<Vec<maryada::Interval>, TaylorRefusal> {
+        self.surface.taylor_jet(x, v, order)
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        self.surface.set_phase(phase)
+    }
+
+    fn generation(&self) -> u64 {
+        self.surface.generation()
+    }
+
+    fn linear_product(&self) -> bool {
+        self.surface.linear_product()
+    }
+
+    fn spatial_dimension(&self) -> Option<usize> {
+        Some(self.spatial_dimension)
+    }
+
+    fn periodic(&self) -> bool {
+        self.surface.periodic()
+    }
+
+    fn rigid_symmetry(
+        &self,
+        x: &[f64],
+        masses: &[f64],
+    ) -> Result<crate::rigid::RigidSymmetry, SiError> {
+        if self.surface.spatial_dimension() == Some(self.spatial_dimension) {
+            return self.surface.rigid_symmetry(x, masses);
+        }
+        if self.surface.periodic() {
+            return crate::rigid::periodic_rigid_symmetry(x, masses, self.spatial_dimension);
+        }
+        crate::rigid::cartesian_rigid_symmetry(x, masses, self.spatial_dimension)
+    }
+}
+
+/// Caller-set budgets for a projected-column cache.
+///
+/// [`Self::generation_restarts`] is how many times one column build may
+/// restart after [`Pes::generation`] moves during that build. The default,
+/// eight, is a handful of refits inside one sweep. Exceeding it is
+/// [`crate::BudgetRefusal::GenerationRestarts`].
+///
+/// [`Self::column_bytes`] is the `f64` payload of stored projected columns,
+/// not counting `Vec` headers or the coordinate key. The default is 1 MiB
+/// (`1 << 20`). The budget is charged only when the surface claims a linear
+/// product, which is when those columns would be stored. A payload that
+/// exceeds it, or whose `dim² · size_of::<f64>()` overflows, is
+/// [`crate::BudgetRefusal::ColumnPayload`]. A surface that does not claim a
+/// linear product is evaluated afresh and is not refused for this budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CurvatureBudget {
+    pub generation_restarts: u32,
+    pub column_bytes: usize,
+}
+
+impl Default for CurvatureBudget {
+    fn default() -> Self {
+        Self {
+            generation_restarts: 8,
+            column_bytes: 1 << 20,
+        }
+    }
+}
+
+/// `n ε / (1 − n ε)`, Higham's bound on `n` rounding errors.
+///
+/// The factor `1 / (1 − n ε)` stays in the bound. Once `n ε ≥ 1` the model
+/// does not close and the call is refused.
+pub(crate) fn gamma_n(terms: usize) -> Result<f64, SiError> {
+    let nu = (terms as f64) * f64::EPSILON;
+    if nu.partial_cmp(&1.0) != Some(std::cmp::Ordering::Less) {
+        return Err(SiError::runtime(
+            "a roundoff model does not close for this dimension",
+        ));
+    }
+    let gamma = nu / (1.0 - nu);
+    if gamma.is_finite() {
+        Ok(gamma)
+    } else {
+        Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("roundoff model"),
+        })
+    }
+}
+
+/// The mean of two numbers, as the symmetric part of a pair of entries.
+///
+/// The sum of two finite values of one sign can overflow where their mean is
+/// representable. When the sum is finite the mean is `0.5 * (a + b)`, the
+/// expression that gave every earlier result, so a pair that never overflowed
+/// keeps its bits (a symmetric pair comes back as it went in). Only when the
+/// sum is not finite is each half taken first, `0.5 * a + 0.5 * b`, which is
+/// finite for finite `a` and `b`. A mean that is still not finite, which means
+/// an input was not, is an error: a quadratic is never built from it.
+pub(crate) fn symmetric_mean(a: f64, b: f64) -> Result<f64, SiError> {
+    let sum = a + b;
+    let mean = if sum.is_finite() {
+        0.5 * sum
+    } else {
+        0.5 * a + 0.5 * b
+    };
+    if mean.is_finite() {
+        Ok(mean)
+    } else {
+        Err(SiError::value(
+            "the symmetric part of a pair of Hessian entries is not finite",
+        ))
+    }
+}
+
+/// The symmetric dense Hessian at `x`, row-major `x.len()` squared, from
+/// `x.len()` products `H(x) e_j` of the surface itself.
+///
+/// A surface that answers products only (the CBE surface does) still gives
+/// the matrix a consumer such as the gpridge saddle quadratic needs. A product
+/// of the wrong length, or one holding a non-finite value, is an error.
+///
+/// A Hessian is symmetric, so entry `(i, j)` from column `j` and entry
+/// `(j, i)` from column `i` measure the same number and each carries the
+/// rounding bound of the call that made its column. When the surface gives
+/// those bounds (it answers [`Pes::directional`], which reports `ops`, `eps`
+/// and a scale per call) the bound of every column is kept, and a pair whose
+/// two entries differ by more than the sum of its two columns' bounds is the
+/// error [`SiError::AsymmetricOperator`]: the surface did not return a
+/// Hessian. Otherwise the entries are replaced by their mean, the symmetric
+/// part, so that the quadratic `½ dxᵀ H dx` and its gradient `H dx` are
+/// derivatives of one another. A surface that only answers [`Pes::product`]
+/// (it says so through [`Pes::has_directional_second_derivative`]) has no
+/// bound, so its asymmetry is not judged and only the symmetric part is kept.
+///
+/// Neither the sum of two bounds nor the mean of two entries is allowed to
+/// overflow into something that passes. A sum of bounds that is not finite is
+/// an error, not an unlimited allowance, and the mean is formed so that two
+/// finite entries of one sign have a finite one ([`symmetric_mean`]).
+pub fn dense_hessian<P: Pes + ?Sized>(pes: &mut P, x: &[f64]) -> Result<Vec<f64>, SiError> {
+    let d = x.len();
+    if d == 0 {
+        return Err(SiError::value("dense Hessian: empty geometry"));
+    }
+    let measured = pes.has_directional_second_derivative();
+    let mut h = vec![0.0; d * d];
+    let mut bounds: Vec<f64> = Vec::with_capacity(d);
+    let mut unit = vec![0.0; d];
+    for j in 0..d {
+        unit[j] = 1.0;
+        let answer = if measured {
+            pes.directional(x, &unit).map(|p| {
+                let bound = p.roundoff();
+                (p.value, Some(bound))
+            })
+        } else {
+            pes.product(x, &unit).map(|value| (value, None))
+        };
+        unit[j] = 0.0;
+        let (column, bound) = answer?;
+        if column.len() != d {
+            return Err(SiError::value(
+                "dense Hessian: product length differs from the geometry",
+            ));
+        }
+        if !column.iter().all(|v| v.is_finite()) {
+            return Err(SiError::runtime(format!(
+                "dense Hessian: the product along coordinate {j} is not finite"
+            )));
+        }
+        if let Some(bound) = bound {
+            if !bound.is_finite() {
+                return Err(SiError::runtime(format!(
+                    "dense Hessian: the rounding bound of coordinate {j} is not finite"
+                )));
+            }
+            bounds.push(bound);
+        }
+        for (i, value) in column.iter().enumerate() {
+            h[i * d + j] = *value;
+        }
+    }
+    let judged = bounds.len() == d;
+    for i in 0..d {
+        for j in 0..i {
+            let upper = h[j * d + i];
+            let lower = h[i * d + j];
+            if judged {
+                let difference = (upper - lower).abs();
+                let bound = bounds[i] + bounds[j];
+                if !bound.is_finite() {
+                    return Err(SiError::runtime(format!(
+                        "dense Hessian: the rounding bounds of coordinates {j} and {i} add to a value that is not finite"
+                    )));
+                }
+                if difference > bound {
+                    return Err(SiError::AsymmetricOperator {
+                        row: i,
+                        column: j,
+                        difference,
+                        bound,
+                    });
+                }
+            }
+            let mean = symmetric_mean(upper, lower)?;
+            h[j * d + i] = mean;
+            h[i * d + j] = mean;
+        }
+    }
+    Ok(h)
+}
+
+/// The stage of the spectral calculation a `Pes` call belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// The saddle point: its energy, gradient and Hessian seed the orbit.
+    Saddle,
+    /// The cosine Newton solve and the index test.
+    Orbit,
+    /// The fluctuation Hessians and energies of the Hill determinant.
+    Hill,
+    /// Every value, gradient and Hessian from the surrogate alone; the true
+    /// surface is not called. A learning potential answers from its fit.
+    Surrogate,
+}
+
+/// Closure surface. Enable `rgpot` or `gpridge` for the named adapters.
+pub struct CallbackPes<F> {
+    pub eval: F,
+    spatial_dimension: Option<usize>,
+}
+
+impl<F> CallbackPes<F> {
+    pub fn new(eval: F) -> Self {
+        Self {
+            eval,
+            spatial_dimension: None,
+        }
+    }
+
+    pub fn with_spatial_dimension(mut self, spatial_dimension: usize) -> Self {
+        self.spatial_dimension = Some(spatial_dimension);
+        self
+    }
+}
+
+impl<F> Pes for CallbackPes<F>
+where
+    F: FnMut(&[f64], usize, usize, u8) -> PesDeriv,
+{
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        (self.eval)(xs, n_geom, n_dof, deriv)
+    }
+
+    fn spatial_dimension(&self) -> Option<usize> {
+        self.spatial_dimension
+    }
+}
+
+/// rgpot-shaped batch. `eval` is the CPMD (or any rgpot) energy, gradient, and Hessian.
+#[cfg(feature = "rgpot")]
+pub struct RgpotPes<E> {
+    pub eval: E,
+    spatial_dimension: Option<usize>,
+}
+
+#[cfg(feature = "rgpot")]
+impl<E> RgpotPes<E> {
+    pub fn new(eval: E) -> Self {
+        Self {
+            eval,
+            spatial_dimension: None,
+        }
+    }
+
+    pub fn with_spatial_dimension(mut self, spatial_dimension: usize) -> Self {
+        self.spatial_dimension = Some(spatial_dimension);
+        self
+    }
+}
+
+#[cfg(feature = "rgpot")]
+impl<E> Pes for RgpotPes<E>
+where
+    E: FnMut(&[f64], usize, usize, u8) -> PesDeriv,
+{
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        (self.eval)(xs, n_geom, n_dof, deriv)
+    }
+
+    fn spatial_dimension(&self) -> Option<usize> {
+        self.spatial_dimension
+    }
+}
+
+/// gpridge predictive mean, with derivatives when `deriv` asks for them.
+#[cfg(feature = "gpridge")]
+pub struct GpMeanPes<E> {
+    pub mean: E,
+    spatial_dimension: Option<usize>,
+}
+
+#[cfg(feature = "gpridge")]
+impl<E> GpMeanPes<E> {
+    pub fn new(mean: E) -> Self {
+        Self {
+            mean,
+            spatial_dimension: None,
+        }
+    }
+
+    pub fn with_spatial_dimension(mut self, spatial_dimension: usize) -> Self {
+        self.spatial_dimension = Some(spatial_dimension);
+        self
+    }
+}
+
+#[cfg(feature = "gpridge")]
+impl<E> Pes for GpMeanPes<E>
+where
+    E: FnMut(&[f64], usize, usize, u8) -> PesDeriv,
+{
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        (self.mean)(xs, n_geom, n_dof, deriv)
+    }
+
+    fn spatial_dimension(&self) -> Option<usize> {
+        self.spatial_dimension
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn silent() -> impl FnMut(&[f64], usize, usize, u8) -> PesDeriv {
+        |_xs: &[f64], n_geom: usize, _n_dof: usize, _deriv: u8| PesDeriv {
+            energy: vec![0.0; n_geom],
+            gradient: None,
+            hessian: None,
+        }
+    }
+
+    #[test]
+    fn a_callback_forwards_its_spatial_dimension() {
+        let pes = CallbackPes::new(silent()).with_spatial_dimension(1);
+        assert_eq!(Pes::spatial_dimension(&pes), Some(1));
+        let symmetry = pes.rigid_symmetry(&[0.0, 1.0], &[1.0, 1.0]).expect("line");
+        assert_eq!(symmetry.translations, 1);
+        assert_eq!(symmetry.rotations, 0);
+    }
+
+    fn zeros(xs: &[f64], n_geom: usize) -> PesDeriv {
+        let _ = xs;
+        PesDeriv {
+            energy: vec![0.0; n_geom],
+            gradient: None,
+            hessian: None,
+        }
+    }
+
+    struct PeriodicCell {
+        dimension: Option<usize>,
+    }
+
+    impl Pes for PeriodicCell {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, _n_dof: usize, _deriv: u8) -> PesDeriv {
+            zeros(xs, n_geom)
+        }
+
+        fn spatial_dimension(&self) -> Option<usize> {
+            self.dimension
+        }
+
+        fn periodic(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_wrapped_periodic_surface_stays_periodic() {
+        let pair = [0.0, 0.0, 1.0, 0.0];
+        let masses = [1.0, 1.0, 1.0, 1.0];
+        let declared = FreeCartesian {
+            surface: PeriodicCell { dimension: Some(2) },
+            spatial_dimension: 2,
+        };
+        assert!(Pes::periodic(&declared));
+        assert_eq!(Pes::spatial_dimension(&declared), Some(2));
+        let symmetry = declared
+            .rigid_symmetry(&pair, &masses)
+            .expect("periodic pair");
+        assert_eq!(symmetry.translations, 2);
+        assert_eq!(symmetry.rotations, 0);
+
+        let wrapped = FreeCartesian {
+            surface: PeriodicCell { dimension: None },
+            spatial_dimension: 2,
+        };
+        assert!(Pes::periodic(&wrapped));
+        assert_eq!(Pes::spatial_dimension(&wrapped), Some(2));
+        let symmetry = wrapped
+            .rigid_symmetry(&pair, &masses)
+            .expect("wrapper dimension");
+        assert_eq!(symmetry.translations, 2);
+        assert_eq!(symmetry.rotations, 0);
+    }
+
+    #[test]
+    fn a_wrapped_anchored_surface_keeps_the_declared_free_counts() {
+        let pes = FreeCartesian {
+            surface: CallbackPes::new(silent()),
+            spatial_dimension: 1,
+        };
+        assert!(!Pes::periodic(&pes));
+        assert_eq!(Pes::spatial_dimension(&pes), Some(1));
+        let symmetry = pes.rigid_symmetry(&[0.0, 1.0], &[1.0, 1.0]).expect("line");
+        assert_eq!(symmetry.translations, 1);
+        assert_eq!(symmetry.rotations, 0);
+    }
+
+    #[test]
+    fn a_mean_whose_sum_is_finite_keeps_the_bits_of_the_plain_expression() {
+        let subnormal = f64::from_bits(1);
+        let pairs = [
+            (1.0, 1.0),
+            (subnormal, subnormal),
+            (subnormal, 3.0 * subnormal),
+            (-subnormal, subnormal),
+            (f64::MIN_POSITIVE, 0.75 * f64::MIN_POSITIVE),
+            (1.0 / 3.0, 2.0 / 3.0),
+            (-7.25, 0.125),
+            (f64::MAX, -f64::MAX),
+            (0.0, -0.0),
+        ];
+        for (a, b) in pairs {
+            let mean = symmetric_mean(a, b).expect("finite pair");
+            assert_eq!(mean.to_bits(), (0.5 * (a + b)).to_bits(), "{a:e} {b:e}");
+        }
+        for a in [subnormal, 1.0, f64::MAX, -f64::MAX, 0.0] {
+            assert_eq!(symmetric_mean(a, a).expect("pair").to_bits(), a.to_bits());
+        }
+    }
+
+    #[test]
+    fn two_finite_entries_of_one_sign_have_a_finite_mean_where_their_sum_overflows() {
+        for (a, b) in [
+            (f64::MAX, f64::MAX),
+            (0.9 * f64::MAX, 0.8 * f64::MAX),
+            (-f64::MAX, -0.6 * f64::MAX),
+        ] {
+            assert!((a + b).is_infinite() || a == b);
+            let mean = symmetric_mean(a, b).expect("finite mean");
+            assert!(mean.is_finite());
+            assert_eq!(mean, 0.5 * a + 0.5 * b);
+            assert!(mean.abs() <= a.abs().max(b.abs()));
+        }
+    }
+
+    #[test]
+    fn an_entry_that_is_not_finite_has_no_symmetric_part() {
+        for (a, b) in [
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+            (f64::INFINITY, 1.0),
+            (f64::NEG_INFINITY, 1.0),
+            (f64::INFINITY, f64::NEG_INFINITY),
+            (f64::INFINITY, f64::INFINITY),
+        ] {
+            assert!(
+                matches!(symmetric_mean(a, b), Err(SiError::Value(_))),
+                "{a} {b}"
+            );
+        }
+    }
+
+    struct Quadratic;
+
+    impl Pes for Quadratic {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, _n_dof: usize, _deriv: u8) -> PesDeriv {
+            PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: Some(vec![0.0; xs.len()]),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, _x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(v.iter()
+                .enumerate()
+                .map(|(i, value)| (i + 1) as f64 * value)
+                .collect())
+        }
+    }
+
+    #[test]
+    fn default_batched_products_are_identical_to_the_serial_order() -> Result<(), SiError> {
+        let points = [0.0, 0.0, 1.0, 1.0];
+        let directions = [1.0, 2.0, 3.0, 4.0, -1.0, -2.0, -3.0, -4.0];
+        let mut pes = Quadratic;
+        let batched = pes.products(&points, &directions, 2, 2, 2)?;
+        assert_eq!(batched, [1.0, 4.0, 3.0, 8.0, -1.0, -4.0, -3.0, -8.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn default_batched_products_return_typed_shape_refusals() {
+        let refusal = Quadratic.products(&[0.0], &[1.0, 2.0], 1, 2, 1);
+        assert!(matches!(
+            refusal,
+            Err(SiError::Shape(ShapeRefusal::Mismatch {
+                context: ShapeContext::BatchedHvpPoints,
+                expected: 2,
+                found: 1
+            }))
+        ));
+        let refusal = Quadratic.products(&[0.0, 0.0], &[1.0], 1, 2, 1);
+        assert!(matches!(
+            refusal,
+            Err(SiError::Shape(ShapeRefusal::Mismatch {
+                context: ShapeContext::BatchedHvpDirections,
+                expected: 2,
+                found: 1
+            }))
+        ));
+    }
+
+    #[test]
+    fn a_non_finite_direction_is_refused() {
+        let mut well = crate::doublewell::DoubleWell::new(1.0);
+        let refusal = well.products(&[0.0], &[f64::NAN], 1, 1, 1);
+        assert!(matches!(
+            refusal,
+            Err(SiError::Shape(ShapeRefusal::NonFinite {
+                context: ShapeContext::BatchedHvpDirections,
+            }))
+        ));
+    }
+
+    #[test]
+    fn a_non_finite_point_is_refused() {
+        let mut well = crate::doublewell::DoubleWell::new(1.0);
+        let refusal = well.products(&[f64::NAN], &[1.0], 1, 1, 1);
+        assert!(matches!(
+            refusal,
+            Err(SiError::Shape(ShapeRefusal::NonFinite {
+                context: ShapeContext::BatchedHvpPoints,
+            }))
+        ));
+    }
+
+    #[test]
+    fn a_non_finite_point_is_refused_when_the_product_ignores_it() {
+        let refusal = Quadratic.products(&[f64::NAN, 0.0], &[1.0, 2.0], 1, 2, 1);
+        assert!(matches!(
+            refusal,
+            Err(SiError::Shape(ShapeRefusal::NonFinite {
+                context: ShapeContext::BatchedHvpPoints,
+            }))
+        ));
+    }
+
+    struct NanEngine;
+
+    impl Pes for NanEngine {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, _n_dof: usize, _deriv: u8) -> PesDeriv {
+            PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: Some(vec![0.0; xs.len()]),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, _x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(vec![f64::NAN; v.len()])
+        }
+    }
+
+    #[test]
+    fn a_non_finite_engine_product_is_refused() {
+        let refusal = NanEngine.products(&[0.0], &[1.0], 1, 1, 1);
+        assert!(matches!(
+            refusal,
+            Err(SiError::Shape(ShapeRefusal::NonFinite {
+                context: ShapeContext::BatchedHvpProduct,
+            }))
+        ));
+    }
+
+    #[test]
+    fn the_column_budget_defaults_to_eight_restarts_and_one_mebibyte() {
+        let budget = CurvatureBudget::default();
+        assert_eq!(budget.generation_restarts, 8);
+        assert_eq!(budget.column_bytes, 1 << 20);
+    }
+
+    #[test]
+    fn gamma_n_is_the_higham_factor_and_refuses_a_model_that_does_not_close() {
+        let gamma = gamma_n(2).expect("two terms");
+        let expected = (2.0 * f64::EPSILON) / (1.0 - 2.0 * f64::EPSILON);
+        assert_eq!(gamma.to_bits(), expected.to_bits());
+        assert_eq!(gamma_n(0).expect("no terms").to_bits(), 0.0_f64.to_bits());
+        let terms = (1.0 / f64::EPSILON) as usize;
+        match gamma_n(terms) {
+            Err(SiError::Runtime(message))
+                if message == "a roundoff model does not close for this dimension" => {}
+            other => panic!("a closed model was accepted: {other:?}"),
+        }
+    }
+}

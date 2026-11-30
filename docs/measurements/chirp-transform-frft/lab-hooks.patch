@@ -1,0 +1,92 @@
+diff --git a/crates/spectral-instanton/src/cold.rs b/crates/spectral-instanton/src/cold.rs
+index 8e7ba997..004401e7 100644
+--- a/crates/spectral-instanton/src/cold.rs
++++ b/crates/spectral-instanton/src/cold.rs
+@@ -1199,7 +1199,10 @@ pub(crate) fn cold_orbit<P: Pes>(
+     if system.molecule && d % 3 != 0 {
+         return Err(SiError::value("a molecule has three coordinates per atom"));
+     }
+-    let k0 = native_cosines(options.minimum_cosines, d)?;
++    let k0 = match lab::forced_k() {
++        Some(k) => k,
++        None => native_cosines(options.minimum_cosines, d)?,
++    };
+     let tol = cold_budget_half();
+     pes.set_phase(Phase::Saddle);
+     let saddle = saddle_modes(pes, system.x_ts, system.masses)?;
+@@ -1237,7 +1240,10 @@ pub(crate) fn cold_orbit<P: Pes>(
+         };
+         // The cos θ orbit puts the kinetic centre at θ* = π/2 and its
+         // participation width at 2π/3; see `chirp::fitted_map`.
+-        let map0 = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
++        let map0 = match lab::fixed_map() {
++            Some(sigma) => ChirpMap::new(0.5 * PI, sigma)?,
++            None => ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?,
++        };
+         // Modes 0, 1 and 2 carry the pitchfork's normal form; larger native
+         // rungs let callers retain explicit rows of the cosine ladder.
+         let mut point = Point { coeff: lift(system.x_ts, 1, d, k0), k_count: k0, lam: lam_c, map: map0 };
+@@ -1335,7 +1341,7 @@ pub(crate) fn cold_orbit<P: Pes>(
+                 let coarse = lift(&c.local.rq, c.point.k_count, d, k_new);
+                 let shift = fine.rq.iter().zip(&coarse).fold(0.0_f64, |a, (f, c)| a.max((f - c).abs()));
+                 eprintln!("cosine check: {} -> {k_new} moves the residual by {shift:.3e} against {target:.1e}", c.point.k_count);
+-                if shift <= target {
++                if shift <= target || lab::no_doubling() {
+                     break Some(c);
+                 }
+                 point.coeff = lift(&point.coeff, point.k_count, d, k_new);
+@@ -1378,7 +1384,7 @@ pub(crate) fn cold_orbit<P: Pes>(
+             let mut local = corrected.local;
+             let mut previous = point.coeff.clone();
+             let mut old_tangent = machine.scaled(&tangent.q, next.k_count);
+-            if !terminal {
++            if !terminal && lab::fixed_map().is_none() {
+                 // Refit the chirp to this orbit and carry the orbit, the
+                 // previous branch point and the old tangent over without
+                 // calling the surface.
+@@ -1436,7 +1442,7 @@ fn finish<P: Pes>(pes: &mut P, system: &ColdSystem<'_>, orbit: &ColdOrbit, beta:
+     let masses = system.masses;
+     pes.set_phase(Phase::Orbit);
+     let (index_one_count, index_hvps) = projected_morse_index(pes, masses, point, local)?;
+-    if index_one_count != 1 {
++    if index_one_count != 1 && !lab::skip_index() {
+         return Err(SiError::index(format!(
+             "the cold orbit has Morse index {index_one_count}, not 1"
+         )));
+@@ -1671,6 +1677,24 @@ fn finish<P: Pes>(pes: &mut P, system: &ColdSystem<'_>, orbit: &ColdOrbit, beta:
+     })
+ }
+
++#[cfg(test)]
++mod lab;
++#[cfg(not(test))]
++mod lab {
++    pub(super) fn skip_index() -> bool {
++        false
++    }
++    pub(super) fn forced_k() -> Option<usize> {
++        None
++    }
++    pub(super) fn no_doubling() -> bool {
++        false
++    }
++    pub(super) fn fixed_map() -> Option<f64> {
++        None
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/spectral-instanton/src/lib.rs b/crates/spectral-instanton/src/lib.rs
+index a6d53132..d4610e2f 100644
+--- a/crates/spectral-instanton/src/lib.rs
++++ b/crates/spectral-instanton/src/lib.rs
+@@ -22,6 +22,7 @@ mod forcegate;
+ mod index;
+ mod jet;
+ mod kink_nufft;
++mod lct;
+ mod morse_index;
+ mod newton;
+ pub use kink_nufft::{

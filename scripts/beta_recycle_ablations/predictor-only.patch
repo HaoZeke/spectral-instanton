@@ -1,0 +1,11 @@
+diff --git a/crates/spectral-instanton/src/cold.rs b/crates/spectral-instanton/src/cold.rs
+--- a/crates/spectral-instanton/src/cold.rs
++++ b/crates/spectral-instanton/src/cold.rs
+@@ -2030,7 +2030,6 @@ fn correct_seeded_rate<P: Pes>(
+             *coefficient += delta_lam * tangent;
+         }
+         point.lam = beta.ln();
+-        machine.solve_guess = Some(tangent);
+     }
+     let step = if delta_lam == 0.0 { 1.0 } else { delta_lam.abs() };
+     let mut radius = RtrRadius::new(step);

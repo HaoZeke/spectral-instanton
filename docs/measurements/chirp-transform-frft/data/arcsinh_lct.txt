@@ -1,0 +1,6 @@
+LAB proton_150 arcsinh+LCT velocity eta 2e-6 best radius 21 at kappa +0.0; -4:154 -3:130 -2:105 -1:74 +0:21 +1:74 +2:105 +3:130 +4:154
+LAB proton_100 arcsinh+LCT velocity eta 2e-6 best radius 27 at kappa -0.1; -4:130 -3:109 -2:86 -1:60 +0:27 +1:60 +2:86 +3:109 +4:130
+LAB proton_50 arcsinh+LCT velocity eta 2e-6 best radius 59 at kappa -0.2; -4:96 -3:86 -2:76 -1:66 +0:61 +1:66 +2:76 +3:86 +4:96
+LAB proton_20 arcsinh+LCT velocity eta 2e-6 best radius 93 at kappa -0.6; -4:127 -3:117 -2:107 -1:97 +0:93 +1:97 +2:107 +3:117 +4:127
+LAB cbe_150 arcsinh+LCT velocity eta 2e-6 best radius 17 at kappa -0.1; -4:105 -3:85 -2:65 -1:42 +0:17 +1:42 +2:65 +3:85 +4:105
+LAB cbe_100 arcsinh+LCT velocity eta 2e-6 best radius 26 at kappa -0.2; -4:106 -3:86 -2:66 -1:44 +0:26 +1:44 +2:66 +3:86 +4:106

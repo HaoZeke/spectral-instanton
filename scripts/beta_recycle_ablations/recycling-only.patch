@@ -1,0 +1,14 @@
+diff --git a/crates/spectral-instanton/src/cold.rs b/crates/spectral-instanton/src/cold.rs
+--- a/crates/spectral-instanton/src/cold.rs
++++ b/crates/spectral-instanton/src/cold.rs
+@@ -2027,9 +2027,7 @@ fn correct_seeded_rate<P: Pes>(
+             HALVING * target / rhs_norm,
+         )?;
+         let delta_coeff = machine.scaled(&tangent, point.k_count);
+-        for (coefficient, tangent) in point.coeff.iter_mut().zip(delta_coeff) {
+-            *coefficient += delta_lam * tangent;
+-        }
++        let _ = delta_coeff;
+         point.lam = beta.ln();
+         machine.solve_guess = Some(tangent);
+     }

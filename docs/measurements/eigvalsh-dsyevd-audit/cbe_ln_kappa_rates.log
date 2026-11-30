@@ -1,0 +1,13 @@
+# CBE cbe_ln_kappa certificate run (pre-CODATA kelvin)
+# Repo: spectral-instanton @ e5da0de9d4436ab5f4658d5fe854aa9f6a4d88f5
+# Test: crates/spectral-instanton/src/cbe.rs::cbe_rates_keep_the_100_and_150_kelvin_certificates
+# Toolchain: rustc 1.88.0; libcbe.so from build/libcbe.so (built by build.rs via code/si/pes/complex_step.py)
+# Command: OPENBLAS_NUM_THREADS=1 cargo test --lib cbe_rates_keep_the_100_and_150_kelvin_certificates -- --nocapture
+#
+# Referees (docs/measurements and cold.rs): 150 K 11.45022621209; 100 K 28.543903951198
+
+## netlib LAPACK 3.12.0 (liblapack.so.3 + libblas.so.3 via update-alternatives, 2026-11-20)
+CBE rates: 150 K ln 11.45022621209 bar 1.244e-7 rate_forces 20426 hvps 20407 products 4626; 100 K ln 28.54390391428 bar 1.232e-7 orbit/Hill forces 46224 hvps 39613 products 9234
+
+## OpenBLAS 0.3.26 (openblas-pthread libblas/liblapack, 2026-11-20)
+CBE rates: 150 K ln 11.45022621209 bar 1.244e-7 rate_forces 20426 hvps 20407 products 4626; 100 K ln 28.54390391429 bar 1.232e-7 orbit/Hill forces 46224 hvps 39613 products 9234

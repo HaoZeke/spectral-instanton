@@ -1,0 +1,491 @@
+   Compiling spectral-instanton v0.2.0 (<scratch>/bead-multigrid-replay/scratch/crates/spectral-instanton)
+warning: value assigned to `exit_beta` is never read
+    --> src/galerkin.rs:1823:17
+     |
+1823 |         let mut exit_beta = 0.0;
+     |                 ^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+     = note: `#[warn(unused_assignments)]` on by default
+
+warning: methods `ritz_inertia` and `linear_inf` are never used
+    --> src/climb.rs:1447:8
+     |
+696  | / impl<F> TemperatureClimb<F>
+697  | | where
+698  | |     F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send,
+     | |________________________________________________________________- methods in this implementation
+...
+1447 |       fn ritz_inertia(&self, y: &[f64], beta: f64) -> Result<(usize, f64, Vec<Vec<f64>>), SiError> {
+     |          ^^^^^^^^^^^^
+...
+1711 |       fn linear_inf(&self, y: &[f64], beta: f64, x: &[f64], rhs: &[f64]) -> f64 {
+     |          ^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` on by default
+
+warning: fields `fresh` and `anchor_y` are never read
+    --> src/climb.rs:2047:5
+     |
+2043 | struct ActionModel {
+     |        ----------- fields in this struct
+...
+2047 |     fresh: bool,
+     |     ^^^^^
+2048 |     /// Mass-weighted point the Hessian was last aligned to.
+2049 |     anchor_y: Vec<f64>,
+     |     ^^^^^^^^
+
+warning: associated function `from_point` is never used
+    --> src/climb.rs:2056:8
+     |
+2055 | impl ActionModel {
+     | ---------------- associated function in this implementation
+2056 |     fn from_point<F>(obj: &ActionObjective<'_, F>, x: ArrayView1<f64>, beta: f64, k: usize) -> Self
+     |        ^^^^^^^^^^
+
+warning: function `self_split_rebuild` is never used
+    --> src/climb.rs:2086:4
+     |
+2086 | fn self_split_rebuild(split: &mut OrbitSplit, forces: u64) {
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `linear_or_boundary` is never used
+    --> src/climb.rs:2123:4
+     |
+2123 | fn linear_or_boundary(
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `ritz_pair` is never used
+    --> src/climb.rs:2165:4
+     |
+2165 | fn ritz_pair(alpha: &[f64], beta: &[f64], built: usize) -> Result<(usize, f64, f64, f64), SiError> {
+     |    ^^^^^^^^^
+
+warning: function `cauchy_fraction` is never used
+    --> src/climb.rs:2343:4
+     |
+2343 | fn cauchy_fraction(gradient: &[f64], predicted: &[f64]) -> Option<f64> {
+     |    ^^^^^^^^^^^^^^^
+
+warning: method `apply` is never used
+    --> src/climb.rs:2587:8
+     |
+2545 | impl ActionPreconditioner {
+     | ------------------------- method in this implementation
+...
+2587 |     fn apply(&self, direction: &[f64]) -> Vec<f64> {
+     |        ^^^^^
+
+warning: method `operations` is never used
+   --> src/kink_nufft.rs:142:8
+    |
+46  | impl GaussPlan {
+    | -------------- method in this implementation
+...
+142 |     fn operations(&self, n_sources: usize) -> f64 {
+    |        ^^^^^^^^^^
+
+warning: struct `OrbitMeasure` is never constructed
+   --> src/kink_nufft.rs:395:8
+    |
+395 | struct OrbitMeasure {
+    |        ^^^^^^^^^^^^
+
+warning: enum `TransitWay` is never used
+   --> src/kink_nufft.rs:405:6
+    |
+405 | enum TransitWay {
+    |      ^^^^^^^^^^
+
+warning: struct `Velocity` is never constructed
+   --> src/kink_nufft.rs:420:8
+    |
+420 | struct Velocity {
+    |        ^^^^^^^^
+
+warning: associated items `from_cosine`, `derivative`, and `speed` are never used
+   --> src/kink_nufft.rs:430:8
+    |
+429 | impl Velocity {
+    | ------------- associated items in this implementation
+430 |     fn from_cosine(
+    |        ^^^^^^^^^^^
+...
+469 |     fn derivative(&self, coordinate: usize, tau: f64) -> (f64, f64) {
+    |        ^^^^^^^^^^
+...
+488 |     fn speed(&self, tau: f64) -> Result<(f64, f64), SiError> {
+    |        ^^^^^
+
+warning: enum `SpeedLaw` is never used
+   --> src/kink_nufft.rs:518:6
+    |
+518 | enum SpeedLaw {
+    |      ^^^^^^^^
+
+warning: struct `TransitSpeed` is never constructed
+   --> src/kink_nufft.rs:526:8
+    |
+526 | struct TransitSpeed {
+    |        ^^^^^^^^^^^^
+
+warning: struct `AbsoluteSpeed` is never constructed
+   --> src/kink_nufft.rs:597:8
+    |
+597 | struct AbsoluteSpeed {
+    |        ^^^^^^^^^^^^^
+
+warning: function `absolute_coordinate` is never used
+   --> src/kink_nufft.rs:609:4
+    |
+609 | fn absolute_coordinate(
+    |    ^^^^^^^^^^^^^^^^^^^
+
+warning: function `transits_from_absolute` is never used
+   --> src/kink_nufft.rs:819:4
+    |
+819 | fn transits_from_absolute(exact: AbsoluteSpeed, beta: f64) -> Result<[TransitSpeed; 2], SiError> {
+    |    ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `fit_transits` is never used
+   --> src/kink_nufft.rs:889:4
+    |
+889 | fn fit_transits(
+    |    ^^^^^^^^^^^^
+
+warning: struct `RadialPanel` is never constructed
+   --> src/kink_nufft.rs:943:8
+    |
+943 | struct RadialPanel {
+    |        ^^^^^^^^^^^
+
+warning: method `above` is never used
+   --> src/kink_nufft.rs:955:8
+    |
+954 | impl RadialPanel {
+    | ---------------- method in this implementation
+955 |     fn above(&self, u: f64) -> f64 {
+    |        ^^^^^
+
+warning: function `clenshaw_curtis` is never used
+   --> src/kink_nufft.rs:970:4
+    |
+970 | fn clenshaw_curtis(
+    |    ^^^^^^^^^^^^^^^
+
+warning: function `certify_panel` is never used
+   --> src/kink_nufft.rs:990:4
+    |
+990 | fn certify_panel(
+    |    ^^^^^^^^^^^^^
+
+warning: function `speed_panels` is never used
+    --> src/kink_nufft.rs:1056:4
+     |
+1056 | fn speed_panels(
+     |    ^^^^^^^^^^^^
+
+warning: function `integral_to` is never used
+    --> src/kink_nufft.rs:1125:4
+     |
+1125 | fn integral_to(panels: &[RadialPanel], half: f64, tau: f64) -> f64 {
+     |    ^^^^^^^^^^^
+
+warning: multiple methods are never used
+    --> src/kink_nufft.rs:1148:8
+     |
+1147 | impl TransitSpeed {
+     | ----------------- methods in this implementation
+1148 |     fn tau_of(&self, z: f64) -> f64 {
+     |        ^^^^^^
+...
+1152 |     fn z_of_u(&self, u: f64) -> Result<f64, SiError> {
+     |        ^^^^^^
+...
+1177 |     fn s_at_z(&self, z: f64) -> Result<f64, SiError> {
+     |        ^^^^^^
+...
+1183 |     fn u_of_tau(&self, tau: f64) -> f64 {
+     |        ^^^^^^^^
+...
+1187 |     fn speed_of_tau(&self, tau: f64) -> Result<(f64, f64), SiError> {
+     |        ^^^^^^^^^^^^
+...
+1197 |     fn outward_tau(&self, u: f64) -> Result<f64, SiError> {
+     |        ^^^^^^^^^^^
+...
+1207 |     fn arclength_at_u(&self, u: f64) -> Result<f64, SiError> {
+     |        ^^^^^^^^^^^^^^
+...
+1228 |     fn piece_masses(&self) -> Vec<f64> {
+     |        ^^^^^^^^^^^^
+...
+1238 |     fn variation(&self, u_lo: f64, u_hi: f64) -> f64 {
+     |        ^^^^^^^^^
+...
+1257 |     fn slop(&self) -> f64 {
+     |        ^^^^
+...
+1266 |     fn invert(&self, target: f64) -> Result<f64, SiError> {
+     |        ^^^^^^
+...
+1314 |     fn invert_newton(&self, target: f64) -> Result<f64, SiError> {
+     |        ^^^^^^^^^^^^^
+
+warning: method `invert` is never used
+    --> src/kink_nufft.rs:1415:8
+     |
+1414 | impl OrbitMeasure {
+     | ----------------- method in this implementation
+1415 |     fn invert(&self, target: f64) -> Result<f64, SiError> {
+     |        ^^^^^^
+
+warning: function `chebyshev_coefficients` is never used
+    --> src/kink_nufft.rs:1424:4
+     |
+1424 | fn chebyshev_coefficients(values: &[f64]) -> Vec<f64> {
+     |    ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `Projection` is never constructed
+    --> src/kink_nufft.rs:1486:8
+     |
+1486 | struct Projection {
+     |        ^^^^^^^^^^
+
+warning: function `project_cosines` is never used
+    --> src/kink_nufft.rs:1492:4
+     |
+1492 | fn project_cosines(
+     |    ^^^^^^^^^^^^^^^
+
+warning: function `ndct` is never used
+    --> src/kink_nufft.rs:1556:4
+     |
+1556 | fn ndct(
+     |    ^^^^
+
+warning: function `nufft_cosines` is never used
+    --> src/kink_nufft.rs:1589:4
+     |
+1589 | fn nufft_cosines(
+     |    ^^^^^^^^^^^^^
+
+warning: function `evaluate_hill` is never used
+    --> src/kink_nufft.rs:1628:4
+     |
+1628 | fn evaluate_hill<P: Pes>(
+     |    ^^^^^^^^^^^^^
+
+warning: function `evaluate_hill_once` is never used
+    --> src/kink_nufft.rs:1665:4
+     |
+1665 | fn evaluate_hill_once<P: Pes>(
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `lanczos_spectrum` is never used
+    --> src/kink_nufft.rs:1768:4
+     |
+1768 | fn lanczos_spectrum(
+     |    ^^^^^^^^^^^^^^^^
+
+warning: struct `KrylovBlock` is never constructed
+    --> src/kink_nufft.rs:1805:8
+     |
+1805 | struct KrylovBlock {
+     |        ^^^^^^^^^^^
+
+warning: function `direction_outside` is never used
+    --> src/kink_nufft.rs:1811:4
+     |
+1811 | fn direction_outside(locked: &[Vec<f64>], n: usize) -> Result<Vec<f64>, SiError> {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: function `krylov` is never used
+    --> src/kink_nufft.rs:1834:4
+     |
+1834 | fn krylov(
+     |    ^^^^^^
+
+warning: function `ritz` is never used
+    --> src/kink_nufft.rs:1941:4
+     |
+1941 | fn ritz(alpha: &[f64], beta: &[f64]) -> Result<Vec<f64>, SiError> {
+     |    ^^^^
+
+warning: function `dot` is never used
+    --> src/kink_nufft.rs:1954:4
+     |
+1954 | fn dot(a: &[f64], b: &[f64]) -> f64 {
+     |    ^^^
+
+warning: function `saxpy` is never used
+    --> src/kink_nufft.rs:1958:4
+     |
+1958 | fn saxpy(y: &mut [f64], a: f64, x: &[f64]) {
+     |    ^^^^^
+
+warning: struct `GaussianCurvature` is never constructed
+    --> src/kink_nufft.rs:2565:8
+     |
+2565 | struct GaussianCurvature;
+     |        ^^^^^^^^^^^^^^^^^
+
+warning: function `same_geometry` is never used
+    --> src/kink_nufft.rs:2692:4
+     |
+2692 | fn same_geometry(left: &[f64], right: &[f64], k_count: usize) -> bool {
+     |    ^^^^^^^^^^^^^
+
+warning: function `finite_slope` is never used
+    --> src/kink_nufft.rs:2705:4
+     |
+2705 | fn finite_slope(eigenvalues: &[f64], beta: f64, reported: f64) -> Result<f64, SiError> {
+     |    ^^^^^^^^^^^^
+
+warning: function `chebyshev_weights` is never used
+    --> src/kink_nufft.rs:2728:4
+     |
+2728 | fn chebyshev_weights(points: usize) -> Result<Vec<f64>, SiError> {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: function `product_bordered` is never used
+    --> src/galerkin.rs:1228:4
+     |
+1228 | fn product_bordered<P: Pes>(
+     |    ^^^^^^^^^^^^^^^^
+
+warning: struct `SoftScale` is never constructed
+    --> src/galerkin.rs:1268:8
+     |
+1268 | struct SoftScale {
+     |        ^^^^^^^^^
+
+warning: methods `apply` and `apply_bordered` are never used
+    --> src/galerkin.rs:1276:8
+     |
+1275 | impl SoftScale {
+     | -------------- methods in this implementation
+1276 |     fn apply(&self, z: &[f64]) -> Vec<f64> {
+     |        ^^^^^
+...
+1302 |     fn apply_bordered(&self, z: &[f64]) -> Vec<f64> {
+     |        ^^^^^^^^^^^^^^
+
+warning: function `soft_cosine_count` is never used
+    --> src/galerkin.rs:1310:4
+     |
+1310 | fn soft_cosine_count(
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: function `build_soft_scale` is never used
+    --> src/galerkin.rs:1347:4
+     |
+1347 | fn build_soft_scale<P: Pes>(
+     |    ^^^^^^^^^^^^^^^^
+
+warning: function `solve_bordered_with` is never used
+    --> src/galerkin.rs:1603:4
+     |
+1603 | fn solve_bordered_with<P: Pes>(
+     |    ^^^^^^^^^^^^^^^^^^^
+
+warning: function `bordered_negatives` is never used
+    --> src/galerkin.rs:1766:8
+     |
+1766 | pub fn bordered_negatives<P: Pes>(
+     |        ^^^^^^^^^^^^^^^^^^
+
+warning: function `continuation_seed_beta` is never used
+   --> src/orbit.rs:534:4
+    |
+534 | fn continuation_seed_beta<P: Pes>(
+    |    ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: fields `matrix` and `width` are never read
+  --> src/shooting.rs:41:9
+   |
+40 | pub struct JacobiMonodromy {
+   |            --------------- fields in this struct
+41 |     pub matrix: Vec<f64>,
+   |         ^^^^^^
+42 |     pub width: usize,
+   |         ^^^^^
+   |
+   = note: `JacobiMonodromy` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: function `scalar_transfer` is never used
+    --> src/shooting.rs:1286:4
+     |
+1286 | fn scalar_transfer(lambda: f64, y: f64, yp: f64, h: f64) -> (f64, f64) {
+     |    ^^^^^^^^^^^^^^^
+
+warning: `spectral-instanton` (lib test) generated 56 warnings
+    Finished `release` profile [optimized] target(s) in 25.67s
+     Running unittests src/lib.rs (<scratch>/bead-multigrid-replay/target-scratch/release/deps/spectral_instanton-b6ca96c058ec5aa0)
+
+running 1 test
+test cold::tests::review_prolong_equals_lift ... PROLONG theta 1.5707963267948966 sigma 9e-1 k 3->6 d 2 beta 1 maxdiff 1.110e-16 rel 2.239e-16 tailmax 3.701e-17
+PROLONG theta 1.5707963267948966 sigma 9e-1 k 3->6 d 2 beta 12 maxdiff 1.110e-16 rel 2.239e-16 tailmax 3.701e-17
+PROLONG theta 1.5707963267948966 sigma 9e-1 k 3->6 d 2 beta 4000 maxdiff 1.110e-16 rel 2.239e-16 tailmax 3.701e-17
+PROLONG theta 1.5707963267948966 sigma 9e-1 k 6->12 d 2 beta 1 maxdiff 1.665e-16 rel 3.359e-16 tailmax 5.551e-17
+PROLONG theta 1.5707963267948966 sigma 9e-1 k 6->12 d 2 beta 12 maxdiff 1.665e-16 rel 3.359e-16 tailmax 5.551e-17
+PROLONG theta 1.5707963267948966 sigma 9e-1 k 6->12 d 2 beta 4000 maxdiff 1.665e-16 rel 3.359e-16 tailmax 5.551e-17
+PROLONG theta 1.5707963267948966 sigma 9e-1 k 12->24 d 3 beta 1 maxdiff 1.110e-16 rel 2.239e-16 tailmax 6.336e-17
+PROLONG theta 1.5707963267948966 sigma 9e-1 k 12->24 d 3 beta 12 maxdiff 1.110e-16 rel 2.239e-16 tailmax 6.336e-17
+PROLONG theta 1.5707963267948966 sigma 9e-1 k 12->24 d 3 beta 4000 maxdiff 1.110e-16 rel 2.239e-16 tailmax 6.336e-17
+PROLONG theta 1.5707963267948966 sigma 9e-1 k 24->48 d 2 beta 1 maxdiff 1.388e-16 rel 2.799e-16 tailmax 9.599e-17
+PROLONG theta 1.5707963267948966 sigma 9e-1 k 24->48 d 2 beta 12 maxdiff 1.388e-16 rel 2.799e-16 tailmax 9.599e-17
+PROLONG theta 1.5707963267948966 sigma 9e-1 k 24->48 d 2 beta 4000 maxdiff 1.388e-16 rel 2.799e-16 tailmax 9.599e-17
+PROLONG theta 1.5707963267948966 sigma 9e-1 k 48->96 d 2 beta 1 maxdiff 1.171e-16 rel 2.362e-16 tailmax 1.031e-16
+PROLONG theta 1.5707963267948966 sigma 9e-1 k 48->96 d 2 beta 12 maxdiff 1.171e-16 rel 2.362e-16 tailmax 1.031e-16
+PROLONG theta 1.5707963267948966 sigma 9e-1 k 48->96 d 2 beta 4000 maxdiff 1.171e-16 rel 2.362e-16 tailmax 1.031e-16
+PROLONG theta 0.7 sigma 3e-2 k 3->6 d 2 beta 1 maxdiff 1.110e-16 rel 2.239e-16 tailmax 5.551e-17
+PROLONG theta 0.7 sigma 3e-2 k 3->6 d 2 beta 12 maxdiff 1.110e-16 rel 2.239e-16 tailmax 5.551e-17
+PROLONG theta 0.7 sigma 3e-2 k 3->6 d 2 beta 4000 maxdiff 1.110e-16 rel 2.239e-16 tailmax 5.551e-17
+PROLONG theta 0.7 sigma 3e-2 k 6->12 d 2 beta 1 maxdiff 1.110e-16 rel 2.239e-16 tailmax 5.563e-17
+PROLONG theta 0.7 sigma 3e-2 k 6->12 d 2 beta 12 maxdiff 1.110e-16 rel 2.239e-16 tailmax 5.563e-17
+PROLONG theta 0.7 sigma 3e-2 k 6->12 d 2 beta 4000 maxdiff 1.110e-16 rel 2.239e-16 tailmax 5.563e-17
+PROLONG theta 0.7 sigma 3e-2 k 12->24 d 3 beta 1 maxdiff 1.110e-16 rel 2.239e-16 tailmax 6.823e-17
+PROLONG theta 0.7 sigma 3e-2 k 12->24 d 3 beta 12 maxdiff 1.110e-16 rel 2.239e-16 tailmax 6.823e-17
+PROLONG theta 0.7 sigma 3e-2 k 12->24 d 3 beta 4000 maxdiff 1.110e-16 rel 2.239e-16 tailmax 6.823e-17
+PROLONG theta 0.7 sigma 3e-2 k 24->48 d 2 beta 1 maxdiff 1.180e-16 rel 2.379e-16 tailmax 8.674e-17
+PROLONG theta 0.7 sigma 3e-2 k 24->48 d 2 beta 12 maxdiff 1.180e-16 rel 2.379e-16 tailmax 8.674e-17
+PROLONG theta 0.7 sigma 3e-2 k 24->48 d 2 beta 4000 maxdiff 1.180e-16 rel 2.379e-16 tailmax 8.674e-17
+PROLONG theta 0.7 sigma 3e-2 k 48->96 d 2 beta 1 maxdiff 1.285e-16 rel 2.592e-16 tailmax 1.285e-16
+PROLONG theta 0.7 sigma 3e-2 k 48->96 d 2 beta 12 maxdiff 1.285e-16 rel 2.592e-16 tailmax 1.285e-16
+PROLONG theta 0.7 sigma 3e-2 k 48->96 d 2 beta 4000 maxdiff 1.285e-16 rel 2.592e-16 tailmax 1.285e-16
+PROLONG theta 2.9 sigma 1e-4 k 3->6 d 2 beta 1 maxdiff 3.748e-14 rel 7.559e-14 tailmax 3.748e-14
+PROLONG theta 2.9 sigma 1e-4 k 3->6 d 2 beta 12 maxdiff 3.748e-14 rel 7.559e-14 tailmax 3.748e-14
+PROLONG theta 2.9 sigma 1e-4 k 3->6 d 2 beta 4000 maxdiff 3.748e-14 rel 7.559e-14 tailmax 3.748e-14
+PROLONG theta 2.9 sigma 1e-4 k 6->12 d 2 beta 1 maxdiff 2.863e-14 rel 5.774e-14 tailmax 2.224e-14
+PROLONG theta 2.9 sigma 1e-4 k 6->12 d 2 beta 12 maxdiff 2.863e-14 rel 5.774e-14 tailmax 2.224e-14
+PROLONG theta 2.9 sigma 1e-4 k 6->12 d 2 beta 4000 maxdiff 2.863e-14 rel 5.774e-14 tailmax 2.224e-14
+PROLONG theta 2.9 sigma 1e-4 k 12->24 d 3 beta 1 maxdiff 1.496e-14 rel 3.017e-14 tailmax 1.346e-14
+PROLONG theta 2.9 sigma 1e-4 k 12->24 d 3 beta 12 maxdiff 1.496e-14 rel 3.017e-14 tailmax 1.346e-14
+PROLONG theta 2.9 sigma 1e-4 k 12->24 d 3 beta 4000 maxdiff 1.496e-14 rel 3.017e-14 tailmax 1.346e-14
+PROLONG theta 2.9 sigma 1e-4 k 24->48 d 2 beta 1 maxdiff 1.991e-14 rel 4.016e-14 tailmax 1.991e-14
+PROLONG theta 2.9 sigma 1e-4 k 24->48 d 2 beta 12 maxdiff 1.991e-14 rel 4.016e-14 tailmax 1.991e-14
+PROLONG theta 2.9 sigma 1e-4 k 24->48 d 2 beta 4000 maxdiff 1.991e-14 rel 4.016e-14 tailmax 1.991e-14
+PROLONG theta 2.9 sigma 1e-4 k 48->96 d 2 beta 1 maxdiff 1.858e-14 rel 3.746e-14 tailmax 1.740e-14
+PROLONG theta 2.9 sigma 1e-4 k 48->96 d 2 beta 12 maxdiff 1.858e-14 rel 3.746e-14 tailmax 1.740e-14
+PROLONG theta 2.9 sigma 1e-4 k 48->96 d 2 beta 4000 maxdiff 1.858e-14 rel 3.746e-14 tailmax 1.740e-14
+PROLONG theta 1.5707963267948966 sigma 8.660254037844387e-1 k 3->6 d 2 beta 1 maxdiff 1.110e-16 rel 2.239e-16 tailmax 3.701e-17
+PROLONG theta 1.5707963267948966 sigma 8.660254037844387e-1 k 3->6 d 2 beta 12 maxdiff 1.110e-16 rel 2.239e-16 tailmax 3.701e-17
+PROLONG theta 1.5707963267948966 sigma 8.660254037844387e-1 k 3->6 d 2 beta 4000 maxdiff 1.110e-16 rel 2.239e-16 tailmax 3.701e-17
+PROLONG theta 1.5707963267948966 sigma 8.660254037844387e-1 k 6->12 d 2 beta 1 maxdiff 1.110e-16 rel 2.239e-16 tailmax 3.701e-17
+PROLONG theta 1.5707963267948966 sigma 8.660254037844387e-1 k 6->12 d 2 beta 12 maxdiff 1.110e-16 rel 2.239e-16 tailmax 3.701e-17
+PROLONG theta 1.5707963267948966 sigma 8.660254037844387e-1 k 6->12 d 2 beta 4000 maxdiff 1.110e-16 rel 2.239e-16 tailmax 3.701e-17
+PROLONG theta 1.5707963267948966 sigma 8.660254037844387e-1 k 12->24 d 3 beta 1 maxdiff 1.110e-16 rel 2.239e-16 tailmax 4.048e-17
+PROLONG theta 1.5707963267948966 sigma 8.660254037844387e-1 k 12->24 d 3 beta 12 maxdiff 1.110e-16 rel 2.239e-16 tailmax 4.048e-17
+PROLONG theta 1.5707963267948966 sigma 8.660254037844387e-1 k 12->24 d 3 beta 4000 maxdiff 1.110e-16 rel 2.239e-16 tailmax 4.048e-17
+PROLONG theta 1.5707963267948966 sigma 8.660254037844387e-1 k 24->48 d 2 beta 1 maxdiff 1.249e-16 rel 2.519e-16 tailmax 8.789e-17
+PROLONG theta 1.5707963267948966 sigma 8.660254037844387e-1 k 24->48 d 2 beta 12 maxdiff 1.249e-16 rel 2.519e-16 tailmax 8.789e-17
+PROLONG theta 1.5707963267948966 sigma 8.660254037844387e-1 k 24->48 d 2 beta 4000 maxdiff 1.249e-16 rel 2.519e-16 tailmax 8.789e-17
+PROLONG theta 1.5707963267948966 sigma 8.660254037844387e-1 k 48->96 d 2 beta 1 maxdiff 1.249e-16 rel 2.519e-16 tailmax 1.184e-16
+PROLONG theta 1.5707963267948966 sigma 8.660254037844387e-1 k 48->96 d 2 beta 12 maxdiff 1.249e-16 rel 2.519e-16 tailmax 1.184e-16
+PROLONG theta 1.5707963267948966 sigma 8.660254037844387e-1 k 48->96 d 2 beta 4000 maxdiff 1.249e-16 rel 2.519e-16 tailmax 1.184e-16
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 293 filtered out; finished in 0.01s
+

@@ -1,0 +1,4 @@
+cbe T 150 cold ln_kappa 11.4502261868760 bar 5.296e-5 index_one 1 forces 2065 hvps 21458
+refused: pimc_refusal:rigid_generators_unprojected:generators=6
+cbe T 100 cold ln_kappa 28.5439037677403 bar 5.833e-5 index_one 1 forces 3947 hvps 51467
+refused: pimc_refusal:rigid_generators_unprojected:generators=6

@@ -1,0 +1,12 @@
+LAB proton_150 velocity eta 2e-6 best radius 25 at kappa -0.1; -4:147 -3:124 -2:99 -1:69 +0:25 +1:69 +2:99 +3:124 +4:147
+LAB proton_150 position eta 2e-6 best radius 25 at kappa +0.0; -4:- -3:- -2:- -1:- +0:25 +1:- +2:- +3:- +4:-
+LAB proton_100 velocity eta 2e-6 best radius 37 at kappa -0.2; -4:121 -3:100 -2:78 -1:53 +0:37 +1:53 +2:78 +3:100 +4:121
+LAB proton_100 position eta 2e-6 best radius 37 at kappa +0.0; -4:- -3:- -2:- -1:- +0:37 +1:- +2:- +3:- +4:-
+LAB proton_50 velocity eta 2e-6 best radius 75 at kappa -0.5; -4:110 -3:100 -2:90 -1:80 +0:75 +1:80 +2:90 +3:100 +4:110
+LAB proton_50 position eta 2e-6 best radius 75 at kappa +0.0; -4:- -3:- -2:- -1:- +0:75 +1:- +2:- +3:- +4:-
+LAB proton_20 velocity eta 2e-6 best radius 185 at kappa -0.6; -4:215 -3:205 -2:195 -1:187 +0:187 +1:187 +2:195 +3:205 +4:215
+LAB proton_20 position eta 2e-6 best radius 187 at kappa +0.0; -4:- -3:- -2:- -1:- +0:187 +1:- +2:- +3:- +4:-
+LAB cbe_150 velocity eta 2e-6 best radius 19 at kappa -0.2; -4:99 -3:79 -2:59 -1:38 +0:19 +1:38 +2:59 +3:79 +4:99
+LAB cbe_150 position eta 2e-6 best radius 19 at kappa +0.0; -4:- -3:- -2:- -1:- +0:19 +1:- +2:- +3:- +4:-
+LAB cbe_100 velocity eta 2e-6 best radius 33 at kappa -0.5; -4:99 -3:79 -2:59 -1:39 +0:33 +1:39 +2:59 +3:79 +4:99
+LAB cbe_100 position eta 2e-6 best radius 30 at kappa +0.0; -4:- -3:- -2:- -1:- +0:30 +1:- +2:- +3:- +4:-

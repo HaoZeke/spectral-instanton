@@ -1,0 +1,3 @@
+proton T 150 v0 1 leading 1114.3970944337 refused: pimc_refusal:negative_mode_uncertified:modes=1
+proton T 100 v0 1 leading 2150.6218435737 refused: pimc_refusal:negative_mode_uncertified:modes=1
+proton T 50 v0 1 leading 5274.9484167923 refused: pimc_refusal:negative_mode_uncertified:modes=1

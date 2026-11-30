@@ -1,0 +1,64 @@
+cargo-mutants 27.1.0 on the head of this series (develop 4d858813 + the one-line workflow.rs overlay,
+which is not in the series), release profile, serial, OpenBLAS:
+  cargo mutants --in-place --features gpridge -f src/gp_local.rs -F TrueView -F validation_pass \
+      --cargo-arg=--release --timeout 20 -- --lib gp_local -- --test-threads=1
+  cargo mutants --in-place --features gpridge -f src/cold.rs -F cold_ln_kappa_from_orbit \
+      --cargo-arg=--release --timeout 120 -- --lib a_converged_orbit -- --test-threads=1
+Scope: every mutant cargo-mutants generates in TrueView (charge, latch, evaluate, directional,
+has_directional_second_derivative, set_phase), in validation_pass, and in cold_ln_kappa_from_orbit.
+Result: 45 mutants: 37 caught, 2 timeout, 0 missed, 6 unviable.
+The two timeouts are mutants that remove the call budget (charge -> (), += -> *=), so the
+budget tests loop forever; the time limit stops them, no assertion does.  Counting them as
+detected is the same call as for V18 and V19 in mutants-1..3.
+The four mutants the previous gate named as surviving are caught here:
+  gp_local.rs:592:13 and 593:13  replace || with && (non-finite detection in TrueView::evaluate)
+  gp_local.rs:632:9              has_directional_second_derivative -> true
+  gp_local.rs:1183:25            match guard payload.is::<BudgetStop>() -> true
+The only mutant of cold_ln_kappa_from_orbit that cargo-mutants makes is unviable; the hand-written
+mutants for it are in mutants-5-cold-hand.txt.
+
+timeout (test hangs, killed by the 20 s limit)   src/gp_local.rs:564:9: replace TrueView<'a, O>::charge with ()
+caught                                           src/gp_local.rs:564:20: replace += with -= in TrueView<'a, O>::charge
+timeout (test hangs, killed by the 20 s limit)   src/gp_local.rs:564:20: replace += with *= in TrueView<'a, O>::charge
+caught                                           src/gp_local.rs:565:23: replace > with == in TrueView<'a, O>::charge
+caught                                           src/gp_local.rs:565:23: replace > with < in TrueView<'a, O>::charge
+caught                                           src/gp_local.rs:565:23: replace > with >= in TrueView<'a, O>::charge
+caught                                           src/gp_local.rs:571:9: replace TrueView<'a, O>::latch with ()
+unviable (does not compile)                      src/gp_local.rs:581:9: replace <impl Pes for TrueView<'_, O>>::evaluate -> PesDeriv with Default::default()
+caught                                           src/gp_local.rs:584:31: replace += with -= in <impl Pes for TrueView<'_, O>>::evaluate
+unviable (does not compile)                      src/gp_local.rs:584:31: replace += with *= in <impl Pes for TrueView<'_, O>>::evaluate
+caught                                           src/gp_local.rs:585:18: replace >= with < in <impl Pes for TrueView<'_, O>>::evaluate
+caught                                           src/gp_local.rs:586:25: replace += with -= in <impl Pes for TrueView<'_, O>>::evaluate
+caught                                           src/gp_local.rs:586:25: replace += with *= in <impl Pes for TrueView<'_, O>>::evaluate
+caught                                           src/gp_local.rs:588:18: replace >= with < in <impl Pes for TrueView<'_, O>>::evaluate
+caught                                           src/gp_local.rs:589:27: replace += with -= in <impl Pes for TrueView<'_, O>>::evaluate
+caught                                           src/gp_local.rs:589:27: replace += with *= in <impl Pes for TrueView<'_, O>>::evaluate
+caught                                           src/gp_local.rs:593:13: replace || with && in <impl Pes for TrueView<'_, O>>::evaluate
+caught                                           src/gp_local.rs:592:13: replace || with && in <impl Pes for TrueView<'_, O>>::evaluate
+caught                                           src/gp_local.rs:591:45: delete ! in <impl Pes for TrueView<'_, O>>::evaluate
+caught                                           src/gp_local.rs:592:54: delete ! in <impl Pes for TrueView<'_, O>>::evaluate
+caught                                           src/gp_local.rs:593:53: delete ! in <impl Pes for TrueView<'_, O>>::evaluate
+caught                                           src/gp_local.rs:596:46: replace && with || in <impl Pes for TrueView<'_, O>>::evaluate
+caught                                           src/gp_local.rs:596:30: replace == with != in <impl Pes for TrueView<'_, O>>::evaluate
+caught                                           src/gp_local.rs:596:55: replace >= with < in <impl Pes for TrueView<'_, O>>::evaluate
+unviable (does not compile)                      src/gp_local.rs:619:9: replace <impl Pes for TrueView<'_, O>>::directional -> Result<DirectionalProduct, SiError> with Ok(Default::default())
+caught                                           src/gp_local.rs:622:31: replace += with -= in <impl Pes for TrueView<'_, O>>::directional
+unviable (does not compile)                      src/gp_local.rs:622:31: replace += with *= in <impl Pes for TrueView<'_, O>>::directional
+caught                                           src/gp_local.rs:624:23: replace += with -= in <impl Pes for TrueView<'_, O>>::directional
+caught                                           src/gp_local.rs:624:23: replace += with *= in <impl Pes for TrueView<'_, O>>::directional
+caught                                           src/gp_local.rs:625:41: delete ! in <impl Pes for TrueView<'_, O>>::directional
+caught                                           src/gp_local.rs:632:9: replace <impl Pes for TrueView<'_, O>>::has_directional_second_derivative -> bool with true
+caught                                           src/gp_local.rs:632:9: replace <impl Pes for TrueView<'_, O>>::has_directional_second_derivative -> bool with false
+caught                                           src/gp_local.rs:636:9: replace <impl Pes for TrueView<'_, O>>::set_phase with ()
+unviable (does not compile)                      src/gp_local.rs:1179:5: replace validation_pass -> Result<LocalGpValidation, SiError> with Ok(Default::default())
+caught                                           src/gp_local.rs:1183:25: replace match guard payload.is::<BudgetStop>() with true in validation_pass
+caught                                           src/gp_local.rs:1183:25: replace match guard payload.is::<BudgetStop>() with false in validation_pass
+caught                                           src/gp_local.rs:1200:22: replace match guard value.is_finite() with true in validation_pass
+caught                                           src/gp_local.rs:1200:22: replace match guard value.is_finite() with false in validation_pass
+caught                                           src/gp_local.rs:1217:36: replace - with + in validation_pass
+caught                                           src/gp_local.rs:1217:36: replace - with / in validation_pass
+caught                                           src/gp_local.rs:1218:40: replace <= with > in validation_pass
+caught                                           src/gp_local.rs:1220:8: delete ! in validation_pass
+caught                                           src/gp_local.rs:1225:40: replace - with + in validation_pass
+caught                                           src/gp_local.rs:1225:40: replace - with / in validation_pass
+unviable (does not compile)                      src/cold.rs:2550:5: replace cold_ln_kappa_from_orbit -> Result<ColdRate, SiError> with Ok(Default::default())

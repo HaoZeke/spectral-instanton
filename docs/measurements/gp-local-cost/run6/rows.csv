@@ -1,0 +1,67 @@
+run,blas,row,system,T_K,curvature,variant,n,settled,exit_status,ln_kappa,ln_kappa_gap_to_direct,loop_forces,validation_forces,total_forces,loop_hvps,validation_hvps,total_hvps,validation_passes,rounds,wall_s_mean,wall_s_sd,outcome
+run6,netlib,direct-hch4-100,hch4,100,-,direct engine,6,6/6,0,28.543903768,,3947,,3947,45065,,45065,,,6.308,0.038,direct engine
+run6,netlib,direct-hch4-150,hch4,150,-,direct engine,6,6/6,0,11.450226187,,2065,,2065,20086,,20086,,,2.045,0.006,direct engine
+run6,netlib,direct-hch4-300,hch4,300,-,direct engine,6,6/6,0,2.273406304,,827,,827,5997,,5997,,,0.533,0.002,direct engine
+run6,netlib,direct-proton-150,proton,150,-,direct engine,6,6/6,0,1114.397094434,,2122,,2122,8263,,8263,,,0.014,0.000,direct engine
+run6,netlib,direct-proton-50,proton,50,-,direct engine,6,6/6,0,5274.948416792,,5847,,5847,48305,,48305,,,0.477,0.001,direct engine
+run6,netlib,hch4-100-Acons,hch4,100,true,(A) conservative,1,0/1,124,,,,,,,,,,,,,no result (exit 124)
+run6,netlib,hch4-100-Aes,hch4,100,true,(A) energy-scale,1,0/1,1,,,157,0,157,256952,0,256952,0.0,12,1672.817,0.000,"not settled within its rounds, no rate"
+run6,netlib,hch4-150-Acons,hch4,150,true,(A) conservative,1,0/1,1,,,208,0,208,364717,0,364717,0.0,12,2446.502,0.000,"not settled within its rounds, no rate"
+run6,netlib,hch4-150-Aes,hch4,150,true,(A) energy-scale,1,0/1,1,,,117,0,117,234443,0,234443,0.0,12,265.622,0.000,"not settled within its rounds, no rate"
+run6,netlib,hch4-300-Acons,hch4,300,final-true,(A) conservative,6,6/6,0,2.273406562,2.583e-07,100,124,224,5997,4561,10558,1.0,6,452.275,8.162,converged
+run6,netlib,hch4-300-Aes,hch4,300,final-true,(A) energy-scale,6,6/6,0,2.273406623,3.198e-07,83,248,331,18316,9722,28038,2.0,7,108.430,1.545,converged
+run6,netlib,hch4-300-old,hch4,300,final-true,"old: conservative, no validation (08570ec4)",6,6/6,0,2.273407901,1.597e-06,100,,100,5997,,5997,,6,452.124,14.722,converged
+run6,netlib,hch4-300-r6,hch4,300,final-true,"r6: energy-scale, no validation (975bc3b2)",6,6/6,0,2.273218822,1.875e-04,83,,83,6322,,6322,,5,88.290,2.577,converged
+run6,netlib,proton-150-Acons,proton,150,true,(A) conservative,6,0/6,1,,,151,0,151,112364,0,112364,0.0,12,15.990,0.084,"not settled within its rounds, no rate"
+run6,netlib,proton-150-Aes,proton,150,true,(A) energy-scale,6,0/6,1,,,139,0,139,186828,0,186828,0.0,12,8.268,0.146,"not settled within its rounds, no rate"
+run6,netlib,proton-150-old,proton,150,true,"old: conservative, no validation (08570ec4)",6,0/6,1,,,151,,151,112364,,112364,,12,16.090,0.170,"not settled within its rounds, no rate"
+run6,netlib,proton-150-r6,proton,150,true,"r6: energy-scale, no validation (975bc3b2)",6,0/6,1,,,139,,139,186828,,186828,,12,8.242,0.071,"not settled within its rounds, no rate"
+run6,netlib,proton-50-Acons,proton,50,true,(A) conservative,6,0/6,1,,,155,0,155,239460,0,239460,0.0,12,13.231,0.129,"not settled within its rounds, no rate"
+run6,netlib,proton-50-Aes,proton,50,true,(A) energy-scale,6,0/6,1,,,145,0,145,352254,0,352254,0.0,12,7.015,0.031,"not settled within its rounds, no rate"
+run6,netlib,proton-50-old,proton,50,true,"old: conservative, no validation (08570ec4)",6,0/6,1,,,155,,155,239460,,239460,,12,13.238,0.119,"not settled within its rounds, no rate"
+run6,netlib,proton-50-r6,proton,50,true,"r6: energy-scale, no validation (975bc3b2)",6,0/6,1,,,145,,145,352254,,352254,,12,7.029,0.031,"not settled within its rounds, no rate"
+run6,netlib,protonft-150-Acons,proton,150,final-true,(A) conservative,6,0/6,2,,,158,0,158,,0,,0.0,,54.578,0.363,refused: budget_exhausted:surrogate calls in one round:spent=200001:limit=200000
+run6,netlib,protonft-150-Aes,proton,150,final-true,(A) energy-scale,6,0/6,2,,,128,0,128,,0,,0.0,,16.484,0.062,refused: budget_exhausted:surrogate calls in one round:spent=200001:limit=200000
+run6,netlib,protonft-150-old,proton,150,final-true,"old: conservative, no validation (08570ec4)",6,0/6,2,,,,,,,,,,,,,refused: budget_exhausted:surrogate calls in one round:spent=200001:limit=200000
+run6,netlib,protonft-150-r6,proton,150,final-true,"r6: energy-scale, no validation (975bc3b2)",6,0/6,2,,,,,,,,,,,,,refused: budget_exhausted:surrogate calls in one round:spent=200001:limit=200000
+run6,netlib,protonft-50-Acons,proton,50,final-true,(A) conservative,6,0/6,2,,,121,0,121,,0,,0.0,,8.714,0.045,refused: budget_exhausted:surrogate calls in one round:spent=200001:limit=200000
+run6,netlib,protonft-50-Aes,proton,50,final-true,(A) energy-scale,6,0/6,2,,,121,0,121,,0,,0.0,,8.695,0.010,refused: budget_exhausted:surrogate calls in one round:spent=200001:limit=200000
+run6,netlib,protonft-50-old,proton,50,final-true,"old: conservative, no validation (08570ec4)",6,0/6,2,,,,,,,,,,,,,refused: budget_exhausted:surrogate calls in one round:spent=200001:limit=200000
+run6,netlib,protonft-50-r6,proton,50,final-true,"r6: energy-scale, no validation (975bc3b2)",6,0/6,2,,,,,,,,,,,,,refused: budget_exhausted:surrogate calls in one round:spent=200001:limit=200000
+run6,openblas,direct-hch4-100,hch4,100,-,direct engine,6,6/6,0,28.543903768,,3947,,3947,45065,,45065,,,4.830,0.015,direct engine
+run6,openblas,direct-hch4-150,hch4,150,-,direct engine,6,6/6,0,11.450226187,,2065,,2065,20086,,20086,,,1.835,0.002,direct engine
+run6,openblas,direct-hch4-300,hch4,300,-,direct engine,6,6/6,0,2.273406304,,827,,827,5997,,5997,,,0.529,0.001,direct engine
+run6,openblas,direct-proton-150,proton,150,-,direct engine,6,6/6,0,1114.397094434,,2122,,2122,8263,,8263,,,0.013,0.000,direct engine
+run6,openblas,direct-proton-50,proton,50,-,direct engine,6,6/6,0,5274.948416798,,5847,,5847,48305,,48305,,,0.444,0.001,direct engine
+run6,openblas,hch4-100-Acons,hch4,100,true,(A) conservative,1,0/1,1,,,240,0,240,309190,0,309190,0.0,12,1606.843,0.000,"not settled within its rounds, no rate"
+run6,openblas,hch4-100-Aes,hch4,100,true,(A) energy-scale,1,0/1,2,,,90,0,90,,0,,0.0,,15.871,0.000,refused: the chirp width 0.000000e0 must produce a finite positive map span
+run6,openblas,hch4-100-old,hch4,100,true,"old: conservative, no validation (08570ec4)",1,0/1,1,,,240,,240,309190,,309190,,12,1602.203,0.000,"not settled within its rounds, no rate"
+run6,openblas,hch4-100-r6,hch4,100,true,"r6: energy-scale, no validation (975bc3b2)",1,0/1,2,,,,,,,,,,,,,refused: the chirp width 0.000000e0 must produce a finite positive map span
+run6,openblas,hch4-150-Acons,hch4,150,true,(A) conservative,1,0/1,1,,,134,0,134,163312,0,163312,0.0,12,1103.262,0.000,"not settled within its rounds, no rate"
+run6,openblas,hch4-150-Aes,hch4,150,true,(A) energy-scale,1,0/1,1,,,133,0,133,192556,0,192556,0.0,12,623.476,0.000,"not settled within its rounds, no rate"
+run6,openblas,hch4-150-old,hch4,150,true,"old: conservative, no validation (08570ec4)",1,0/1,1,,,134,,134,163312,,163312,,12,1103.568,0.000,"not settled within its rounds, no rate"
+run6,openblas,hch4-150-r6,hch4,150,true,"r6: energy-scale, no validation (975bc3b2)",1,0/1,1,,,133,,133,192556,,192556,,12,636.444,0.000,"not settled within its rounds, no rate"
+run6,openblas,hch4-300-Acons,hch4,300,final-true,(A) conservative,6,6/6,0,2.273406572,2.688e-07,103,124,227,5997,4611,10608,1.0,6,286.065,4.661,converged
+run6,openblas,hch4-300-Aes,hch4,300,final-true,(A) energy-scale,6,6/6,0,2.273406635,3.311e-07,85,368,453,19981,10798,30779,2.0,7,113.939,1.205,converged
+run6,openblas,hch4-300-old,hch4,300,final-true,"old: conservative, no validation (08570ec4)",6,6/6,0,2.273407538,1.235e-06,103,,103,5997,,5997,,6,285.087,4.463,converged
+run6,openblas,hch4-300-r6,hch4,300,final-true,"r6: energy-scale, no validation (975bc3b2)",6,6/6,0,2.273724084,3.178e-04,85,,85,7987,,7987,,5,102.359,2.854,converged
+run6,openblas,hchft-100-Acons,hch4,100,final-true,(A) conservative,1,0/1,1,,,266,0,266,0,0,0,0.0,14,1499.794,0.000,"not settled within its rounds, no rate"
+run6,openblas,hchft-100-Aes,hch4,100,final-true,(A) energy-scale,1,0/1,1,,,112,0,112,0,0,0,0.0,14,772.752,0.000,"not settled within its rounds, no rate"
+run6,openblas,hchft-150-Acons,hch4,150,final-true,(A) conservative,1,0/1,1,,,165,0,165,0,0,0,0.0,14,461.386,0.000,"not settled within its rounds, no rate"
+run6,openblas,hchft-150-Aes,hch4,150,final-true,(A) energy-scale,1,0/1,1,,,107,0,107,0,0,0,0.0,14,131.359,0.000,"not settled within its rounds, no rate"
+run6,openblas,proton-150-Acons,proton,150,true,(A) conservative,6,0/6,1,,,151,0,151,113916,0,113916,0.0,12,3.611,0.022,"not settled within its rounds, no rate"
+run6,openblas,proton-150-Aes,proton,150,true,(A) energy-scale,6,0/6,1,,,139,0,139,128115,0,128115,0.0,12,1.986,0.017,"not settled within its rounds, no rate"
+run6,openblas,proton-150-old,proton,150,true,"old: conservative, no validation (08570ec4)",6,0/6,1,,,151,,151,113916,,113916,,12,3.568,0.023,"not settled within its rounds, no rate"
+run6,openblas,proton-150-r6,proton,150,true,"r6: energy-scale, no validation (975bc3b2)",6,0/6,1,,,139,,139,128115,,128115,,12,1.983,0.016,"not settled within its rounds, no rate"
+run6,openblas,proton-50-Acons,proton,50,true,(A) conservative,6,0/6,1,,,154,0,154,162606,0,162606,0.0,12,2.805,0.023,"not settled within its rounds, no rate"
+run6,openblas,proton-50-Aes,proton,50,true,(A) energy-scale,6,0/6,1,,,150,0,150,229829,0,229829,0.0,12,2.586,0.007,"not settled within its rounds, no rate"
+run6,openblas,proton-50-old,proton,50,true,"old: conservative, no validation (08570ec4)",6,0/6,1,,,154,,154,162606,,162606,,12,2.806,0.020,"not settled within its rounds, no rate"
+run6,openblas,proton-50-r6,proton,50,true,"r6: energy-scale, no validation (975bc3b2)",6,0/6,1,,,150,,150,229829,,229829,,12,2.576,0.019,"not settled within its rounds, no rate"
+run6,openblas,protonft-150-Acons,proton,150,final-true,(A) conservative,6,0/6,2,,,143,0,143,,0,,0.0,,13.815,0.080,refused: budget_exhausted:surrogate calls in one round:spent=200001:limit=200000
+run6,openblas,protonft-150-Aes,proton,150,final-true,(A) energy-scale,6,0/6,2,,,128,0,128,,0,,0.0,,11.005,0.015,refused: budget_exhausted:surrogate calls in one round:spent=200001:limit=200000
+run6,openblas,protonft-150-old,proton,150,final-true,"old: conservative, no validation (08570ec4)",6,0/6,2,,,,,,,,,,,,,refused: budget_exhausted:surrogate calls in one round:spent=200001:limit=200000
+run6,openblas,protonft-150-r6,proton,150,final-true,"r6: energy-scale, no validation (975bc3b2)",6,0/6,2,,,,,,,,,,,,,refused: budget_exhausted:surrogate calls in one round:spent=200001:limit=200000
+run6,openblas,protonft-50-Acons,proton,50,final-true,(A) conservative,6,0/6,2,,,121,0,121,,0,,0.0,,8.537,0.030,refused: budget_exhausted:surrogate calls in one round:spent=200001:limit=200000
+run6,openblas,protonft-50-Aes,proton,50,final-true,(A) energy-scale,6,0/6,2,,,121,0,121,,0,,0.0,,8.533,0.007,refused: budget_exhausted:surrogate calls in one round:spent=200001:limit=200000
+run6,openblas,protonft-50-old,proton,50,final-true,"old: conservative, no validation (08570ec4)",6,0/6,2,,,,,,,,,,,,,refused: budget_exhausted:surrogate calls in one round:spent=200001:limit=200000
+run6,openblas,protonft-50-r6,proton,50,final-true,"r6: energy-scale, no validation (975bc3b2)",6,0/6,2,,,,,,,,,,,,,refused: budget_exhausted:surrogate calls in one round:spent=200001:limit=200000

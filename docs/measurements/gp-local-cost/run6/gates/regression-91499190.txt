@@ -1,0 +1,16 @@
+running 1 test
+test gp_local::tests::a_rate_off_by_more_than_the_bar_is_not_reported_converged ... [hssvd] cond(Psi)=1.000000 rank=8/0 nobs=28
+FAILED
+failures:
+---- gp_local::tests::a_rate_off_by_more_than_the_bar_is_not_reported_converged stdout ----
+  sweep 1: 3 uncertain runs, 3 new rows, 7 observations, fit 0.0 s so far
+round 1: surrogate 1 evaluate calls (7 points), 0 products, 0.0 s in the surrogate, 0.0 s total; ln kappa Some(1.000318), 7 nodes, max sigma 1.7519227665062967e1, acquired 3, floor false, refusal None
+round 2: surrogate 1 evaluate calls (7 points), 0 products, 0.0 s in the surrogate, 0.0 s total; ln kappa Some(1.000318), 7 nodes, max sigma 9.367290394559231e-5, acquired 0, floor false, refusal None
+thread 'gp_local::tests::a_rate_off_by_more_than_the_bar_is_not_reported_converged' panicked at src/gp_local.rs:1479:17:
+converged with ln kappa 1.000318, 3.1800000000004047e-4 from the true 1, for a bar of 1e-4
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    gp_local::tests::a_rate_off_by_more_than_the_bar_is_not_reported_converged
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 424 filtered out; finished in 0.01s
+error: test failed, to rerun pass `--lib`
+TEST_STATUS=101

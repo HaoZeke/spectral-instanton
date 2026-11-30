@@ -1,0 +1,144 @@
+# Cold-ladder checkpoint
+
+Two writers share the SICD magic and the checkpoint refusals.
+
+`write_cold_ladder_checkpoint` replaces one file with the finite rates already
+in hand. `read_cold_ladder_checkpoint` returns that prefix. It does not solve
+a missing station, and a refused station is not sealed.
+
+`cold_ladder_checkpoint` solves an ordered list of inverse temperatures and
+replaces one file after every station. `cold_ladder_resume` reads that file,
+returns every stored station, and solves only the stations that are missing.
+A refused station is stored as that error. It does not stop the ladder, and
+the next recycled or tangent station starts without a seed.
+
+## Prefix file
+
+The path is checked before the replacement. A directory, an empty path, or a
+missing parent is a value error and writes nothing. The replacement is a new
+sibling opened with `O_EXCL`. A failed write removes that sibling. The named
+path appears only after the bytes are in place.
+
+### SICD version 2
+
+The file is little-endian.
+
+| bytes | field |
+| --- | --- |
+| 4 | magic `SICD` |
+| 4 | version, `u32`, value 2 |
+| 4 | ISO-HDLC CRC-32 of the version bytes followed by the payload |
+| rest | payload |
+
+A short file is truncated. A wrong magic, a version other than 2, and a
+checksum that does not cover the version word and the payload are refused.
+Flipping the version word without rebuilding the checksum is a checksum
+error. The check value of the ASCII string `123456789` is `0xCBF43926`, a
+regression pin of that CRC, not a rate referee.
+
+The payload records the model digest, the masses, the saddle, the saddle
+energy, the molecule and periodic flags, the cold options (including the
+Jacobi-flow flag), the route, every beta, and one row per stored station.
+A stored rate includes the index products and the optional Jacobi flow.
+A row tag of 0 is a finite rate. Any other row tag is refused. A rate that
+carries a Dirichlet-to-Neumann record is refused and the named file is left
+in place. Version 1 is a different payload and is refused.
+
+A non-finite caller temperature, mass, saddle, or saddle energy is
+`SiError::NonFinite`. A non-finite stored rate is
+`NumericRefusal::NonFiniteStoredRate`. A different digest is
+`CheckpointRefusal::Model`. A different mass, saddle, energy, frame flag, or
+option value, compared bit for bit, is `CheckpointRefusal::System`. A
+different route or temperature list is a value error. A declared vector,
+byte string, Newton trace, or row count is multiplied by its stride and
+compared with the unread bytes before any buffer is reserved. That failure
+is `CheckpointRefusal::Corrupt`. The count is not passed to
+`Vec::with_capacity`.
+
+The stored `bar` is the value that was written. This file does not recompute
+it and does not certify `ln kappa`.
+
+## Ladder resume
+
+`ColdOptions` applies on every route. `certify.strict` selects the orbit
+tolerance, and `grid_map` selects the chirp refit used by a tangent step.
+A recycled rung keeps the chirp map stored on its seed. The default map
+is the kinetic-moment fit.
+
+The path is checked before the first station. A directory, a missing parent,
+or a snapshot step past the last station is a value error and writes nothing.
+A refused tangent ladder still writes a snapshot of an earlier station, as
+the prefix of refused rows through that station.
+The replacement file is a new sibling opened with `O_EXCL`. A failed write
+removes that sibling. The named path appears only after the bytes are in
+place.
+
+### SICD versions 3 through 9
+
+The file is little-endian.
+
+| bytes | field |
+| --- | --- |
+| 4 | magic `SICD` |
+| 4 | version, `u32`. Version 9 is written. Versions 3, 4, 5, 6, 7, and 8 are still read. |
+| 4 | CRC-32 of the version bytes followed by the payload |
+| rest | payload |
+
+A short file is truncated. A wrong magic, a version other than 3, 4, 5, 6, 7, 8, or 9,
+and a checksum that does not cover the version word and the payload are
+refused. A count of Schur values, Newton iterates, stored vectors, prediction
+points, or station rows is multiplied by its element size with `checked_mul`
+before the reader allocates. A product that overflows or does not fit in the
+remaining bytes is `SiError::Checkpoint(CheckpointRefusal::Corrupt)`.
+Flipping the version word without rebuilding the checksum is a checksum
+error.
+
+The payload records the model digest, the masses, the saddle, the saddle energy `e_ts`, the molecule
+flag, and, in version 7, the periodic flag. Versions 3 through 6 have no
+periodic flag and resume a free system. The payload then records the cold
+options, the route, every beta, one row per solved station, and the error rows. Version 6
+stores the fluctuation route after the determinant. Version 5 stores the
+fluctuation determinant after the strict flag and resumes on shooting.
+Versions 3 and 4 have no determinant byte and resume on the uniform Stormer
+determinant. Version 7 stores the Fairgrieve-Jepson estimator flag after the
+fluctuation byte, then the principal-axis flag, then the slope-rung flag.
+Versions 3 through 6 have none of those bytes and resume with them off. Version 8
+stores the curvature tag after the slope-rung flag. Versions 3 through 7 resume
+on the surface curvature. A row tag of 0 is a rate. The rate's Newton trace grows in version 7 by the
+coefficient step norms, the Krylov solver tag, and the Krylov residual.
+Versions 3 through 6 leave those fields unset. The rate then stores a flag and,
+when set, the Dirichlet-to-Neumann record (`raw`, the estimate, the degree and
+gauge numbers, the inertia counts, and the two Schur spectra). Version 7
+continues with the Hessian condition, the kink Schur complement, and the three
+optional sector-conditioning values. Versions 3 through 6 read those as `0.0`
+and `None`. Version 8 then stores the index product count, the optional index
+margin, the spectrum bar, and the carried fallback. Versions 3 through 7 leave
+those unset. Version 9 stores the Jacobi-flow gate in bit 1 of the certify
+byte (bit 0 remains the strict flag; any other bit is refused) and, after the
+carried fallback, the projected index products, the optional flow index, and
+the optional flow products. Versions 3 through 8 resume with that gate off and
+those fields unset. An acc1x refusal is error tag 51. An ambiguous crossing,
+an instanton Morse certificate, a Morse drift, and an index disagreement are
+error tags 52, 53, 54, and 55. A shape refusal, a Cholesky refusal, a
+preconditioner refusal, and a Krylov refusal are error tags 56, 57, 58, and
+59. A non-monotonic instanton rate, an unsettled curvature, a DFT socket
+timeout, a DFT response past its limit, a reactant rigid-mode count, and an
+inconsistent transition-state product are error tags 60, 61, 62, 63, 64, and
+65. A coincident free geometry and a frame mismatch are error tags 66 and
+67. A grid ceiling is error tag 68. A prefactor refusal is error tag 69. A cosine gate, a kink tail, a cosine limit, and an unstable reactant are error tags 70, 71, 72, and 73. An inconsistent curvature, a curvature budget, and an unpriced column roundoff are error tags 74, 75, and 76. An uncertified sector column is sector tag 3. Version 3 tag 7 is a runtime string. Index tag 7 stores the expected and found
+counts and, in version 9, the optional flow, projected products, and flow
+products; older files read those three as unset. A row tag of
+1 is an error. Golden-rule refusals are error tag 13; a vanishing coupling
+is golden tag 15. Zero-mode, singular-determinant, and non-finite refusals
+are error tags 36, 37, and 38. Sector, unresolved-kink-sign, and conditioning
+SVD refusals are error tags 39, 40, and 41. The perturbatively corrected
+ring-polymer instanton refusal is error tag 42. Rigid-rank, rotational-rank,
+non-finite inertia, and an unrepresentable inertia floor are error tags 43,
+44, 45, and 46. The two-loop refusal and the finite-difference jet refusal
+are error tags 47 and 48. An unresolved spectrum is error tag 49. An asymmetric operator is error tag 50. Grid-map tag 2 is the nearest-pole width.
+Coupled tag 2 is retired with the certified
+Morse refusal and does not read back.
+
+Resume refuses a different digest, system, option pair, or route. A file
+left by a crash contains the stations whose replacement finished. The next
+resume continues from that prefix.

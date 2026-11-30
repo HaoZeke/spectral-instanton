@@ -1,0 +1,19 @@
+Hand-written mutants of cold_ln_kappa_from_orbit (cold.rs), because cargo-mutants makes only one
+(Ok(Default::default()), which does not compile).  Each replaces one argument of the
+correct_seeded_rate call or the whole body, and was run against the test
+a_converged_orbit_corrected_on_the_same_surface_gives_its_rate_for_less_work
+(cargo test --release --locked --features gpridge --lib a_converged_orbit_corrected), on the head
+of this series with the workflow.rs overlay:
+
+  K1 seed beta scaled by 1.2                         KILLED
+  K2 strict tolerance (false -> true)                KILLED
+  K3 target beta scaled by 1.1                       KILLED
+  K4 coefficients truncated by one                   KILLED
+  K5 k_count + 1                                     KILLED
+  K6 zero coefficients (a seed from the saddle)      KILLED
+  K7 body returns a refusal                          KILLED
+
+K1 survived the test as it stood in the previous kit (it required only seeded forces < direct
+forces): a seed taken at 1.2 beta gives the same rate within 1.04e-7 and costs 775 forces, against 387
+for the correct seed and 2122 for the continuation.  The test now requires 4 * seeded forces < direct
+forces, which K1 fails (3100 against 2122) and the correct seed passes (1548 against 2122).

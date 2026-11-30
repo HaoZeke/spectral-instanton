@@ -1,0 +1,10 @@
+system	surface	T_K	T_over_Tc	cosine_radius	best_linear_radius	best_linear_kappa	linear_plateau_energy_best_abs_kappa	arcsinh_radius	best_arcsinh_lct_radius	best_arcsinh_lct_kappa	arcsinh_plateau_energy_best_abs_kappa	hg_raw_best_K	hg_centered_K	hg_like_for_like_count	hg_parity_applies
+malonaldehyde	GFN2-xTB	250	0.8881	4	4	0.0	0.0	5	5	0.0	0.0	49	49	25	yes
+malonaldehyde	GFN2-xTB	200	0.7105	6	6	0.0	0.0	7	7	0.0	0.0	53	53	27	yes
+malonaldehyde	GFN2-xTB	150	0.5329	9	9	0.0	0.0	8	8	0.0	0.0	46	46	23	yes
+malonaldehyde	GFN2-xTB	100	0.3553	13	13	0.0	0.0	10	10	0.0	0.0	42	42	21	yes
+H+CH4	CBE analytic model	300	0.8805	6	6	0.0	0.0	6	6	0.0	0.0	54	57	54	no
+H+CH4	CBE analytic model	150	0.4403	19	19	0.0	0.1	17	17	0.0	0.0	129	149	129	no
+H+CH4	CBE analytic model	100	0.2935	33	33	0.0	0.1	26	26	0.0	0.1	147	173	147	no
+H+H2	LSTH	310.295696	0.9000	7	7	0.0	0.0	7	7	0.0	0.0	57	57	29	yes
+H+H2	LSTH	258.579747	0.7500	9	9	0.0	0.0	9	9	0.0	0.0	69	69	35	yes

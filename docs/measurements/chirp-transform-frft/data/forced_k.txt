@@ -1,0 +1,36 @@
+LAB cbe_100 default k 96 forces 3947 orbit_hvps 33407 newton 34 rungs 7 ln Some(28.54396912858011)
+LAB cbe_100 chirp K=48: forces 5328 orbit_hvps 33756 hvps Some(50088) newton 27 rungs 7 dln Some(1.0411758815109806e-6) dS -1.637e-10 bar Some(5.83326934995733e-5) index Some(1) wall 4.788493559s
+LAB cbe_100 chirp K=96: forces 10608 orbit_hvps 67164 hvps Some(85224) newton 27 rungs 7 dln Some(4.947459331106074e-9) dS +6.395e-14 bar Some(5.833495118111219e-5) index Some(1) wall 9.238388267s
+LAB cbe_150 default k 48 forces 2065 orbit_hvps 10076 newton 24 rungs 6 ln Some(11.450259563994736)
+LAB cbe_150 chirp K=24: forces 2101 orbit_hvps 10143 hvps Some(20661) newton 20 rungs 6 dln Some(-1.0223882842552712e-5) dS -4.752e-9 bar Some(5.2956434125627305e-5) index Some(1) wall 1.973731405s
+LAB cbe_150 chirp K=48: forces 4165 orbit_hvps 20079 hvps Some(31461) newton 20 rungs 6 dln Some(-9.914890242157526e-9) dS +8.882e-15 bar Some(5.295952949915994e-5) index Some(1) wall 3.307522633s
+LAB proton_100 default k 96 forces 4424 orbit_hvps 32488 newton 35 rungs 8 ln Some(2150.6254288063565)
+LAB proton_100 chirp K=32: forces 3632 orbit_hvps 16185 hvps Some(19341) newton 25 rungs 8 dln Some(-6.6481738940638024e-6) dS -2.423e-8 bar Some(5.4417480137427556e-5) index Some(1) wall 19.732583ms
+LAB proton_100 chirp K=48: forces 5424 orbit_hvps 23959 hvps Some(27179) newton 25 rungs 8 dln Some(-7.118160283425823e-9) dS -0.000e0 bar Some(5.4417494347177726e-5) index Some(1) wall 43.59831ms
+LAB proton_100 chirp K=96: forces 10800 orbit_hvps 49215 hvps Some(52627) newton 25 rungs 8 dln Some(-1.1941665434278548e-9) dS -0.000e0 bar Some(5.441749449629848e-5) index Some(1) wall 246.056467ms
+LAB proton_150 default k 48 forces 2122 orbit_hvps 7201 newton 27 rungs 8 ln Some(1114.399448606298)
+LAB proton_150 chirp K=24: forces 2589 orbit_hvps 8330 hvps Some(10374) newton 22 rungs 8 dln Some(-9.953761264114291e-6) dS -5.252e-8 bar Some(5.238650602489345e-5) index Some(1) wall 10.555072ms
+LAB proton_150 chirp K=32: forces 3437 orbit_hvps 10855 hvps Some(12931) newton 22 rungs 8 dln Some(-2.1392452254076488e-8) dS -7.049e-12 bar Some(5.238653548781324e-5) index Some(1) wall 16.862231ms
+LAB proton_150 chirp K=48: forces 5133 orbit_hvps 16199 hvps Some(18339) newton 22 rungs 8 dln Some(1.0269741324009374e-7) dS +1.819e-12 bar Some(5.2386537254869664e-5) index Some(1) wall 39.825785ms
+LAB proton_50 default k 192 forces 5847 orbit_hvps 43350 newton 39 rungs 8 ln Some(5274.955592633044)
+LAB proton_50 chirp K=48: forces 5618 orbit_hvps 25608 hvps Some(37148) newton 26 rungs 8 dln Some(-0.018416722960864718) dS -1.521e-4 bar Some(6.461214100572704e-5) index Some(0) wall 68.419766ms
+LAB proton_50 chirp K=96: forces 11379 orbit_hvps 53075 hvps Some(64807) newton 27 rungs 8 dln Some(-1.415382939740084e-7) dS -7.276e-12 bar Some(7.010725607766336e-5) index Some(1) wall 377.746453ms
+LAB proton_50 chirp K=192: forces 22707 orbit_hvps 105490 hvps Some(117606) newton 27 rungs 8 dln Some(-2.0303104975027964e-7) dS -4.547e-12 bar Some(7.011241662616088e-5) index Some(1) wall 2.768588587s
+LAB cbe_100 default k 96 forces 3947 orbit_hvps 33407 newton 34 rungs 7 ln Some(28.54396912858011)
+LAB cbe_100 cosine K=48: forces 4843 orbit_hvps 34047 hvps Some(50379) newton 28 rungs 7 dln Some(2.8157170248732655e-6) dS -2.258e-9 bar Some(6.55652595979732e-5) index Some(1) wall 4.340028707s
+LAB cbe_100 cosine K=96: forces 9643 orbit_hvps 67743 hvps Some(85803) newton 28 rungs 7 dln Some(-2.854321152767625e-7) dS +3.553e-14 bar Some(6.559311275446167e-5) index Some(1) wall 8.371949119s
+LAB cbe_150 default k 48 forces 2065 orbit_hvps 10076 newton 24 rungs 6 ln Some(11.450259563994736)
+LAB cbe_150 cosine K=24: forces 1856 orbit_hvps 9947 hvps Some(20465) newton 20 rungs 6 dln Some(-3.9305489092811285e-5) dS -7.028e-8 bar Some(5.497899050892883e-5) index Some(1) wall 1.746492777s
+LAB cbe_150 cosine K=48: forces 3680 orbit_hvps 19691 hvps Some(31073) newton 20 rungs 6 dln Some(-8.995250588839099e-8) dS +4.441e-14 bar Some(5.5021867236874294e-5) index Some(1) wall 2.755600696s
+LAB proton_100 default k 96 forces 4424 orbit_hvps 32488 newton 35 rungs 8 ln Some(2150.6254288063565)
+LAB proton_100 cosine K=32: forces 3047 orbit_hvps 14950 hvps Some(18106) newton 23 rungs 8 dln Some(-0.00033344039093208266) dS -4.326e-5 bar Some(5.4417295530487287e-5) index Some(1) wall 16.327868ms
+LAB proton_100 cosine K=48: forces 4551 orbit_hvps 20952 hvps Some(24172) newton 23 rungs 8 dln Some(-2.315634901606245e-6) dS -2.925e-9 bar Some(5.441748651401551e-5) index Some(1) wall 40.902436ms
+LAB proton_100 cosine K=96: forces 9063 orbit_hvps 41688 hvps Some(45100) newton 23 rungs 8 dln Some(1.014086592476815e-10) dS +4.547e-13 bar Some(5.4417493588676446e-5) index Some(1) wall 219.942288ms
+LAB proton_150 default k 48 forces 2122 orbit_hvps 7201 newton 27 rungs 8 ln Some(1114.399448606298)
+LAB proton_150 cosine K=24: forces 2148 orbit_hvps 8134 hvps Some(10178) newton 20 rungs 8 dln Some(-8.485607258990058e-5) dS -3.387e-6 bar Some(5.2386404645984075e-5) index Some(1) wall 12.997311ms
+LAB proton_150 cosine K=32: forces 2852 orbit_hvps 10790 hvps Some(12866) newton 20 rungs 8 dln Some(-2.0357344965304947e-6) dS -2.364e-9 bar Some(5.238652358595119e-5) index Some(1) wall 20.586447ms
+LAB proton_150 cosine K=48: forces 4260 orbit_hvps 15326 hvps Some(17466) newton 20 rungs 8 dln Some(9.729728844831698e-8) dS +1.137e-12 bar Some(5.2386537267693445e-5) index Some(1) wall 48.1072ms
+LAB proton_50 default k 192 forces 5847 orbit_hvps 43350 newton 39 rungs 8 ln Some(5274.955592633044)
+LAB proton_50 cosine K=48: forces 4939 orbit_hvps 26481 hvps Some(38021) newton 26 rungs 8 dln Some(-0.21003594047760998) dS -4.822e-3 bar Some(6.105467291505894e-5) index Some(0) wall 52.110849ms
+LAB proton_50 cosine K=96: forces 9835 orbit_hvps 50180 hvps Some(61912) newton 26 rungs 8 dln Some(-9.294117262470536e-7) dS -3.069e-9 bar Some(6.999543492382106e-5) index Some(1) wall 255.211941ms
+LAB proton_50 cosine K=192: forces 19627 orbit_hvps 100100 hvps Some(112216) newton 26 rungs 8 dln Some(-3.4897766454378143e-7) dS -9.095e-13 bar Some(7.0131084884618e-5) index Some(1) wall 1.820879976s

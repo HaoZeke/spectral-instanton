@@ -1,0 +1,170 @@
+=== proton kinetic ===
+sector determinant level 2: 64 panels, extrapolant 6.553494475119e1, gap 1.575e0
+sector determinant level 3: 96 panels, extrapolant 6.557097072731e1, gap 3.603e-2
+sector determinant level 4: 128 panels, extrapolant 6.557147157664e1, gap 5.008e-4
+sector determinant level 5: 160 panels, extrapolant 6.557147634966e1, gap 4.773e-6
+ROW surface=proton temperature_K=150 map=kinetic status=ok beta=2105.1644146038793 ln_kappa=1114.3970944337455 bar=0.000052386508824051364 referee=1114.397094521986 gap=0.00000008824054020806216 summed_bar=0.000052386508824051364 gap_within_bar=true k_count=48 forces=2122 hvps=9341 index=1 theta_star=1.57079611261749 sigma=0.9423092318662069 action=-1122.6785892325165 b_int=948.9053885818925 residual=0.000001945717297854159
+sector determinant level 2: 100 panels, extrapolant 1.019604357866e2, gap 2.702e0
+sector determinant level 3: 150 panels, extrapolant 1.020241605152e2, gap 6.372e-2
+sector determinant level 4: 200 panels, extrapolant 1.020250774895e2, gap 9.170e-4
+sector determinant level 5: 250 panels, extrapolant 1.020250863244e2, gap 8.835e-6
+ROW surface=proton temperature_K=100 map=kinetic status=ok beta=3157.7466219058188 ln_kappa=2150.621843573652 bar=0.00005441744740608282 referee=2150.6218435445658 gap=0.00000002908609531004913 summed_bar=0.00005441744740608282 gap_within_bar=true k_count=96 forces=4424 hvps=35900 index=1 theta_star=1.570792164677905 sigma=0.5647208185278392 action=-2169.7600338801367 b_int=985.1580010973261 residual=0.00000000310660645799573
+sector determinant level 2: 202 panels, extrapolant 2.109003184354e2, gap 4.023e0
+sector determinant level 3: 303 panels, extrapolant 2.111405375132e2, gap 2.402e-1
+sector determinant level 4: 404 panels, extrapolant 2.112703801708e2, gap 1.298e-1
+sector determinant level 5: 505 panels, extrapolant 2.112759213404e2, gap 5.541e-3
+sector determinant level 6: 606 panels, extrapolant 2.112748646619e2, gap 1.057e-3
+sector determinant level 7: 707 panels, extrapolant 2.112748243921e2, gap 4.027e-5
+ROW surface=proton temperature_K=50 map=kinetic status=ok beta=6315.4932438116375 ln_kappa=5274.948416798045 bar=0.00007013491979880758 referee=5274.948415490536 gap=0.0000013075095921522006 summed_bar=0.00007013491979880758 gap_within_bar=true k_count=192 forces=5847 hvps=55466 index=1 theta_star=1.5707963275334353 sigma=0.7000185614135399 action=-5327.179036442692 b_int=988.3131981406111 residual=0.00000000924636901144167
+ROW surface=proton temperature_K=20 map=kinetic status=Index expected=1 found=0 gap=unscored summed_bar=unscored
+sector determinant level 2: 1008 panels, extrapolant 1.140245194125e3, gap 3.208e1
+sector determinant level 3: 1512 panels, extrapolant 1.138935944763e3, gap 1.309e0
+sector determinant level 4: 2016 panels, extrapolant 1.137343210453e3, gap 1.593e0
+ROW surface=proton temperature_K=10 map=kinetic status=Runtime detail=the sector extrapolation stopped converging at level 4: gap 1.593e0 after 1.309e0 gap=unscored summed_bar=unscored
+sector determinant level 2: 2014 panels, extrapolant 2.329348732361e3, gap 6.918e1
+sector determinant level 3: 3021 panels, extrapolant 2.329014280023e3, gap 3.345e-1
+sector determinant level 4: 4028 panels, extrapolant 2.327415217052e3, gap 1.599e0
+ROW surface=proton temperature_K=5 map=kinetic status=Runtime detail=the sector extrapolation stopped converging at level 4: gap 1.599e0 after 3.345e-1 gap=unscored summed_bar=unscored
+=== proton cosine-decay ===
+sector determinant level 2: 504 panels, extrapolant 5.513597265061e2, gap 1.363e1
+sector determinant level 3: 756 panels, extrapolant 5.495684505965e2, gap 1.791e0
+sector determinant level 4: 1008 panels, extrapolant 5.479527580405e2, gap 1.616e0
+sector determinant level 5: 1260 panels, extrapolant 5.466294159860e2, gap 1.323e0
+sector determinant level 6: 1512 panels, extrapolant 5.456103097986e2, gap 1.019e0
+sector determinant level 7: 1764 panels, extrapolant 5.445627995128e2, gap 1.048e0
+ROW surface=proton temperature_K=20 map=decay status=Runtime detail=the sector extrapolation stopped converging at level 7: gap 1.048e0 after 1.019e0 gap=unscored summed_bar=unscored
+sector determinant level 2: 1008 panels, extrapolant 1.140227515444e3, gap 3.208e1
+sector determinant level 3: 1512 panels, extrapolant 1.138918690443e3, gap 1.309e0
+sector determinant level 4: 2016 panels, extrapolant 1.137315990121e3, gap 1.603e0
+ROW surface=proton temperature_K=10 map=decay status=Runtime detail=the sector extrapolation stopped converging at level 4: gap 1.603e0 after 1.309e0 gap=unscored summed_bar=unscored
+sector determinant level 2: 2014 panels, extrapolant 2.329348199194e3, gap 6.918e1
+sector determinant level 3: 3021 panels, extrapolant 2.329013746704e3, gap 3.345e-1
+sector determinant level 4: 4028 panels, extrapolant 2.327414683458e3, gap 1.599e0
+ROW surface=proton temperature_K=5 map=decay status=Runtime detail=the sector extrapolation stopped converging at level 4: gap 1.599e0 after 3.345e-1 gap=unscored summed_bar=unscored
+=== hch4 300 K CbePes kinetic ===
+hvp roundoff 17172 * eps * 1.170896e-3 = 4.464566e-15
+sector determinant level 2: 16 panels, extrapolant 1.594058750377e2, gap 1.904e0
+sector determinant level 3: 24 panels, extrapolant 1.594463824541e2, gap 4.051e-2
+sector determinant level 4: 32 panels, extrapolant 1.594469405236e2, gap 5.581e-4
+sector determinant level 5: 40 panels, extrapolant 1.594469454608e2, gap 4.937e-6
+ROW surface=hch4 temperature_K=300 map=kinetic status=ok beta=1052.5822073019397 ln_kappa=2.2734049449018827 bar=0.00005246858786717752 referee=2.2734060791281068 gap=0.0000011342262240532364 summed_bar=0.00005246858786717752 gap_within_bar=true k_count=12 forces=827 hvps=6272 index=1 theta_star=1.3547778639714037 sigma=0.890252969316374 action=-0.13982931477262492 b_int=2.168022816576933 residual=0.00000031274206285424855
+
+
+  J. Espinosa-Garcia and J. C. Corchado                                      
+  Unpublished results, 1999.                                                 
+                                                                             
+                                                                             
+                                                                             
+
+
+   MAX. AND ACTUAL NO. OF EXCITED SURFACES:   0       0
+   MAX. AND ACTUAL ORDER OF DERIVATIVES:      1       1
+
+  The potential routine in POTLIB assumes a
+  default labeling of the atoms.  The user has
+  made the following selection of atomic labels:
+
+               DEFAULT                         USER-SELECTED
+
+  Atom  1 is       H                                   H 
+  Atom  2 is       C                                   C 
+  Atom  3 is       H                                   H 
+  Atom  4 is       H                                   H 
+  Atom  5 is       H                                   H 
+  Atom  6 is       H                                   H 
+
+
+  Atom  1  H  is a member of Reactant #1
+  Atom  2  C  is a member of Reactant #1
+  Atom  3  H  is a member of Reactant #1
+  Atom  4  H  is a member of Reactant #1
+  Atom  5  H  is a member of Reactant #1
+  Atom  6  H  is a member of Reactant #2
+
+  The Potential Energy is Zero for the following
+  geometric arrangement:  The reactants are at
+  their equilibrium geometries, widely separated.
+
+
+  Reactant #1
+  H C H H H 
+
+  Reactant #2
+  H 
+
+  The default units are:
+     BOHR FOR DISTANCE
+     HARTREE FOR ENERGY
+
+
+  The user has chosen units :
+     BOHR                 FOR DISTANCE
+     HARTREE              FOR ENERGY
+
+
+  To reset the zero-of-energy, assign a
+  non-zero value to the variable ANUZERO.
+  The value of ANUZERO will be SUBTRACTED from
+  the energy calculated by this routine.
+
+
+
+  J. Espinosa-Garcia and J. C. Corchado                                      
+  Unpublished results, 1999.                                                 
+                                                                             
+                                                                             
+                                                                             
+
+
+   MAX. AND ACTUAL NO. OF EXCITED SURFACES:   0       0
+   MAX. AND ACTUAL ORDER OF DERIVATIVES:      1       1
+
+  The potential routine in POTLIB assumes a
+  default labeling of the atoms.  The user has
+  made the following selection of atomic labels:
+
+               DEFAULT                         USER-SELECTED
+
+  Atom  1 is       H                                   H 
+  Atom  2 is       C                                   C 
+  Atom  3 is       H                                   H 
+  Atom  4 is       H                                   H 
+  Atom  5 is       H                                   H 
+  Atom  6 is       H                                   H 
+
+
+  Atom  1  H  is a member of Reactant #1
+  Atom  2  C  is a member of Reactant #1
+  Atom  3  H  is a member of Reactant #1
+  Atom  4  H  is a member of Reactant #1
+  Atom  5  H  is a member of Reactant #1
+  Atom  6  H  is a member of Reactant #2
+
+  The Potential Energy is Zero for the following
+  geometric arrangement:  The reactants are at
+  their equilibrium geometries, widely separated.
+
+
+  Reactant #1
+  H C H H H 
+
+  Reactant #2
+  H 
+
+  The default units are:
+     BOHR FOR DISTANCE
+     HARTREE FOR ENERGY
+
+
+  The user has chosen units :
+     BOHR                 FOR DISTANCE
+     HARTREE              FOR ENERGY
+
+
+  To reset the zero-of-energy, assign a
+  non-zero value to the variable ANUZERO.
+  The value of ANUZERO will be SUBTRACTED from
+  the energy calculated by this routine.
+
+=== physical-tau oracle has no CbePes evaluator ===
+ROW status=route_unavailable detail=the physical-tau oracle has no CbePes evaluator; H+CH4 is scored by cold_ln_kappa on CbePes

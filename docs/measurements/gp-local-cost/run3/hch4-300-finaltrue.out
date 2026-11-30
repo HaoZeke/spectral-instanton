@@ -1,0 +1,127 @@
+ROUND 1 true_curvature=false ln_kappa=none untrained_ln_kappa=none refusal=Some("outside kernel support") nodes=49 max_sigma=3.8472576698921485e-3 acquired=36 floor=false true_gradients=87 observations=86 fits=9 wall_s=83.411 fit_s=83.033 predict_s=0.012 variance_s=0.280 curvature_s=0.078 oracle_s=0.000 engine_s=0.008
+ROUND 2 true_curvature=false ln_kappa=none untrained_ln_kappa=3.065842119963 refusal=None nodes=49 max_sigma=1.671096294228434e-5 acquired=11 floor=false true_gradients=98 observations=97 fits=15 wall_s=123.064 fit_s=121.776 predict_s=0.015 variance_s=0.429 curvature_s=0.753 oracle_s=0.000 engine_s=0.091
+ROUND 3 true_curvature=false ln_kappa=none untrained_ln_kappa=3.090449185349 refusal=None nodes=49 max_sigma=6.055754109403185e-7 acquired=5 floor=false true_gradients=103 observations=102 fits=19 wall_s=85.323 fit_s=83.984 predict_s=0.016 variance_s=0.426 curvature_s=0.806 oracle_s=0.000 engine_s=0.090
+ROUND 4 true_curvature=false ln_kappa=none untrained_ln_kappa=2.995350813911 refusal=None nodes=49 max_sigma=2.4620673328774377e-8 acquired=0 floor=false true_gradients=103 observations=102 fits=19 wall_s=0.968 fit_s=0.000 predict_s=0.017 variance_s=0.080 curvature_s=0.787 oracle_s=0.000 engine_s=0.084
+ROUND 5 true_curvature=false ln_kappa=none untrained_ln_kappa=2.995350813911 refusal=None nodes=49 max_sigma=2.4620673328774377e-8 acquired=0 floor=false true_gradients=103 observations=102 fits=19 wall_s=0.970 fit_s=0.000 predict_s=0.017 variance_s=0.080 curvature_s=0.789 oracle_s=0.000 engine_s=0.084
+ROUND 6 true_curvature=true ln_kappa=2.273407538297 untrained_ln_kappa=none refusal=None nodes=49 max_sigma=2.4613202966942354e-8 acquired=0 floor=false true_gradients=103 observations=102 fits=19 wall_s=0.627 fit_s=0.000 predict_s=0.016 variance_s=0.080 curvature_s=0.000 oracle_s=0.454 engine_s=0.077
+LOCALGP system=hch4 T=300 beta=1052.5834160135585 bar=1e-4 ln_kappa=2.273407538297 converged=true rounds=6 true_energy=103 true_gradient=103 true_curvature_products=5997 saddle_true_products=18 gp_hessians=0 fits=19 observations=102 wall_s=294.382 fit_s=288.793 predict_s=0.093 variance_s=1.375 curvature_s=3.214 oracle_s=0.455 engine_s=0.434
+SCORE system=hch4 T=300 referee=2.273406303615 gap=1.2346823989872746e-6 within_bar=true
+
+
+  J. Espinosa-Garcia and J. C. Corchado                                      
+  Unpublished results, 1999.                                                 
+                                                                             
+                                                                             
+                                                                             
+
+
+   MAX. AND ACTUAL NO. OF EXCITED SURFACES:   0       0
+   MAX. AND ACTUAL ORDER OF DERIVATIVES:      1       1
+
+  The potential routine in POTLIB assumes a
+  default labeling of the atoms.  The user has
+  made the following selection of atomic labels:
+
+               DEFAULT                         USER-SELECTED
+
+  Atom  1 is       H                                   H 
+  Atom  2 is       C                                   C 
+  Atom  3 is       H                                   H 
+  Atom  4 is       H                                   H 
+  Atom  5 is       H                                   H 
+  Atom  6 is       H                                   H 
+
+
+  Atom  1  H  is a member of Reactant #1
+  Atom  2  C  is a member of Reactant #1
+  Atom  3  H  is a member of Reactant #1
+  Atom  4  H  is a member of Reactant #1
+  Atom  5  H  is a member of Reactant #1
+  Atom  6  H  is a member of Reactant #2
+
+  The Potential Energy is Zero for the following
+  geometric arrangement:  The reactants are at
+  their equilibrium geometries, widely separated.
+
+
+  Reactant #1
+  H C H H H 
+
+  Reactant #2
+  H 
+
+  The default units are:
+     BOHR FOR DISTANCE
+     HARTREE FOR ENERGY
+
+
+  The user has chosen units :
+     BOHR                 FOR DISTANCE
+     HARTREE              FOR ENERGY
+
+
+  To reset the zero-of-energy, assign a
+  non-zero value to the variable ANUZERO.
+  The value of ANUZERO will be SUBTRACTED from
+  the energy calculated by this routine.
+
+
+
+  J. Espinosa-Garcia and J. C. Corchado                                      
+  Unpublished results, 1999.                                                 
+                                                                             
+                                                                             
+                                                                             
+
+
+   MAX. AND ACTUAL NO. OF EXCITED SURFACES:   0       0
+   MAX. AND ACTUAL ORDER OF DERIVATIVES:      1       1
+
+  The potential routine in POTLIB assumes a
+  default labeling of the atoms.  The user has
+  made the following selection of atomic labels:
+
+               DEFAULT                         USER-SELECTED
+
+  Atom  1 is       H                                   H 
+  Atom  2 is       C                                   C 
+  Atom  3 is       H                                   H 
+  Atom  4 is       H                                   H 
+  Atom  5 is       H                                   H 
+  Atom  6 is       H                                   H 
+
+
+  Atom  1  H  is a member of Reactant #1
+  Atom  2  C  is a member of Reactant #1
+  Atom  3  H  is a member of Reactant #1
+  Atom  4  H  is a member of Reactant #1
+  Atom  5  H  is a member of Reactant #1
+  Atom  6  H  is a member of Reactant #2
+
+  The Potential Energy is Zero for the following
+  geometric arrangement:  The reactants are at
+  their equilibrium geometries, widely separated.
+
+
+  Reactant #1
+  H C H H H 
+
+  Reactant #2
+  H 
+
+  The default units are:
+     BOHR FOR DISTANCE
+     HARTREE FOR ENERGY
+
+
+  The user has chosen units :
+     BOHR                 FOR DISTANCE
+     HARTREE              FOR ENERGY
+
+
+  To reset the zero-of-energy, assign a
+  non-zero value to the variable ANUZERO.
+  The value of ANUZERO will be SUBTRACTED from
+  the energy calculated by this routine.
+
+exit 0

@@ -1,0 +1,1545 @@
+use super::*;
+use crate::doublewell::{coupled_masses, CoupledWell};
+use std::io::Write;
+
+fn read_le(path: &std::path::Path) -> Vec<f64> {
+    std::fs::read(path).unwrap().chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+pub(super) struct Reference {
+    pub name: String,
+    pub masses: Vec<f64>,
+    pub beta: f64,
+    pub k: usize,
+    pub coeff: Vec<f64>,
+    pub map: ChirpMap,
+    pub omega_max: f64,
+    pub base_k: usize,
+    pub forces: u64,
+    pub hvps: u64,
+    pub newton: usize,
+}
+
+pub(super) fn reference(system: &str, t: f64, minimum: usize) -> Result<Reference, SiError> {
+    let beta = 1.0 / (spectral::KB_DEFAULT * t);
+    let opts = ColdOptions { minimum_cosines: minimum };
+    let base = |orbit: &ColdOrbit| (orbit.point.k_count, orbit.forces, orbit.hvps, orbit.newton_steps);
+    if system == "proton" {
+        let masses = coupled_masses();
+        let mut pes = CoupledWell::new(1.0);
+        let x_ts = vec![0.0, 0.0];
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let sys = ColdSystem { masses: &masses, x_ts: &x_ts, e_ts, molecule: false };
+        let b = cold_orbit(&mut pes, &sys, beta, ColdOptions::default())?;
+        let (base_k, forces, hvps, newton) = base(&b);
+        let orbit = cold_orbit(&mut pes, &sys, beta, opts)?;
+        let omega_max = omega_max(&mut pes, &masses, &orbit)?;
+        Ok(Reference { name: format!("{system}_{t}"), masses, beta, k: orbit.point.k_count, coeff: orbit.point.coeff.clone(), map: orbit.point.map, omega_max, base_k, forces, hvps, newton })
+    } else {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut pes = crate::cbe::CbePes::open(&root.join("../../build/libcbe.so"))?;
+        let x_ts = read_le(&root.join("testdata/cbe_saddle_x.f64"));
+        let masses = crate::cbe::masses();
+        let e_ts = pes.evaluate(&x_ts, 1, x_ts.len(), 0).energy[0];
+        let sys = ColdSystem { masses: &masses, x_ts: &x_ts, e_ts, molecule: true };
+        let b = cold_orbit(&mut pes, &sys, beta, ColdOptions::default())?;
+        let (base_k, forces, hvps, newton) = base(&b);
+        let orbit = cold_orbit(&mut pes, &sys, beta, opts)?;
+        let omega_max = omega_max(&mut pes, &masses, &orbit)?;
+        Ok(Reference { name: format!("{system}_{t}"), masses, beta, k: orbit.point.k_count, coeff: orbit.point.coeff.clone(), map: orbit.point.map, omega_max, base_k, forces, hvps, newton })
+    }
+}
+
+fn omega_max<P: Pes>(pes: &mut P, masses: &[f64], orbit: &ColdOrbit) -> Result<f64, SiError> {
+    let d = masses.len();
+    let k = orbit.point.k_count;
+    let mut highest = orbit.saddle.values.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
+    for phi in [0.0, PI] {
+        let mut x = vec![0.0; d];
+        for kk in 0..k {
+            let c = (kk as f64 * phi).cos();
+            for a in 0..d {
+                x[a] += orbit.point.coeff[kk * d + a] * c;
+            }
+        }
+        let turn = saddle_modes(pes, &x, masses)?;
+        highest = turn.values.iter().fold(highest, |a, v| a.max(v.abs()));
+    }
+    Ok(highest.sqrt())
+}
+
+impl Reference {
+    pub fn d(&self) -> usize {
+        self.masses.len()
+    }
+    /// Mass-weighted orbit and its θ-derivative on `θ_i = π i / n`.
+    pub fn samples(&self, n: usize) -> (Vec<f64>, Vec<f64>) {
+        let d = self.d();
+        let mut q = vec![0.0; (n + 1) * d];
+        let mut qp = vec![0.0; (n + 1) * d];
+        for i in 0..=n {
+            let theta = PI * i as f64 / n as f64;
+            let phi = self.map.forward(theta);
+            let g = self.map.inverse(phi).g;
+            for k in 0..self.k {
+                let (s, c) = (k as f64 * phi).sin_cos();
+                for a in 0..d {
+                    let w = self.masses[a].sqrt();
+                    q[i * d + a] += w * self.coeff[k * d + a] * c;
+                    qp[i * d + a] += -w * (k as f64) * self.coeff[k * d + a] * s / g;
+                }
+            }
+        }
+        (q, qp)
+    }
+}
+
+#[test]
+fn reference_stats() {
+    let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("lock");
+    let out = std::env::var("LAB_OUT").unwrap();
+    let requested = std::env::var("LAB_ROWS").ok();
+    for (system, t, minimum) in [("proton", 150.0, 192), ("proton", 100.0, 384), ("proton", 50.0, 768), ("proton", 20.0, 768), ("cbe", 300.0, 96), ("cbe", 150.0, 192), ("cbe", 100.0, 384)] {
+        let row = format!("{system}_{t}");
+        if requested.as_ref().is_some_and(|rows| !rows.split(',').any(|name| name == row)) {
+            continue;
+        }
+        let start = std::time::Instant::now();
+        let r = reference(system, t, minimum).unwrap();
+        eprintln!("LAB {} base k {} forces {} hvps {} newton {} ref k {} theta* {:.4} sigma {:.4} omega_max {:.4e} beta {:.4e} wall {:?}", r.name, r.base_k, r.forces, r.hvps, r.newton, r.k, r.map.theta_star, r.map.sigma, r.omega_max, r.beta, start.elapsed());
+        let mut f = std::fs::File::create(format!("{out}/{}.ref", r.name)).unwrap();
+        writeln!(f, "{} {} {:.17e} {:.17e} {:.17e} {:.17e}", r.k, r.d(), r.beta, r.map.theta_star, r.map.sigma, r.omega_max).unwrap();
+        for v in &r.coeff { writeln!(f, "{v:.17e}").unwrap(); }
+    }
+}
+
+pub(super) fn load(name: &str) -> Reference {
+    let out = std::env::var("LAB_OUT").unwrap();
+    let text = std::fs::read_to_string(format!("{out}/{name}.ref")).unwrap();
+    let mut lines = text.lines();
+    let head: Vec<&str> = lines.next().unwrap().split_whitespace().collect();
+    let k: usize = head[0].parse().unwrap();
+    let d: usize = head[1].parse().unwrap();
+    let f = |s: &str| s.parse::<f64>().unwrap();
+    let beta = f(head[2]);
+    let map = ChirpMap::new(f(head[3]), f(head[4])).unwrap();
+    let omega_max = f(head[5]);
+    let mut coeff: Vec<f64> = lines.map(|l| l.parse().unwrap()).collect();
+    assert_eq!(coeff.len(), k * d);
+    let masses = if name.starts_with("malo_") {
+        let amu = 1822.8885;
+        [15.9994, 12.0107, 12.0107, 12.0107, 15.9994, 1.00794, 1.00794, 1.00794, 1.00794]
+            .iter()
+            .flat_map(|m| [m * amu; 3])
+            .collect()
+    } else if name.starts_with("h3_") {
+        vec![1.00782503224 * 1822.8884862828659; d]
+    } else if d == 2 {
+        coupled_masses()
+    } else {
+        crate::cbe::masses()
+    };
+    let map = if name.starts_with("malo_") || name.starts_with("h3_") {
+        let grid0 = ChirpGrid::new(map, beta, dealias_m(k)).unwrap();
+        let fitted = chirp::fitted_map(&coeff, k, &masses, &grid0).unwrap();
+        let grid = ChirpGrid::new(fitted, beta, dealias_m(k)).unwrap();
+        coeff = chirp::reproject(&coeff, k, d, &map, &grid);
+        fitted
+    } else {
+        map
+    };
+    Reference { name: name.to_string(), masses, beta, k, coeff, map, omega_max, base_k: 0, forces: 0, hvps: 0, newton: 0 }
+}
+
+/// `ω ∫|e'|² dθ + (Ω²/ω) ∫|e|² dθ` on the half period, trapezoid on `n+1` nodes.
+pub(super) fn energy(e: &[f64], ep: &[f64], d: usize, n: usize, beta: f64, omega_max: f64) -> f64 {
+    let omega = 2.0 * PI / beta;
+    let h = PI / n as f64;
+    let mut kin = 0.0;
+    let mut pot = 0.0;
+    for i in 0..=n {
+        let w = if i == 0 || i == n { 0.5 * h } else { h };
+        for a in 0..d {
+            kin += w * ep[i * d + a] * ep[i * d + a];
+            pot += w * e[i * d + a] * e[i * d + a];
+        }
+    }
+    omega * kin + omega_max * omega_max / omega * pot
+}
+
+pub(super) const ROWS: [&str; 6] = ["proton_150", "proton_100", "proton_50", "proton_20", "cbe_150", "cbe_100"];
+
+#[test]
+fn cosine_and_chirp_curves() {
+    let n = 4096usize;
+    for name in ROWS {
+        let r = load(name);
+        let d = r.d();
+        let (q, qp) = r.samples(n);
+        // Plain cosine: tail of the θ-cosine series, from the DCT.
+        let c = chirp::cosine_coefficients(&q, n + 1, d, n);
+        let omega = 2.0 * PI / r.beta;
+        let mut tail = vec![0.0; n + 2];
+        for k in (0..=n).rev() {
+            let mut s = 0.0;
+            for a in 0..d {
+                s += c[k * d + a] * c[k * d + a];
+            }
+            let weight = if k == 0 { PI * r.omega_max * r.omega_max / omega } else { 0.5 * PI * (omega * (k * k) as f64 + r.omega_max * r.omega_max / omega) };
+            tail[k] = tail[k + 1] + weight * s;
+        }
+        // Chirped: accumulate the tail terms into e and e' from the top down.
+        let mut e = vec![0.0; (n + 1) * d];
+        let mut ep = vec![0.0; (n + 1) * d];
+        let mut chirp_tail = vec![0.0; r.k + 1];
+        let phis: Vec<f64> = (0..=n).map(|i| r.map.forward(PI * i as f64 / n as f64)).collect();
+        let gs: Vec<f64> = phis.iter().map(|&p| r.map.inverse(p).g).collect();
+        for k in (0..r.k).rev() {
+            for i in 0..=n {
+                let (s, cc) = (k as f64 * phis[i]).sin_cos();
+                for a in 0..d {
+                    let w = r.masses[a].sqrt();
+                    e[i * d + a] += w * r.coeff[k * d + a] * cc;
+                    ep[i * d + a] += -w * (k as f64) * r.coeff[k * d + a] * s / gs[i];
+                }
+            }
+            chirp_tail[k] = energy(&e, &ep, d, n, r.beta, r.omega_max);
+        }
+        let first = |tailf: &dyn Fn(usize) -> f64, bar: f64| -> usize { (1..r.k).find(|&k| 0.5 * tailf(k) <= bar).unwrap_or(0) };
+        for bar in [5e-5, 1e-6, 1e-8] {
+            let kc = first(&|k| tail[k], bar);
+            let kh = first(&|k| chirp_tail[k], bar);
+            eprintln!("LAB {name} bar {bar:.0e}: cosine K {kc}  chirp K {kh}  (base chirp {})", r.k);
+        }
+    }
+}
+
+thread_local! {
+    static SKIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn skip_index() -> bool {
+    SKIP.with(|c| c.get())
+}
+
+thread_local! {
+    static FORCED_K: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static NO_DOUBLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FIXED_MAP: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn forced_k() -> Option<usize> {
+    FORCED_K.with(|c| c.get())
+}
+
+pub(super) fn no_doubling() -> bool {
+    NO_DOUBLING.with(|c| c.get())
+}
+
+pub(super) fn fixed_map() -> Option<f64> {
+    FIXED_MAP.with(|c| c.get())
+}
+
+pub(super) type Runner = Box<dyn FnMut(&[f64]) -> Result<ColdRate, SiError>>;
+
+fn run_pipeline<P: Pes>(pes: &mut P, sys: &ColdSystem<'_>, r: &Reference, coeff: &[f64]) -> Result<ColdRate, SiError> {
+    pes.set_phase(Phase::Saddle);
+    let saddle = saddle_modes(pes, sys.x_ts, sys.masses)?;
+    let mut at = 0usize;
+    for (j, value) in saddle.values.iter().enumerate() {
+        if *value < saddle.values[at] {
+            at = j;
+        }
+    }
+    let omega_b = (-saddle.values[at]).sqrt();
+    pes.set_phase(Phase::Orbit);
+    let point = Point { coeff: coeff.to_vec(), k_count: r.k, lam: r.beta.ln(), map: r.map };
+    let local = {
+        let mut machine = Machine {
+            system: sys,
+            saddle: &saddle,
+            pes: &mut *pes,
+            counter: CallCounter::default(),
+            omega_b,
+            newton_steps: 0,
+            border_guess: None,
+            newton: Vec::new(),
+            last_krylov: KrylovTrace::exact_zero(),
+        };
+        machine.local(&point)?
+    };
+    let orbit = ColdOrbit { saddle, point, local, residual_norm: 0.0, contraction_diagnostic: 0.0, forces: 0, hvps: 0, rungs: 0, rejected: 0, newton_steps: 0, newton: vec![] };
+    TERMS.with(|c| c.set((orbit.local.eval.action, orbit.local.eval.b_int)));
+    if TERMS_ONLY.with(|c| c.get()) {
+        return Err(SiError::runtime("terms only"));
+    }
+    finish(pes, sys, &orbit, r.beta, cold_budget_half())
+}
+
+thread_local! {
+    static TERMS: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) };
+    static TERMS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn runner(name: &str) -> (Reference, Runner) {
+    SKIP.with(|c| c.set(true));
+    let r = load(name);
+    let (system, _t) = name.split_once('_').unwrap();
+    let rr = load(name);
+    if system == "proton" {
+        let masses = coupled_masses();
+        let mut pes = CoupledWell::new(1.0);
+        let x_ts = vec![0.0, 0.0];
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let f = move |coeff: &[f64]| {
+            let sys = ColdSystem { masses: &masses, x_ts: &x_ts, e_ts, molecule: false };
+            run_pipeline(&mut pes, &sys, &rr, coeff)
+        };
+        (r, Box::new(f))
+    } else {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut pes = crate::cbe::CbePes::open(&root.join("../../build/libcbe.so")).unwrap();
+        let x_ts = read_le(&root.join("testdata/cbe_saddle_x.f64"));
+        let masses = crate::cbe::masses();
+        let e_ts = pes.evaluate(&x_ts, 1, x_ts.len(), 0).energy[0];
+        let f = move |coeff: &[f64]| {
+            let sys = ColdSystem { masses: &masses, x_ts: &x_ts, e_ts, molecule: true };
+            run_pipeline(&mut pes, &sys, &rr, coeff)
+        };
+        (r, Box::new(f))
+    }
+}
+
+/// θ-cosine coefficients of `x = q/√m` on `n` panels.
+pub(super) fn theta_cosines(r: &Reference, n: usize) -> Vec<f64> {
+    let d = r.d();
+    let (mut q, _) = r.samples(n);
+    for i in 0..=n {
+        for a in 0..d {
+            q[i * d + a] /= r.masses[a].sqrt();
+        }
+    }
+    chirp::cosine_coefficients(&q, n + 1, d, n)
+}
+
+/// A function of θ given as `f(θ_t)` at the chirp nodes, re-expanded in the reference chirped basis.
+pub(super) fn to_chirp_basis(r: &Reference, f: &dyn Fn(&[f64]) -> Vec<f64>) -> Vec<f64> {
+    let d = r.d();
+    let grid = ChirpGrid::new(r.map, r.beta, dealias_m(r.k)).unwrap();
+    let thetas: Vec<f64> = (0..grid.nodes()).map(|t| r.map.inverse(grid.phi[t]).theta).collect();
+    let samples = f(&thetas);
+    chirp::cosine_coefficients(&samples, r.k, d, grid.m)
+}
+
+fn show(tag: &str, rate: &Result<ColdRate, SiError>, base: &ColdRate) {
+    match rate {
+        Ok(x) => eprintln!(
+            "LAB {tag}: dln {:+.3e} dS {:+.3e} ddet {:+.3e} dphase {:+.3e} drot {:+.3e} bar {:.2e}",
+            x.log_kappa - base.log_kappa,
+            -(x.action - base.action),
+            x.log_det - base.log_det,
+            x.phase - base.phase,
+            x.log_rot - base.log_rot,
+            x.bar
+        ),
+        Err(e) => eprintln!("LAB {tag}: error {e}"),
+    }
+}
+
+#[test]
+fn pipeline_truncation() {
+    let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("lock");
+    let names: Vec<String> = match std::env::var("LAB_ROWS") {
+        Ok(v) => v.split(',').map(|s| s.to_string()).collect(),
+        Err(_) => ROWS.iter().map(|s| s.to_string()).collect(),
+    };
+    for name in names {
+        let (r, mut run) = runner(&name);
+        let d = r.d();
+        let base = run(&r.coeff).unwrap();
+        eprintln!("LAB {name} reference ln {:.10} bar {:.2e} index {} k {}", base.log_kappa, base.bar, base.index_one_count, r.k);
+        let nth = 4096usize;
+        let cth = theta_cosines(&r, nth);
+        // Floor: the whole θ-cosine series re-expanded in the chirped basis.
+        let kfull = 900usize.min(nth);
+        let full = to_chirp_basis(&r, &|th: &[f64]| spectral::cosine_at(&cth, kfull, d, th));
+        show(&format!("{name} cosine-floor(K={kfull})"), &run(&full), &base);
+        for kc in [8usize, 12, 16, 20, 24, 32, 40, 48, 64, 96, 128, 192] {
+            let cut = to_chirp_basis(&r, &|th: &[f64]| spectral::cosine_at(&cth, kc, d, th));
+            show(&format!("{name} cosine K={kc}"), &run(&cut), &base);
+        }
+        for kh in [8usize, 12, 16, 20, 24, 32, 40, 48, 64, 96, 128, 192] {
+            let mut cut = vec![0.0; r.k * d];
+            cut[..kh * d].copy_from_slice(&r.coeff[..kh * d]);
+            show(&format!("{name} chirp K={kh}"), &run(&cut), &base);
+        }
+    }
+}
+
+use crate::lct::{Canonical, Lct};
+use rustfft::num_complex::Complex;
+
+pub(super) struct Signal {
+    pub d: usize,
+    pub n: usize,
+    /// per component, extended even (position) or odd (velocity) signal, length 2n
+    pub ext: Vec<Vec<Complex<f64>>>,
+    pub velocity: bool,
+    pub beta: f64,
+    pub omega_max: f64,
+}
+
+pub(super) fn signal(r: &Reference, n: usize, velocity: bool) -> Signal {
+    let d = r.d();
+    let (q, qp) = r.samples(n);
+    let src = if velocity { &qp } else { &q };
+    let mut ext = vec![vec![Complex::new(0.0, 0.0); 2 * n]; d];
+    for a in 0..d {
+        for j in 0..2 * n {
+            // t_j = (j − n) π/n
+            let i = (j as i64 - n as i64).unsigned_abs() as usize;
+            let sign = if velocity && j < n { -1.0 } else { 1.0 };
+            let v = if i <= n { src[i * d + a] } else { 0.0 };
+            ext[a][j] = Complex::new(sign * v, 0.0);
+        }
+    }
+    Signal { d, n, ext, velocity, beta: r.beta, omega_max: r.omega_max }
+}
+
+/// `E²` of a residual on the half period (`j = n..2n`).
+fn residual_energy(sig: &Signal, res: &[Vec<f64>]) -> f64 {
+    let n = sig.n;
+    let h = PI / n as f64;
+    let omega = 2.0 * PI / sig.beta;
+    let mut kin = 0.0;
+    let mut pot = 0.0;
+    for a in 0..sig.d {
+        let r = &res[a];
+        if sig.velocity {
+            let mut e = 0.0;
+            let mut last = r[n % (2 * n)];
+            for i in 0..=n {
+                let cur = r[(n + i) % (2 * n)];
+                if i > 0 {
+                    e += 0.5 * h * (cur + last);
+                }
+                last = cur;
+                let w = if i == 0 || i == n { 0.5 * h } else { h };
+                kin += w * cur * cur;
+                pot += w * e * e;
+            }
+        } else {
+            for i in 0..=n {
+                let w = if i == 0 || i == n { 0.5 * h } else { h };
+                let at = |k: i64| -> f64 {
+                    let j = (n as i64 + k).rem_euclid(2 * n as i64) as usize;
+                    r[j]
+                };
+                let k = i as i64;
+                let der = (-at(k + 2) + 8.0 * at(k + 1) - 8.0 * at(k - 1) + at(k - 2)) / (12.0 * h);
+                kin += w * der * der;
+                pot += w * r[(n + i) % (2 * n)] * r[(n + i) % (2 * n)];
+            }
+        }
+    }
+    omega * kin + sig.omega_max * sig.omega_max / omega * pot
+}
+
+pub(super) fn build(params: (f64, f64, f64), n_ext: usize, dt: f64) -> Option<Lct> {
+    let (alpha, c1, s) = params;
+    let mu = s * (n_ext as f64).sqrt() * dt;
+    let (sa, ca) = alpha.sin_cos();
+    let b0 = sa;
+    let a0 = ca + c1 * sa;
+    let c0 = -sa + c1 * ca;
+    let d0 = ca;
+    let m = Canonical::new(a0, mu * mu * b0, c0 / (mu * mu), d0).ok()?;
+    let du = m.b.abs() / (n_ext as f64 * dt);
+    Lct::new(m, n_ext, dt, -0.5 * n_ext as f64 * dt, -0.5 * n_ext as f64 * du).ok()
+}
+
+/// Smallest symmetric window radius `w` and its residual `E²`.
+pub(super) fn min_window_score(sig: &Signal, lct: &Lct, eta: f64) -> Option<(usize, f64)> {
+    let nn = lct.n;
+    let spectra: Vec<Vec<Complex<f64>>> = sig.ext.iter().map(|f| lct.forward(f).unwrap()).collect();
+    let cut = |w: usize| -> f64 {
+        let mut res = Vec::with_capacity(sig.d);
+        for a in 0..sig.d {
+            let masked: Vec<Complex<f64>> = spectra[a]
+                .iter()
+                .enumerate()
+                .map(|(m, v)| if (m as i64 - (nn / 2) as i64).unsigned_abs() as usize <= w { *v } else { Complex::new(0.0, 0.0) })
+                .collect();
+            let back = lct.adjoint(&masked).unwrap();
+            res.push(back.iter().zip(&sig.ext[a]).map(|(y, f)| f.re - y.re).collect::<Vec<f64>>());
+        }
+        residual_energy(sig, &res)
+    };
+    let top = nn / 2 - 1;
+    if cut(top) > eta {
+        return None;
+    }
+    let (mut lo, mut hi) = (0usize, top);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if cut(mid) <= eta {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Some((lo, cut(lo)))
+}
+
+/// Smallest symmetric window radius `w` (in samples about `u = 0`) whose projection leaves `E² ≤ eta`.
+pub(super) fn min_window(sig: &Signal, lct: &Lct, eta: f64) -> Option<usize> {
+    min_window_score(sig, lct, eta).map(|(radius, _)| radius)
+}
+
+#[test]
+fn lct_fourier_point_is_the_cosine_basis() {
+    let r = load("proton_150");
+    let n = 2048usize;
+    let dt = PI / n as f64;
+    let pos = signal(&r, n, false);
+    let vel = signal(&r, n, true);
+    let lct = build((0.5 * PI, 0.0, 1.0), 2 * n, dt).unwrap();
+    let eta = 1e-6;
+    let wp = min_window(&pos, &lct, eta).unwrap();
+    let wv = min_window(&vel, &lct, eta).unwrap();
+    eprintln!("LAB fourier-point window radius: position {wp}  velocity {wv}");
+}
+
+pub(super) fn grid_search(sig: &Signal, eta: f64, alphas: &[f64], shears: &[f64], scales: &[f64]) -> Vec<((f64, f64, f64), usize)> {
+    let n_ext = 2 * sig.n;
+    let dt = PI / sig.n as f64;
+    let mut jobs = Vec::new();
+    for &a in alphas {
+        for &c in shears {
+            for &s in scales {
+                jobs.push((a, c, s));
+            }
+        }
+    }
+    let threads = 1usize;
+    let chunk = jobs.len().div_ceil(threads);
+    let mut found: Vec<((f64, f64, f64), usize)> = Vec::new();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    let mut out = Vec::new();
+                    for &p in part {
+                        if let Some(lct) = build(p, n_ext, dt) {
+                            if let Some(w) = min_window(sig, &lct, eta) {
+                                out.push((p, w));
+                            }
+                        }
+                    }
+                    out
+                })
+            })
+            .collect();
+        for h in handles {
+            found.extend(h.join().unwrap());
+        }
+    });
+    found.sort_by_key(|x| x.1);
+    found
+}
+
+#[test]
+fn lct_landscape() {
+    let n = 2048usize;
+    let alphas: Vec<f64> = (1..40).map(|i| PI * i as f64 / 40.0).collect();
+    let shears: Vec<f64> = (-8..=8).map(|i| 0.5 * i as f64).collect();
+    let scales: Vec<f64> = (-10..=10).map(|i| 2f64.powf(0.5 * i as f64)).collect();
+    let names: Vec<String> = match std::env::var("LAB_ROWS") {
+        Ok(v) => v.split(',').map(|s| s.to_string()).collect(),
+        Err(_) => ROWS.iter().map(|s| s.to_string()).collect(),
+    };
+    for name in names {
+        let r = load(&name);
+        for velocity in [true, false] {
+            let sig = signal(&r, n, velocity);
+            for eta in [2e-6, 2e-8] {
+                let fourier = build((0.5 * PI, 0.0, 1.0), 2 * n, PI / n as f64).unwrap();
+                let wf = min_window(&sig, &fourier, eta);
+                let found = grid_search(&sig, eta, &alphas, &shears, &scales);
+                let best = found.first().copied();
+                eprintln!("LAB {name} {} eta {eta:.0e}: fourier radius {wf:?}  best {best:?}  feasible {}", if velocity { "velocity" } else { "position" }, found.len());
+                for f in found.iter().take(3) {
+                    eprintln!("LAB    top {:?}", f);
+                }
+            }
+        }
+    }
+}
+
+/// Fourier transform after a chirp of rate `kappa` (cycles per θ²): `M = [[κ b, b], [−1/b, 0]]`.
+pub(super) fn chirped_fourier(kappa: f64, n_ext: usize, dt: f64) -> Option<Lct> {
+    let b = (n_ext as f64) * dt * dt;
+    let m = Canonical::new(kappa * b, b, -1.0 / b, 0.0).ok()?;
+    let du = m.b.abs() / (n_ext as f64 * dt);
+    Lct::new(m, n_ext, dt, -0.5 * n_ext as f64 * dt, -0.5 * n_ext as f64 * du).ok()
+}
+
+#[test]
+fn lct_kappa_scan() {
+    let n = 2048usize;
+    let kappas: Vec<f64> = (-40..=40).map(|i| 0.1 * i as f64).collect();
+    let names: Vec<String> = match std::env::var("LAB_ROWS") {
+        Ok(v) => v.split(',').map(|s| s.to_string()).collect(),
+        Err(_) => ROWS.iter().map(|s| s.to_string()).collect(),
+    };
+    for name in names {
+        let r = load(&name);
+        for velocity in [true, false] {
+            let sig = signal(&r, n, velocity);
+            for eta in [2e-6] {
+                let mut line = String::new();
+                let mut radius_best = (usize::MAX, 0.0);
+                let mut energy_best = (usize::MAX, f64::INFINITY, 0.0_f64);
+                for &k in &kappas {
+                    let scored = chirped_fourier(k, 2 * n, PI / n as f64).and_then(|l| min_window_score(&sig, &l, eta));
+                    if let Some((w, e2)) = scored {
+                        if w < radius_best.0 || (w == radius_best.0 && k == 0.0) {
+                            radius_best = (w, k);
+                        }
+                        if w < energy_best.0
+                            || (w == energy_best.0 && (e2 < energy_best.1 || (e2 == energy_best.1 && k.abs() < energy_best.2.abs())))
+                        {
+                            energy_best = (w, e2, k);
+                        }
+                    }
+                    if (k * 10.0).round() as i64 % 10 == 0 {
+                        line.push_str(&format!(" {k:+.0}:{}", scored.map_or("-".to_string(), |(w, _)| w.to_string())));
+                    }
+                }
+                eprintln!(
+                    "LAB {name} {} eta {eta:.0e} best radius {} canonical kappa {:+.1}; plateau-energy kappa {:+.1} E2 {:.3e};{line}",
+                    if velocity { "velocity" } else { "position" },
+                    radius_best.0,
+                    radius_best.1,
+                    energy_best.2,
+                    energy_best.1,
+                );
+            }
+        }
+    }
+}
+
+fn component_signal(sig: &Signal, indices: &[usize]) -> Signal {
+    Signal {
+        d: indices.len(),
+        n: sig.n,
+        ext: indices.iter().map(|&index| sig.ext[index].clone()).collect(),
+        velocity: sig.velocity,
+        beta: sig.beta,
+        omega_max: sig.omega_max,
+    }
+}
+
+fn collective_groups(name: &str) -> Vec<(&'static str, Vec<usize>)> {
+    if name.starts_with("malo_") {
+        vec![
+            ("heavy", (0..15).collect()),
+            ("transfer-H", (15..18).collect()),
+            ("spectator-H", (18..27).collect()),
+        ]
+    } else if name.starts_with("cbe_") {
+        vec![
+            ("incoming-H", (0..3).collect()),
+            ("carbon", (3..6).collect()),
+            ("methane-H", (6..18).collect()),
+        ]
+    } else {
+        vec![
+            ("atom-1", (0..3).collect()),
+            ("atom-2", (3..6).collect()),
+            ("atom-3", (6..9).collect()),
+        ]
+    }
+}
+
+#[test]
+fn collective_coordinate_kappa_scan() {
+    let n = 2048usize;
+    let kappas: Vec<f64> = (-20..=20).map(|i| 0.1 * i as f64).collect();
+    let names: Vec<String> = std::env::var("LAB_ROWS")
+        .expect("LAB_ROWS")
+        .split(',')
+        .map(|s| s.to_string())
+        .collect();
+    for name in names {
+        let r = load(&name);
+        let full = signal(&r, n, true);
+        let groups = collective_groups(&name);
+        for (label, indices) in groups {
+            let sig = component_signal(&full, &indices);
+            let mut best = (usize::MAX, f64::INFINITY, 0.0_f64);
+            let mut cosine = None;
+            for &kappa in &kappas {
+                let scored = chirped_fourier(kappa, 2 * n, PI / n as f64)
+                    .and_then(|lct| min_window_score(&sig, &lct, 2e-6));
+                if kappa == 0.0 {
+                    cosine = scored.map(|(radius, _)| radius);
+                }
+                if let Some((radius, e2)) = scored {
+                    if radius < best.0
+                        || (radius == best.0 && (e2 < best.1 || (e2 == best.1 && kappa.abs() < best.2.abs())))
+                    {
+                        best = (radius, e2, kappa);
+                    }
+                }
+            }
+            let canonical_kappa = if cosine == Some(best.0) { 0.0 } else { best.2.abs() };
+            eprintln!(
+                "LAB GROUP {name} {label}: cosine {cosine:?}, best radius {} canonical |kappa| {:.1}; plateau-energy |kappa| {:.1}, E2 {:.3e}",
+                best.0,
+                canonical_kappa,
+                best.2.abs(),
+                best.1,
+            );
+        }
+    }
+}
+
+fn collective_window(sig: &Signal, groups: &[(&str, Vec<usize>)], kappas: &[f64], eta: f64) -> Option<usize> {
+    let nn = 2 * sig.n;
+    let dt = PI / sig.n as f64;
+    let transforms: Vec<(Vec<usize>, Lct, Vec<Vec<Complex<f64>>>)> = groups
+        .iter()
+        .zip(kappas)
+        .map(|((_, indices), &kappa)| {
+            let lct = chirped_fourier(kappa, nn, dt).unwrap();
+            let spectra = indices.iter().map(|&a| lct.forward(&sig.ext[a]).unwrap()).collect();
+            (indices.clone(), lct, spectra)
+        })
+        .collect();
+    let cut = |window: usize| {
+        let mut residuals = vec![vec![0.0; nn]; sig.d];
+        for (indices, lct, spectra) in &transforms {
+            for (&a, spectrum) in indices.iter().zip(spectra) {
+                let masked: Vec<Complex<f64>> = spectrum
+                    .iter()
+                    .enumerate()
+                    .map(|(m, value)| {
+                        if (m as i64 - (nn / 2) as i64).unsigned_abs() as usize <= window {
+                            *value
+                        } else {
+                            Complex::new(0.0, 0.0)
+                        }
+                    })
+                    .collect();
+                let back = lct.adjoint(&masked).unwrap();
+                residuals[a] = back.iter().zip(&sig.ext[a]).map(|(y, f)| f.re - y.re).collect();
+            }
+        }
+        residual_energy(sig, &residuals)
+    };
+    let top = nn / 2 - 1;
+    if cut(top) > eta {
+        return None;
+    }
+    let (mut lo, mut hi) = (0usize, top);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if cut(mid) <= eta {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Some(lo)
+}
+
+#[test]
+fn combined_collective_coordinate_chirps() {
+    let names: Vec<String> = std::env::var("LAB_ROWS")
+        .expect("LAB_ROWS")
+        .split(',')
+        .map(|s| s.to_string())
+        .collect();
+    for name in names {
+        let r = load(&name);
+        let sig = signal(&r, 2048, true);
+        let groups = collective_groups(&name);
+        let candidate = if name == "cbe_150" {
+            vec![0.1, 0.0, 0.0]
+        } else if name == "cbe_100" {
+            vec![0.2, 0.0, 0.0]
+        } else {
+            vec![0.0, 0.0, 0.0]
+        };
+        let cosine = collective_window(&sig, &groups, &[0.0, 0.0, 0.0], 2e-6);
+        let anisotropic = collective_window(&sig, &groups, &candidate, 2e-6);
+        eprintln!("LAB COMBINED {name}: cosine {cosine:?}, candidate {candidate:?}, anisotropic {anisotropic:?}");
+    }
+}
+
+/// The orbit as a function of φ on the half period, even-extended, with the φ-weights of `E²`.
+pub(super) fn signal_phi(r: &Reference, n: usize, velocity: bool) -> (Signal, Vec<f64>) {
+    let d = r.d();
+    let mut x = vec![0.0; (n + 1) * d];
+    let mut xp = vec![0.0; (n + 1) * d];
+    let mut g = vec![0.0; n + 1];
+    for i in 0..=n {
+        let phi = PI * i as f64 / n as f64;
+        g[i] = r.map.inverse(phi).g;
+        for k in 0..r.k {
+            let (s, c) = (k as f64 * phi).sin_cos();
+            for a in 0..d {
+                let w = r.masses[a].sqrt();
+                x[i * d + a] += w * r.coeff[k * d + a] * c;
+                xp[i * d + a] += -w * k as f64 * r.coeff[k * d + a] * s;
+            }
+        }
+    }
+    let src = if velocity { &xp } else { &x };
+    let mut ext = vec![vec![Complex::new(0.0, 0.0); 2 * n]; d];
+    for a in 0..d {
+        for j in 0..2 * n {
+            let i = (j as i64 - n as i64).unsigned_abs() as usize;
+            let sign = if velocity && j < n { -1.0 } else { 1.0 };
+            ext[a][j] = Complex::new(sign * src[i * d + a], 0.0);
+        }
+    }
+    (Signal { d, n, ext, velocity, beta: r.beta, omega_max: r.omega_max }, g)
+}
+
+fn residual_energy_phi(sig: &Signal, g: &[f64], res: &[Vec<f64>]) -> f64 {
+    let n = sig.n;
+    let h = PI / n as f64;
+    let omega = 2.0 * PI / sig.beta;
+    let mut kin = 0.0;
+    let mut pot = 0.0;
+    for a in 0..sig.d {
+        let r = &res[a];
+        let mut e = 0.0;
+        let mut last = r[n % (2 * n)];
+        for i in 0..=n {
+            let cur = r[(n + i) % (2 * n)];
+            let w = if i == 0 || i == n { 0.5 * h } else { h };
+            if sig.velocity {
+                if i > 0 {
+                    e += 0.5 * h * (cur + last);
+                }
+                last = cur;
+                kin += w * cur * cur / g[i];
+                pot += w * e * e * g[i];
+            } else {
+                let at = |k: i64| -> f64 { r[(n as i64 + k).rem_euclid(2 * n as i64) as usize] };
+                let k = i as i64;
+                let der = (-at(k + 2) + 8.0 * at(k + 1) - 8.0 * at(k - 1) + at(k - 2)) / (12.0 * h);
+                kin += w * der * der / g[i];
+                pot += w * cur * cur * g[i];
+            }
+        }
+    }
+    omega * kin + sig.omega_max * sig.omega_max / omega * pot
+}
+
+pub(super) fn min_window_phi_score(sig: &Signal, g: &[f64], lct: &Lct, eta: f64) -> Option<(usize, f64)> {
+    let nn = lct.n;
+    let spectra: Vec<Vec<Complex<f64>>> = sig.ext.iter().map(|f| lct.forward(f).unwrap()).collect();
+    let cut = |w: usize| -> f64 {
+        let mut res = Vec::with_capacity(sig.d);
+        for a in 0..sig.d {
+            let masked: Vec<Complex<f64>> = spectra[a]
+                .iter()
+                .enumerate()
+                .map(|(m, v)| if (m as i64 - (nn / 2) as i64).unsigned_abs() as usize <= w { *v } else { Complex::new(0.0, 0.0) })
+                .collect();
+            let back = lct.adjoint(&masked).unwrap();
+            res.push(back.iter().zip(&sig.ext[a]).map(|(y, f)| f.re - y.re).collect::<Vec<f64>>());
+        }
+        residual_energy_phi(sig, g, &res)
+    };
+    let top = nn / 2 - 1;
+    if cut(top) > eta {
+        return None;
+    }
+    let (mut lo, mut hi) = (0usize, top);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if cut(mid) <= eta {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Some((lo, cut(lo)))
+}
+
+pub(super) fn min_window_phi(sig: &Signal, g: &[f64], lct: &Lct, eta: f64) -> Option<usize> {
+    min_window_phi_score(sig, g, lct, eta).map(|(radius, _)| radius)
+}
+
+#[test]
+fn lct_after_the_arcsinh_warp() {
+    let n = 2048usize;
+    let kappas: Vec<f64> = (-40..=40).map(|i| 0.1 * i as f64).collect();
+    let names: Vec<String> = match std::env::var("LAB_ROWS") {
+        Ok(v) => v.split(',').map(|s| s.to_string()).collect(),
+        Err(_) => ROWS.iter().map(|s| s.to_string()).collect(),
+    };
+    for name in names {
+        let r = load(&name);
+        let (sig, g) = signal_phi(&r, n, true);
+        let eta = 2e-6;
+        let mut line = String::new();
+        let mut radius_best = (usize::MAX, 0.0);
+        let mut energy_best = (usize::MAX, f64::INFINITY, 0.0_f64);
+        for &k in &kappas {
+            let scored = chirped_fourier(k, 2 * n, PI / n as f64).and_then(|l| min_window_phi_score(&sig, &g, &l, eta));
+            if let Some((w, e2)) = scored {
+                if w < radius_best.0 || (w == radius_best.0 && k == 0.0) {
+                    radius_best = (w, k);
+                }
+                if w < energy_best.0
+                    || (w == energy_best.0 && (e2 < energy_best.1 || (e2 == energy_best.1 && k.abs() < energy_best.2.abs())))
+                {
+                    energy_best = (w, e2, k);
+                }
+            }
+            if (k * 10.0).round() as i64 % 10 == 0 {
+                line.push_str(&format!(" {k:+.0}:{}", scored.map_or("-".to_string(), |(w, _)| w.to_string())));
+            }
+        }
+        eprintln!(
+            "LAB {name} arcsinh+LCT velocity eta {eta:.0e} best radius {} canonical kappa {:+.1}; plateau-energy kappa {:+.1} E2 {:.3e};{line}",
+            radius_best.0,
+            radius_best.1,
+            energy_best.2,
+            energy_best.1,
+        );
+    }
+}
+
+/// Window residual with a per-component parity mask (`None` keeps every Fourier index). `g` selects the φ-weights.
+fn window_residual(sig: &Signal, g: Option<&[f64]>, lct: &Lct, spectra: &[Vec<Complex<f64>>], w: usize, parity: &[Option<usize>]) -> f64 {
+    let nn = lct.n;
+    let mut res = Vec::with_capacity(sig.d);
+    for a in 0..sig.d {
+        let masked: Vec<Complex<f64>> = spectra[a]
+            .iter()
+            .enumerate()
+            .map(|(m, v)| {
+                let idx = (m as i64 - (nn / 2) as i64).unsigned_abs() as usize;
+                let kept = idx <= w && parity[a].map_or(true, |p| idx % 2 == p);
+                if kept { *v } else { Complex::new(0.0, 0.0) }
+            })
+            .collect();
+        let back = lct.adjoint(&masked).unwrap();
+        res.push(back.iter().zip(&sig.ext[a]).map(|(y, f)| f.re - y.re).collect::<Vec<f64>>());
+    }
+    match g {
+        Some(g) => residual_energy_phi(sig, g, &res),
+        None => residual_energy(sig, &res),
+    }
+}
+
+/// Number of retained Fourier indices `0..=w` of parity `p` (every index for `None`).
+fn kept_indices(w: usize, p: Option<usize>) -> usize {
+    match p {
+        None => w + 1,
+        Some(0) => w / 2 + 1,
+        Some(_) => (w + 1) / 2,
+    }
+}
+
+/// Per-component parity (about the symmetry centre) that carries the signal, `None` if neither does.
+fn component_parity(sig: &Signal, g: Option<&[f64]>, lct: &Lct, spectra: &[Vec<Complex<f64>>], eta: f64) -> Vec<Option<usize>> {
+    let top = lct.n / 2 - 1;
+    let none = vec![None; sig.d];
+    let full = window_residual(sig, g, lct, spectra, top, &none);
+    (0..sig.d)
+        .map(|a| {
+            let mut best: Option<(f64, usize)> = None;
+            for p in [0usize, 1] {
+                let mut par = none.clone();
+                par[a] = Some(p);
+                let e = window_residual(sig, g, lct, spectra, top, &par);
+                if best.map_or(true, |b| e < b.0) {
+                    best = Some((e, p));
+                }
+            }
+            let (e, p) = best?;
+            (e <= full + eta).then_some(p)
+        })
+        .collect()
+}
+
+/// Smallest window radius under a parity mask, with the retained dimension per component.
+fn min_window_parity(sig: &Signal, g: Option<&[f64]>, eta: f64) -> (Option<usize>, Option<usize>, Vec<Option<usize>>, f64) {
+    let n = sig.n;
+    let lct = chirped_fourier(0.0, 2 * n, PI / n as f64).expect("kappa 0");
+    let spectra: Vec<Vec<Complex<f64>>> = sig.ext.iter().map(|f| lct.forward(f).unwrap()).collect();
+    let parity = component_parity(sig, g, &lct, &spectra, eta);
+    let search = |par: &[Option<usize>]| -> Option<usize> {
+        let top = lct.n / 2 - 1;
+        if window_residual(sig, g, &lct, &spectra, top, par) > eta {
+            return None;
+        }
+        let (mut lo, mut hi) = (0usize, top);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if window_residual(sig, g, &lct, &spectra, mid, par) <= eta {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Some(lo)
+    };
+    let all = search(&vec![None; sig.d]);
+    let restricted = if parity.iter().all(|p| p.is_some()) { search(&parity) } else { None };
+    let masked: Vec<Option<usize>> = parity.iter().map(|p| p.or(Some(0))).collect();
+    let floor = window_residual(sig, g, &lct, &spectra, lct.n / 2 - 1, &masked);
+    (all, restricted, parity, floor)
+}
+
+fn hermite_set(count: usize, x: f64) -> Vec<f64> {
+    let mut out = vec![0.0; count];
+    out[0] = PI.powf(-0.25) * (-0.5 * x * x).exp();
+    if count > 1 {
+        out[1] = 2f64.sqrt() * x * out[0];
+    }
+    for n in 1..count.saturating_sub(1) {
+        out[n + 1] = (2.0 / (n as f64 + 1.0)).sqrt() * x * out[n] - (n as f64 / (n as f64 + 1.0)).sqrt() * out[n - 1];
+    }
+    out
+}
+
+/// Smallest Hermite–Gauss dimension per component (scale `mu`, centre `c`) that leaves `E² ≤ eta` for
+/// the velocity. `parity` keeps, per component, only the orders of that parity (`None` keeps every
+/// order); the dimension is the number of kept orders of a component.
+fn hermite_count(sig: &Signal, c: f64, mu: f64, eta: f64, kmax: usize, parity: Option<&[usize]>) -> Option<usize> {
+    let n = sig.n;
+    let h = PI / n as f64;
+    let d = sig.d;
+    let orders: Vec<Vec<usize>> = (0..d).map(|a| (0..kmax).filter(|k| parity.map_or(true, |p| k % 2 == p[a])).collect()).collect();
+    let mut coef = vec![vec![0.0; kmax]; d];
+    let basis: Vec<Vec<f64>> = (0..=n).map(|i| hermite_set(kmax, (PI * i as f64 / n as f64 - c) / mu)).collect();
+    for a in 0..d {
+        for i in 0..=n {
+            let w = if i == 0 || i == n { 0.5 * h } else { h };
+            let v = sig.ext[a][(n + i) % (2 * n)].re;
+            for k in 0..kmax {
+                coef[a][k] += w * v * basis[i][k] / mu.sqrt();
+            }
+        }
+    }
+    let energy_at = |kc: usize| -> f64 {
+        let mut res = Vec::with_capacity(d);
+        for a in 0..d {
+            let mut full = vec![0.0; 2 * n];
+            let used = &orders[a][..kc.min(orders[a].len())];
+            for i in 0..=n {
+                let mut s = 0.0;
+                for &k in used {
+                    s += coef[a][k] * basis[i][k] / mu.sqrt();
+                }
+                full[(n + i) % (2 * n)] = sig.ext[a][(n + i) % (2 * n)].re - s;
+            }
+            res.push(full);
+        }
+        residual_energy(sig, &res)
+    };
+    let top = orders.iter().map(|o| o.len()).max().unwrap_or(0);
+    if energy_at(top) > eta {
+        return None;
+    }
+    let (mut lo, mut hi) = (1usize, top);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if energy_at(mid) <= eta {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Some(lo)
+}
+
+/// Eigen-decomposition of a symmetric matrix (row-major `d × d`) by cyclic Jacobi sweeps.
+/// Returns the eigenvalues and the eigenvectors as the columns of a row-major matrix.
+fn jacobi_eigen(mut a: Vec<f64>, d: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut v = vec![0.0; d * d];
+    for i in 0..d {
+        v[i * d + i] = 1.0;
+    }
+    for _ in 0..60 {
+        let off: f64 = (0..d).flat_map(|i| (0..d).filter(move |&j| j != i).map(move |j| (i, j))).map(|(i, j)| a[i * d + j].powi(2)).sum();
+        let diag: f64 = (0..d).map(|i| a[i * d + i].powi(2)).sum();
+        if off <= 1e-28 * (diag + off) {
+            break;
+        }
+        for p in 0..d {
+            for q in p + 1..d {
+                let apq = a[p * d + q];
+                if apq == 0.0 {
+                    continue;
+                }
+                let theta = (a[q * d + q] - a[p * d + p]) / (2.0 * apq);
+                let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+                let t = if theta == 0.0 { 1.0 } else { t };
+                let c = 1.0 / (t * t + 1.0).sqrt();
+                let sn = t * c;
+                for k in 0..d {
+                    let (akp, akq) = (a[k * d + p], a[k * d + q]);
+                    a[k * d + p] = c * akp - sn * akq;
+                    a[k * d + q] = sn * akp + c * akq;
+                }
+                for k in 0..d {
+                    let (apk, aqk) = (a[p * d + k], a[q * d + k]);
+                    a[p * d + k] = c * apk - sn * aqk;
+                    a[q * d + k] = sn * apk + c * aqk;
+                }
+                for k in 0..d {
+                    let (vkp, vkq) = (v[k * d + p], v[k * d + q]);
+                    v[k * d + p] = c * vkp - sn * vkq;
+                    v[k * d + q] = sn * vkp + c * vkq;
+                }
+            }
+        }
+    }
+    ((0..d).map(|i| a[i * d + i]).collect(), v)
+}
+
+/// Fit an orthogonal mirror map `S` with `f(π − t) = S f(t)` on the signal subspace (orthogonal
+/// Procrustes through the polar factor of `Σ f(π − t) f(t)ᵀ`) and rotate the coordinates into the
+/// eigenvectors of `S`, which have definite parity about the half-period midpoint. The rotation is
+/// orthogonal and `E²` weights every coordinate equally, so `E²` is unchanged.
+/// Returns the rotated signal, the relative mirror mismatch and the number of coordinates with
+/// eigenvalue `−1`.
+fn mirror_adapt(sig: &Signal) -> Option<(Signal, f64, usize)> {
+    let n = sig.n;
+    let d = sig.d;
+    let v = |a: usize, i: usize| sig.ext[a][(n + i) % (2 * n)].re;
+    let total: f64 = (0..d).map(|a| (0..=n).map(|i| v(a, i) * v(a, i)).sum::<f64>()).sum();
+    let mut c = vec![0.0; d * d];
+    for a in 0..d {
+        for b in 0..d {
+            c[a * d + b] = (0..=n).map(|i| v(a, n - i) * v(b, i)).sum();
+        }
+    }
+    let mut ctc = vec![0.0; d * d];
+    for a in 0..d {
+        for b in 0..d {
+            ctc[a * d + b] = (0..d).map(|k| c[k * d + a] * c[k * d + b]).sum();
+        }
+    }
+    let (sigma2, w) = jacobi_eigen(ctc, d);
+    let top = sigma2.iter().cloned().fold(0.0f64, f64::max);
+    let mut s = vec![0.0; d * d];
+    for j in 0..d {
+        if sigma2[j] <= 1e-10 * top {
+            continue;
+        }
+        let sg = sigma2[j].sqrt();
+        let wj: Vec<f64> = (0..d).map(|k| w[k * d + j]).collect();
+        let uj: Vec<f64> = (0..d).map(|a| (0..d).map(|b| c[a * d + b] * wj[b]).sum::<f64>() / sg).collect();
+        for a in 0..d {
+            for b in 0..d {
+                s[a * d + b] += uj[a] * wj[b];
+            }
+        }
+    }
+    let mismatch: f64 = (0..=n)
+        .map(|i| (0..d).map(|a| (v(a, n - i) - (0..d).map(|b| s[a * d + b] * v(b, i)).sum::<f64>()).powi(2)).sum::<f64>())
+        .sum::<f64>()
+        / total;
+    let asym: f64 = (0..d).flat_map(|a| (0..d).map(move |b| (a, b))).map(|(a, b)| (s[a * d + b] - s[b * d + a]).powi(2)).sum::<f64>();
+    if mismatch > 1e-4 || asym > 1e-8 * d as f64 {
+        eprintln!("LAB mirror fit rejected: relative mismatch {mismatch:.3e}, asymmetry {asym:.3e}");
+        return None;
+    }
+    let (evals, q) = jacobi_eigen(s, d);
+    let mut ext: Vec<Vec<Complex<f64>>> = Vec::with_capacity(d);
+    let mut minus = 0usize;
+    for j in 0..d {
+        if evals[j] < 0.0 {
+            minus += evals[j].abs().round() as usize;
+        }
+        let col: Vec<f64> = (0..d).map(|a| q[a * d + j]).collect();
+        ext.push((0..2 * n).map(|t| (0..d).fold(Complex::new(0.0, 0.0), |acc, a| acc + sig.ext[a][t] * col[a])).collect());
+    }
+    Some((Signal { d, n, ext, velocity: sig.velocity, beta: sig.beta, omega_max: sig.omega_max }, mismatch, minus))
+}
+
+/// Mirror-adapt the signal, then keep only the dominant mirror parity of every adapted component
+/// (the parity-violating part is solver noise of relative size `worst`). Returns the signal, a note
+/// and the `E²` of the discarded part.
+fn adapted(sig: Signal, g: Option<&[f64]>) -> (Signal, String, f64) {
+    let Some((mut out, worst, pairs)) = mirror_adapt(&sig) else {
+        return (sig, "no orthogonal mirror map within 1e-4".to_string(), 0.0);
+    };
+    let n = out.n;
+    let mut removed: Vec<Vec<f64>> = Vec::with_capacity(out.d);
+    for a in 0..out.d {
+        let half: Vec<f64> = (0..=n).map(|i| out.ext[a][(n + i) % (2 * n)].re).collect();
+        let mirrored: Vec<f64> = (0..=n).map(|i| half[n - i]).collect();
+        let even: f64 = half.iter().zip(&mirrored).map(|(x, m)| (0.5 * (x + m)).powi(2)).sum();
+        let odd: f64 = half.iter().zip(&mirrored).map(|(x, m)| (0.5 * (x - m)).powi(2)).sum();
+        let p = if even >= odd { 1.0 } else { -1.0 };
+        let kept: Vec<f64> = half.iter().zip(&mirrored).map(|(x, m)| 0.5 * (x + p * m)).collect();
+        let mut res = vec![0.0; 2 * n];
+        for j in 0..2 * n {
+            let i = (j as i64 - n as i64).unsigned_abs() as usize;
+            let sign = if out.velocity && j < n { -1.0 } else { 1.0 };
+            res[j] = sign * (half[i] - kept[i]);
+            out.ext[a][j] = Complex::new(sign * kept[i], 0.0);
+        }
+        removed.push(res);
+    }
+    let discarded = match g {
+        Some(g) => residual_energy_phi(&out, g, &removed),
+        None => residual_energy(&out, &removed),
+    };
+    (out, format!("mirror-adapted ({pairs} odd coordinates, mismatch {worst:.2e}, discarded E2 {discarded:.2e})"), discarded)
+}
+
+#[test]
+fn parity_recount() {
+    let n: usize = std::env::var("LAB_PANELS").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+    let names: Vec<String> = match std::env::var("LAB_ROWS") {
+        Ok(v) => v.split(',').map(|s| s.to_string()).collect(),
+        Err(_) => ROWS.iter().map(|s| s.to_string()).collect(),
+    };
+    for name in names {
+        let r = load(&name);
+        let eta = 2e-6;
+        for (label, built) in [("cosine", (signal(&r, n, true), None)), ("arcsinh", {
+            let (sig, g) = signal_phi(&r, n, true);
+            (sig, Some(g))
+        })] {
+            let (sig, g) = built;
+            let raw = min_window_parity(&sig, g.as_deref(), eta).0;
+            let (sig, note, _) = adapted(sig, g.as_deref());
+            let (all, restricted, parity, floor) = min_window_parity(&sig, g.as_deref(), eta);
+            let kept = restricted.and_then(|w| parity.iter().map(|p| kept_indices(w, *p)).max());
+            eprintln!("LAB {name} {label} {note}: raw all-modes radius {raw:?}; symmetrised all-modes radius {all:?}; restricted radius {restricted:?}; kept per component (largest) {kept:?}; parity floor E2 {floor:.3e}");
+        }
+    }
+}
+
+/// Hermite–Gauss coefficient energy of each component on the even and the odd orders about the centre.
+fn hermite_parity(sig: &Signal, c: f64, mu: f64, kmax: usize) -> Vec<usize> {
+    let n = sig.n;
+    let h = PI / n as f64;
+    let basis: Vec<Vec<f64>> = (0..=n).map(|i| hermite_set(kmax, (PI * i as f64 / n as f64 - c) / mu)).collect();
+    (0..sig.d)
+        .map(|a| {
+            let mut energy = [0.0f64; 2];
+            for k in 0..kmax {
+                let mut cf = 0.0;
+                for i in 0..=n {
+                    let w = if i == 0 || i == n { 0.5 * h } else { h };
+                    cf += w * sig.ext[a][(n + i) % (2 * n)].re * basis[i][k] / mu.sqrt();
+                }
+                energy[k % 2] += cf * cf;
+            }
+            if energy[0] >= energy[1] { 0 } else { 1 }
+        })
+        .collect()
+}
+
+#[test]
+fn hermite_gauss_basis_counts() {
+    let n: usize = std::env::var("LAB_PANELS").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+    let kmax: usize = std::env::var("LAB_KMAX").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
+    let names: Vec<String> = match std::env::var("LAB_ROWS") {
+        Ok(v) => v.split(',').map(|s| s.to_string()).collect(),
+        Err(_) => ROWS.iter().map(|s| s.to_string()).collect(),
+    };
+    for name in names {
+        let r = load(&name);
+        let sig = signal(&r, n, true);
+        let (sym, note, _) = adapted(signal(&r, n, true), None);
+        let eta = 2e-6;
+        let mus: Vec<f64> = (0..24).map(|i| 0.02 * 1.18f64.powi(i)).collect();
+        let centres: Vec<f64> = (0..21).map(|i| 0.5 * PI + (i as f64 - 10.0) * 0.08).collect();
+        let mut best_all: Option<(usize, f64, f64)> = None;
+        let mut best_par: Option<(usize, f64, f64)> = None;
+        for &mu in &mus {
+            for &c in &centres {
+                if let Some(k) = hermite_count(&sig, c, mu, eta, kmax, None) {
+                    if best_all.map_or(true, |b| k < b.0) {
+                        best_all = Some((k, mu, c));
+                    }
+                }
+                let parity = hermite_parity(&sym, c, mu, kmax);
+                if let Some(k) = hermite_count(&sym, c, mu, eta, kmax, Some(&parity)) {
+                    if best_par.map_or(true, |b| k < b.0) {
+                        best_par = Some((k, mu, c));
+                    }
+                }
+            }
+        }
+        eprintln!("LAB {name} hermite-gauss all-orders {best_all:?}; parity-restricted ({note}) {best_par:?}; theta* {:.3}", r.map.theta_star);
+    }
+}
+
+pub(super) struct Forced {
+    pub k: usize,
+    pub forces: u64,
+    pub orbit_hvps: u64,
+    pub newton: usize,
+    pub rungs: usize,
+    pub action: f64,
+    pub b_int: f64,
+    pub rate: Option<Result<ColdRate, SiError>>,
+}
+
+fn forced_run<P: Pes>(pes: &mut P, sys: &ColdSystem<'_>, beta: f64, finish_too: bool) -> Result<Forced, SiError> {
+    let orbit = cold_orbit(pes, sys, beta, ColdOptions::default())?;
+    let mut out = Forced {
+        k: orbit.point.k_count,
+        forces: orbit.forces,
+        orbit_hvps: orbit.hvps,
+        newton: orbit.newton_steps,
+        rungs: orbit.rungs,
+        action: orbit.local.eval.action,
+        b_int: orbit.local.eval.b_int,
+        rate: None,
+    };
+    if finish_too {
+        out.rate = Some(finish(pes, sys, &orbit, beta, cold_budget_half()));
+    }
+    Ok(out)
+}
+
+pub(super) fn forced_runner(name: &str) -> Box<dyn FnMut(Option<usize>, Option<f64>, bool) -> Result<Forced, SiError>> {
+    let (system, t) = name.split_once('_').unwrap();
+    let t: f64 = t.parse().unwrap();
+    let beta = 1.0 / (spectral::KB_DEFAULT * t);
+    let set = |k: Option<usize>, sigma: Option<f64>| {
+        FORCED_K.with(|c| c.set(k));
+        NO_DOUBLING.with(|c| c.set(k.is_some()));
+        FIXED_MAP.with(|c| c.set(sigma));
+    };
+    if system == "proton" {
+        let masses = coupled_masses();
+        let mut pes = CoupledWell::new(1.0);
+        let x_ts = vec![0.0, 0.0];
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        Box::new(move |k, sigma, fin| {
+            set(k, sigma);
+            let sys = ColdSystem { masses: &masses, x_ts: &x_ts, e_ts, molecule: false };
+            forced_run(&mut pes, &sys, beta, fin)
+        })
+    } else {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut pes = crate::cbe::CbePes::open(&root.join("../../build/libcbe.so")).unwrap();
+        let x_ts = read_le(&root.join("testdata/cbe_saddle_x.f64"));
+        let masses = crate::cbe::masses();
+        let e_ts = pes.evaluate(&x_ts, 1, x_ts.len(), 0).energy[0];
+        Box::new(move |k, sigma, fin| {
+            set(k, sigma);
+            let sys = ColdSystem { masses: &masses, x_ts: &x_ts, e_ts, molecule: true };
+            forced_run(&mut pes, &sys, beta, fin)
+        })
+    }
+}
+
+#[test]
+fn forced_k_counts() {
+    let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("lock");
+    SKIP.with(|c| c.set(true));
+    let names: Vec<String> = match std::env::var("LAB_ROWS") {
+        Ok(v) => v.split(',').map(|s| s.to_string()).collect(),
+        Err(_) => ROWS.iter().map(|s| s.to_string()).collect(),
+    };
+    let ks: Vec<usize> = std::env::var("LAB_KS").map(|v| v.split(',').map(|s| s.parse().unwrap()).collect()).unwrap_or_else(|_| vec![16, 24, 32, 48, 64, 96, 128, 192]);
+    let fam: Vec<String> = std::env::var("LAB_FAM").map(|v| v.split(',').map(|s| s.to_string()).collect()).unwrap_or_else(|_| vec!["chirp".to_string(), "cosine".to_string()]);
+    for name in names {
+        let mut run = forced_runner(&name);
+        let can_finish = !name.starts_with("proton_20");
+        let reference = run(None, None, can_finish);
+        let (ref_ln, ref_action) = match &reference {
+            Ok(f) => (f.rate.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r.log_kappa), f.action),
+            Err(e) => {
+                eprintln!("LAB {name} default run failed: {e}");
+                continue;
+            }
+        };
+        let f = reference.as_ref().unwrap();
+        eprintln!("LAB {name} default k {} forces {} orbit_hvps {} newton {} rungs {} ln {:?}", f.k, f.forces, f.orbit_hvps, f.newton, f.rungs, ref_ln);
+        for family in &fam {
+            for &k in &ks {
+                let sigma = if family == "cosine" { Some(1.0e9) } else { None };
+                let t0 = std::time::Instant::now();
+                match run(Some(k), sigma, can_finish) {
+                    Ok(f) => {
+                        let (ln, bar, hvps, index) = match &f.rate {
+                            Some(Ok(r)) => (Some(r.log_kappa), Some(r.bar), Some(r.hvps), Some(r.index_one_count)),
+                            Some(Err(e)) => {
+                                eprintln!("LAB   finish error {e}");
+                                (None, None, None, None)
+                            }
+                            None => (None, None, None, None),
+                        };
+                        eprintln!(
+                            "LAB {name} {family} K={k}: forces {} orbit_hvps {} hvps {:?} newton {} rungs {} dln {:?} dS {:+.3e} bar {:?} index {:?} wall {:?}",
+                            f.forces, f.orbit_hvps, hvps, f.newton, f.rungs,
+                            ln.zip(ref_ln).map(|(a, b)| a - b),
+                            -(f.action - ref_action), bar, index, t0.elapsed()
+                        );
+                    }
+                    Err(e) => eprintln!("LAB {name} {family} K={k}: error {e}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn solver_counts_cosine_vs_chirp() {
+    let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("lock");
+    SKIP.with(|c| c.set(true));
+    let names: Vec<String> = match std::env::var("LAB_ROWS") {
+        Ok(v) => v.split(',').map(|s| s.to_string()).collect(),
+        Err(_) => ROWS.iter().map(|s| s.to_string()).collect(),
+    };
+    for name in names {
+        let mut run = forced_runner(&name);
+        let can_finish = !name.starts_with("proton_20");
+        for (family, sigma) in [("chirp", None), ("cosine", Some(1.0e9))] {
+            let t0 = std::time::Instant::now();
+            match run(None, sigma, can_finish) {
+                Ok(f) => {
+                    let (ln, bar, hvps) = match &f.rate {
+                        Some(Ok(r)) => (Some(r.log_kappa), Some(r.bar), Some(r.hvps)),
+                        Some(Err(e)) => {
+                            eprintln!("LAB   finish error {e}");
+                            (None, None, None)
+                        }
+                        None => (None, None, None),
+                    };
+                    eprintln!("LAB COUNTS {name} {family}: k {} forces {} orbit_hvps {} hvps {:?} newton {} rungs {} ln {:?} bar {:?} action {:.9} wall {:?}", f.k, f.forces, f.orbit_hvps, hvps, f.newton, f.rungs, ln, bar, f.action, t0.elapsed());
+                }
+                Err(e) => eprintln!("LAB COUNTS {name} {family}: error {e}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn bar_data() {
+    let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("lock");
+    let names: Vec<String> = match std::env::var("LAB_ROWS") {
+        Ok(v) => v.split(',').map(|s| s.to_string()).collect(),
+        Err(_) => ROWS.iter().map(|s| s.to_string()).collect(),
+    };
+    let ks = [6usize, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96, 128, 160, 192, 256];
+    let n = 4096usize;
+    for name in names {
+        let terms_only = name.starts_with("proton_20");
+        TERMS_ONLY.with(|c| c.set(terms_only));
+        let (r, mut run) = runner(&name);
+        let d = r.d();
+        let omega = 2.0 * PI / r.beta;
+        let base = run(&r.coeff);
+        let (base_action, base_b) = TERMS.with(|c| c.get());
+        let base_rate = base.ok();
+        // E(K) for both families
+        let (q, _) = r.samples(n);
+        let c = chirp::cosine_coefficients(&q, n + 1, d, n);
+        let mut cos_tail = vec![0.0; n + 2];
+        for k in (0..=n).rev() {
+            let mut sm = 0.0;
+            for a in 0..d {
+                sm += c[k * d + a] * c[k * d + a];
+            }
+            let weight = if k == 0 { PI * r.omega_max * r.omega_max / omega } else { 0.5 * PI * (omega * (k * k) as f64 + r.omega_max * r.omega_max / omega) };
+            cos_tail[k] = cos_tail[k + 1] + weight * sm;
+        }
+        let mut e = vec![0.0; (n + 1) * d];
+        let mut ep = vec![0.0; (n + 1) * d];
+        let mut chirp_tail = vec![0.0; r.k + 1];
+        let phis: Vec<f64> = (0..=n).map(|i| r.map.forward(PI * i as f64 / n as f64)).collect();
+        let gs: Vec<f64> = phis.iter().map(|&p| r.map.inverse(p).g).collect();
+        for k in (0..r.k).rev() {
+            for i in 0..=n {
+                let (sn, cs) = (k as f64 * phis[i]).sin_cos();
+                for a in 0..d {
+                    let w = r.masses[a].sqrt();
+                    e[i * d + a] += w * r.coeff[k * d + a] * cs;
+                    ep[i * d + a] += -w * (k as f64) * r.coeff[k * d + a] * sn / gs[i];
+                }
+            }
+            chirp_tail[k] = energy(&e, &ep, d, n, r.beta, r.omega_max);
+        }
+        let cth = theta_cosines(&r, n);
+        for &kk in &ks {
+            for family in ["cosine", "chirp"] {
+                if family == "chirp" && kk >= r.k {
+                    continue;
+                }
+                let coeff = if family == "cosine" {
+                    to_chirp_basis(&r, &|th: &[f64]| spectral::cosine_at(&cth, kk, d, th))
+                } else {
+                    let mut cut = vec![0.0; r.k * d];
+                    cut[..kk * d].copy_from_slice(&r.coeff[..kk * d]);
+                    cut
+                };
+                let res = run(&coeff);
+                let (action, b_int) = TERMS.with(|c| c.get());
+                let e2 = if family == "cosine" { cos_tail[kk] } else { chirp_tail[kk] };
+                let phase = |b: f64| spectral::thermal_phase(b).unwrap_or(f64::NAN);
+                let dphase = phase(b_int) - phase(base_b);
+                match (&res, &base_rate) {
+                    (Ok(x), Some(b)) => eprintln!(
+                        "LAB BAR {name} {family} {kk} E2 {e2:.6e} dS {:+.6e} ddet {:+.6e} dphase {:+.6e} drot {:+.6e} dln {:+.6e}",
+                        -(x.action - b.action), x.log_det - b.log_det, x.phase - b.phase, x.log_rot - b.log_rot, x.log_kappa - b.log_kappa
+                    ),
+                    (_, None) | (Err(_), _) if terms_only => eprintln!(
+                        "LAB BAR {name} {family} {kk} E2 {e2:.6e} dS {:+.6e} ddet NaN dphase {dphase:+.6e} drot NaN dln NaN",
+                        -(action - base_action)
+                    ),
+                    (Err(err), _) => eprintln!("LAB BAR {name} {family} {kk} E2 {e2:.6e} error {err}"),
+                    (Ok(_), None) => eprintln!("LAB BAR {name} {family} {kk} E2 {e2:.6e} base-missing"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gradient_probe() {
+    let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("lock");
+    let name = std::env::var("LAB_ROW").expect("LAB_ROW");
+    let kmax: usize = std::env::var("LAB_KMAX").ok().and_then(|v| v.parse().ok()).unwrap_or(48);
+    let ep: f64 = std::env::var("LAB_EP").ok().and_then(|v| v.parse().ok()).unwrap_or(2e-3);
+    let (r, mut run) = runner(&name);
+    let d = r.d();
+    let omega = 2.0 * PI / r.beta;
+    let base = run(&r.coeff).expect("base");
+    let n = 4096usize;
+    let cth = theta_cosines(&r, n);
+    let nfull = (r.k * 2).min(n);
+    for k in 0..kmax {
+        let weight = if k == 0 { PI * r.omega_max * r.omega_max / omega } else { 0.5 * PI * (omega * (k * k) as f64 + r.omega_max * r.omega_max / omega) };
+        for a in 0..d {
+            let c = ep / (weight.sqrt() * r.masses[a].sqrt());
+            let mut dln = [0.0f64; 2];
+            for (s, sign) in [1.0f64, -1.0].iter().enumerate() {
+                let coeff = to_chirp_basis(&r, &|th: &[f64]| {
+                    let mut v = spectral::cosine_at(&cth, nfull, d, th);
+                    for (i, &t) in th.iter().enumerate() {
+                        v[i * d + a] += sign * c * (k as f64 * t).cos();
+                    }
+                    v
+                });
+                dln[s] = match run(&coeff) {
+                    Ok(x) => x.log_kappa - base.log_kappa,
+                    Err(_) => f64::NAN,
+                };
+            }
+            eprintln!("LAB GRAD {name} k {k} a {a} g {:+.6e} even {:+.3e}", (dln[0] - dln[1]) / (2.0 * ep), 0.5 * (dln[0] + dln[1]));
+        }
+    }
+}

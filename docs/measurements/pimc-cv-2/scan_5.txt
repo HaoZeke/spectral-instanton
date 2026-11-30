@@ -1,0 +1,4 @@
+== no Newton refinement :: --log2 10,7,5,4 --refine 0 --inflate-modes 4 --inflate 1.5
+kink v0 1 omega_t 10 T 17.677670 end 4.933071491 ln_k_stay -5.7123487258 ln_k_cross -12.1537405012 bar_kink 3.148e-3 (stat 1.611e-3 bead 1.623e-4 lambda 1.348e-3 quad 2.657e-5) bar_vac 9.787e-4 (stat 9.471e-4 bead 1.504e-5 lambda 1.652e-5)
+ln_k_cross_leading -12.1929731429
+cost kink forces 30426 hvps 30426 mc 13597440 total 13658292 | vacuum forces 956 hvps 956 mc 14503936

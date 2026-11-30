@@ -1,0 +1,37 @@
+cff-version: 1.2.0
+message: >-
+  If you use this software, please cite the article given under
+  preferred-citation.
+type: software
+title: spectral-instanton
+abstract: >-
+  Instanton tunnelling factors for chemical reaction rates from a dealiased
+  cosine orbit and a Hill determinant, with a stopping bar on every reported
+  ln kappa.
+version: 0.2.0
+license:
+  - MIT
+  - Apache-2.0
+repository-code: "https://github.com/lode-org/spectral-instanton"
+keywords:
+  - instanton
+  - tunnelling
+  - reaction rates
+  - ring-polymer
+authors:
+  - family-names: Goswami
+    given-names: Rohit
+    email: rgoswami@ieee.org
+    orcid: "https://orcid.org/0000-0002-2393-8056"
+    affiliation: "TurtleTech ehf"
+preferred-citation:
+  type: article
+  title: >-
+    Dealiased cosine instantons with a Hill determinant
+    for ring-polymer tunneling factors
+  authors:
+    - family-names: Goswami
+      given-names: Rohit
+      email: rgoswami@ieee.org
+      orcid: "https://orcid.org/0000-0002-2393-8056"
+      affiliation: "TurtleTech ehf"

@@ -1,0 +1,32 @@
+v0 0.75 wT 10
+kink v0 0.75 omega_t 10 T 17.677670 end 4.272165230 ln_k_stay -5.6622279294 ln_k_cross -9.8918864583 bar_kink 3.393e-3 (stat 1.800e-3 bead 4.050e-5 lambda 1.543e-3 quad 9.437e-6) bar_vac 1.168e-3 (stat 1.146e-3 bead 9.351e-6 lambda 1.247e-5)
+ln_k_cross_leading -9.9526403159
+cost kink forces 152130 hvps 152130 mc 13597440 total 13901700 | vacuum forces 4780 hvps 4780 mc 14503936
+v0 0.75 wT 14
+kink v0 0.75 omega_t 14 T 24.748737 end 4.322237084 ln_k_stay -7.5656000995 ln_k_cross -11.2662289803 bar_kink 4.430e-3 (stat 2.569e-3 bead 1.529e-4 lambda 1.645e-3 quad 6.364e-5) bar_vac 2.820e-3 (stat 2.807e-3 bead 1.169e-5 lambda 1.673e-6)
+ln_k_cross_leading -11.4241355840
+cost kink forces 152130 hvps 152130 mc 13597440 total 13901700 | vacuum forces 4780 hvps 4780 mc 14503936
+v0 1 wT 10
+kink v0 1 omega_t 10 T 17.677670 end 4.933071491 ln_k_stay -5.7123470314 ln_k_cross -12.1536213758 bar_kink 3.261e-3 (stat 1.648e-3 bead 3.015e-5 lambda 1.580e-3 quad 2.925e-6) bar_vac 9.651e-4 (stat 9.408e-4 bead 7.773e-6 lambda 1.654e-5)
+ln_k_cross_leading -12.2012093839
+cost kink forces 152130 hvps 152130 mc 13597440 total 13901700 | vacuum forces 4780 hvps 4780 mc 14503936
+v0 1 wT 14
+kink v0 1 omega_t 14 T 24.748737 end 4.990889488 ln_k_stay -7.6446485956 ln_k_cross -13.5380098632 bar_kink 3.462e-3 (stat 1.591e-3 bead 1.141e-4 lambda 1.681e-3 quad 7.641e-5) bar_vac 2.061e-3 (stat 2.050e-3 bead 9.313e-6 lambda 1.780e-6)
+ln_k_cross_leading -13.6575215716
+cost kink forces 152130 hvps 152130 mc 13597440 total 13901700 | vacuum forces 4780 hvps 4780 mc 14503936
+v0 1.5 wT 10
+kink v0 1.5 omega_t 10 T 17.677670 end 6.041754009 ln_k_stay -5.7604409012 ln_k_cross -16.7349033812 bar_kink 3.122e-3 (stat 1.510e-3 bead 1.942e-5 lambda 1.589e-3 quad 3.135e-6) bar_vac 7.780e-4 (stat 7.472e-4 bead 6.111e-6 lambda 2.468e-5)
+ln_k_cross_leading -16.7682787020
+cost kink forces 152130 hvps 152130 mc 13597440 total 13901700 | vacuum forces 4780 hvps 4780 mc 14503936
+v0 1.5 wT 14
+kink v0 1.5 omega_t 14 T 24.748737 end 6.112566304 ln_k_stay -7.7188681799 ln_k_cross -18.1204456174 bar_kink 3.013e-3 (stat 1.130e-3 bead 7.594e-5 lambda 1.690e-3 quad 1.172e-4) bar_vac 1.503e-3 (stat 1.493e-3 bead 7.808e-6 lambda 1.993e-6)
+ln_k_cross_leading -18.2011620191
+cost kink forces 152130 hvps 152130 mc 13597440 total 13901700 | vacuum forces 4780 hvps 4780 mc 14503936
+v0 2 wT 10
+kink v0 2 omega_t 10 T 17.677670 end 6.976416606 ln_k_stay -5.7842487454 ln_k_cross -21.3559291634 bar_kink 3.083e-3 (stat 1.449e-3 bead 1.411e-5 lambda 1.599e-3 quad 2.146e-5) bar_vac 6.758e-4 (stat 6.378e-4 bead 5.183e-6 lambda 3.281e-5)
+ln_k_cross_leading -21.3817166084
+cost kink forces 152130 hvps 152130 mc 13597440 total 13901700 | vacuum forces 4780 hvps 4780 mc 14503936
+v0 2 wT 14
+kink v0 2 omega_t 14 T 24.748737 end 7.058183602 ln_k_stay -7.7544263319 ln_k_cross -22.7356635118 bar_kink 3.022e-3 (stat 1.054e-3 bead 5.717e-5 lambda 1.736e-3 quad 1.749e-4) bar_vac 1.246e-3 (stat 1.237e-3 bead 7.058e-6 lambda 2.207e-6)
+ln_k_cross_leading -22.7967655880
+cost kink forces 152130 hvps 152130 mc 13597440 total 13901700 | vacuum forces 4780 hvps 4780 mc 14503936

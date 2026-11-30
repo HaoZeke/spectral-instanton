@@ -1,0 +1,3903 @@
+//! Cosine instanton from the saddle: bracket, Newton, beta continuation.
+
+use crate::counter::CallCounter;
+use crate::error::SiError;
+use crate::galerkin::{self, dealias_m, HALVING};
+use crate::linalg;
+use crate::newton::NewtonIterate;
+use crate::pes::{Pes, Phase};
+use crate::spectral::{self, PI};
+
+/// Largest cosine count `converge_cosines` will build.
+pub const COSINE_LIMIT: usize = 4096;
+
+pub struct Instanton {
+    pub coeff: Vec<f64>,
+    pub tangent: Vec<f64>,
+    pub k_count: usize,
+    pub n_dof: usize,
+    /// Negative eigenvalues of the projected Jacobian, after the border count.
+    pub index: i32,
+    /// True when the orbit at the requested beta came straight from the saddle.
+    pub from_saddle: bool,
+    /// Newton iterations that produced the coefficients, in the order taken.
+    ///
+    /// Diagnostics only. The coefficients do not depend on this record.
+    /// A cosine doubling starts a new Newton solve, so [`NewtonIterate::iteration`]
+    /// restarts at zero there.
+    pub newton: Vec<NewtonIterate>,
+}
+
+impl Instanton {
+    /// The per-iteration Newton record, in the order the steps were taken.
+    pub fn newton_history(&self) -> &[NewtonIterate] {
+        &self.newton
+    }
+}
+
+fn mass_dot(mode: &[f64], masses: &[f64]) -> f64 {
+    let mut mdot = 0.0;
+    for (component, mass) in mode.iter().zip(masses) {
+        mdot += component * mass * component;
+    }
+    mdot
+}
+
+fn unstable_curvature(mode: &[f64], masses: &[f64], beta: f64, rayleigh: f64) -> f64 {
+    let nu1 = 2.0 * PI / beta;
+    0.5 * beta * (nu1 * nu1 * mass_dot(mode, masses) + rayleigh)
+}
+
+/// Period at which the first Matsubara spring cancels `rayleigh`.
+///
+/// `rayleigh` is `mode · H mode`. It is negative on the unstable mode.
+/// A larger period is further below this crossover.
+fn crossover_beta(mode: &[f64], masses: &[f64], rayleigh: f64) -> Result<f64, SiError> {
+    if !(rayleigh < 0.0) {
+        return Err(SiError::value(
+            "beta is not below the crossover; the saddle is the only orbit",
+        ));
+    }
+    let mdot = mass_dot(mode, masses);
+    if !(mdot > 0.0) {
+        return Err(SiError::runtime("the unstable mode has no mass"));
+    }
+    Ok(2.0 * PI * (mdot / -rayleigh).sqrt())
+}
+
+/// How the amplitude of the two-cosine seed is located between a falling and
+/// a rising slope. Bisection reproduces the reference implementation call for
+/// call; the secant (Illinois regula falsi) spends fewer slopes, each of which
+/// is one oracle batch on a CPMD surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmplitudeRoot {
+    Bisection,
+    Secant,
+}
+
+static AMPLITUDE_ROOT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Select the amplitude root finder for every later `find_instanton`.
+pub fn set_amplitude_root(root: AmplitudeRoot) {
+    AMPLITUDE_ROOT.store(root as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A bracket already measured on this surface: `(lo, slope_lo, hi, slope_hi)`
+/// with a falling slope at `lo` and a rising one at `hi`. The next
+/// `find_instanton` from the saddle starts its secant steps there instead of
+/// climbing the doubling ladder; the entry is consumed by that call.
+static AMPLITUDE_BRACKET: std::sync::Mutex<Option<(f64, f64, f64, f64)>> =
+    std::sync::Mutex::new(None);
+
+pub fn set_amplitude_bracket(bracket: Option<(f64, f64, f64, f64)>) {
+    *AMPLITUDE_BRACKET.lock().unwrap() = bracket;
+}
+
+fn take_amplitude_bracket() -> Option<(f64, f64, f64, f64)> {
+    AMPLITUDE_BRACKET.lock().unwrap().take()
+}
+
+pub fn amplitude_root() -> AmplitudeRoot {
+    match AMPLITUDE_ROOT.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => AmplitudeRoot::Secant,
+        _ => AmplitudeRoot::Bisection,
+    }
+}
+
+fn slope_amp<P: Pes>(
+    amp: f64,
+    x_ts: &[f64],
+    mode: &[f64],
+    masses: &[f64],
+    beta: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+) -> Result<f64, SiError> {
+    let coeff = spectral::initial_coefficients(x_ts, mode, amp, 2);
+    let m = dealias_m(2);
+    let g = galerkin::galerkin_cc(&coeff, 2, beta, masses, pes, counter, false, m)?;
+    let d = mode.len();
+    let mut s = 0.0;
+    for a in 0..d {
+        s += g.residual[d + a] * mode[a];
+    }
+    Ok(s)
+}
+
+pub fn bracket_amplitude<P: Pes>(
+    x_ts: &[f64],
+    mode: &[f64],
+    masses: &[f64],
+    beta: f64,
+    rayleigh: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+) -> Result<f64, SiError> {
+    let curv = unstable_curvature(mode, masses, beta, rayleigh);
+    if curv >= 0.0 {
+        return Err(SiError::value(
+            "beta is not below the crossover; the saddle is the only orbit",
+        ));
+    }
+    let (mut lo, mut f_lo, mut hi, mut f_hi) = match take_amplitude_bracket() {
+        Some((lo, f_lo, hi, f_hi)) if lo > 0.0 && hi > lo && f_lo < 0.0 && f_hi > 0.0 => {
+            eprintln!("amplitude bracket given: [{lo:.4e}, {hi:.4e}] slopes [{f_lo:.3e}, {f_hi:.3e}]");
+            (lo, f_lo, hi, f_hi)
+        }
+        Some(b) => return Err(SiError::value(format!("amplitude bracket {b:?} must have lo < hi with a falling slope at lo and a rising one at hi"))),
+        None => {
+            let mut lo = (2.0 * tol / curv.abs()).sqrt();
+            let mut f_lo = slope_amp(lo, x_ts, mode, masses, beta, pes, counter)?;
+            eprintln!("amplitude bracket: slope at {lo:.4e} is {f_lo:.3e}");
+            if f_lo >= 0.0 {
+                return Err(SiError::runtime(
+                    "the action does not fall along the unstable cosine",
+                ));
+            }
+            let mut hi = 2.0 * lo;
+            let mut f_hi = slope_amp(hi, x_ts, mode, masses, beta, pes, counter)?;
+            eprintln!("amplitude bracket: slope at {hi:.4e} is {f_hi:.3e}");
+            let mut guard = 0;
+            while f_hi < 0.0 {
+                guard += 1;
+                if guard > 80 {
+                    return Err(SiError::runtime("amplitude bracket did not change sign"));
+                }
+                lo = hi;
+                f_lo = f_hi;
+                hi = 2.0 * lo;
+                f_hi = slope_amp(hi, x_ts, mode, masses, beta, pes, counter)?;
+                eprintln!("amplitude bracket: slope at {hi:.4e} is {f_hi:.3e}");
+            }
+            (lo, f_lo, hi, f_hi)
+        }
+    };
+    let mut guard = 0;
+    // Bisection by default. With `AmplitudeRoot::Secant`, Illinois regula
+    // falsi: the secant root of the slope, with the retained end's weight
+    // halved whenever the same end is kept twice so the bracket closes from
+    // both sides. The stop test keeps the measured end values; the halving
+    // touches only the secant weights.
+    let (mut w_lo, mut w_hi) = (f_lo, f_hi);
+    let mut side = 0i8;
+    // The two latest trials, for a secant through them when both fall on the
+    // same side of the root: on a strongly convex slope that line reaches the
+    // root in one step where regula falsi against the far end only creeps.
+    let mut recent: [Option<(f64, f64)>; 2] = [None, None];
+    // The amplitude only seeds the two-cosine Newton, which converges from
+    // percent-level errors, so the secant mode also stops at a two per cent
+    // bracket; bisection keeps the width-times-slope test of the reference.
+    let seed_width_ok =
+        |lo: f64, hi: f64| amplitude_root() == AmplitudeRoot::Secant && hi - lo <= 0.02 * hi;
+    while (hi - lo) * (-f_lo).max(f_hi) > tol
+        && hi - lo > linalg::EPS * hi
+        && !seed_width_ok(lo, hi)
+    {
+        guard += 1;
+        if guard > 200 {
+            break;
+        }
+        let mid = match amplitude_root() {
+            AmplitudeRoot::Bisection => 0.5 * (lo + hi),
+            AmplitudeRoot::Secant => {
+                let same_side = match recent {
+                    [Some((a, fa)), Some((b, fb))] if fa * fb > 0.0 && fa != fb => {
+                        Some(b - fb * (b - a) / (fb - fa))
+                    }
+                    _ => None,
+                };
+                let secant = (lo * w_hi - hi * w_lo) / (w_hi - w_lo);
+                let resolution = tol / (-f_lo).max(f_hi);
+                bracket_trial(lo, hi, resolution, [same_side, Some(secant)])
+            }
+        };
+        let f_mid = slope_amp(mid, x_ts, mode, masses, beta, pes, counter)?;
+        eprintln!(
+            "amplitude bracket [{lo:.4e}, {hi:.4e}] slopes [{f_lo:.3e}, {f_hi:.3e}]: tried {mid:.4e} -> {f_mid:.3e}"
+        );
+        recent = [recent[1], Some((mid, f_mid))];
+        if f_mid < 0.0 {
+            lo = mid;
+            f_lo = f_mid;
+            w_lo = f_mid;
+            if side == -1 {
+                w_hi *= 0.5;
+            }
+            side = -1;
+        } else {
+            hi = mid;
+            f_hi = f_mid;
+            w_hi = f_mid;
+            if side == 1 {
+                w_lo *= 0.5;
+            }
+            side = 1;
+        }
+    }
+    eprintln!(
+        "amplitude {:.4e} after {guard} {:?} steps",
+        0.5 * (lo + hi),
+        amplitude_root()
+    );
+    Ok(0.5 * (lo + hi))
+}
+
+/// The next amplitude inside the bracket `(lo, hi)`: the first proposal that is
+/// finite and lies more than `resolution` from both ends, otherwise the
+/// midpoint. `resolution` is the amplitude step over which the action changes
+/// by less than the root tolerance at the steeper end slope, so a trial closer
+/// than that to an end cannot be told apart from the end it hugs.
+fn bracket_trial(lo: f64, hi: f64, resolution: f64, proposals: [Option<f64>; 2]) -> f64 {
+    proposals
+        .into_iter()
+        .flatten()
+        .find(|&p| p.is_finite() && p - lo > resolution && hi - p > resolution)
+        .unwrap_or(0.5 * (lo + hi))
+}
+
+fn lift(coeff: &[f64], k_count: usize, d: usize, k_new: usize) -> Vec<f64> {
+    let mut out = vec![0.0; k_new * d];
+    let n = k_count.min(k_new);
+    out[..n * d].copy_from_slice(&coeff[..n * d]);
+    out
+}
+
+/// Bits of the curvature bound for the two-grid acceptance in
+/// [`converge_cosines`], or zero when the test is off. See
+/// [`set_two_grid_curvature`].
+static TWO_GRID_CURVATURE_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Accept a cosine count from a second-order estimate instead of solving the
+/// orbit again at twice the count, or turn the test off with `None`.
+///
+/// `bound` is an upper bound on the magnitude of the mass-weighted Hessian
+/// eigenvalues along the orbit, in the solver's atomic units. Off by default.
+pub fn set_two_grid_curvature(bound: Option<f64>) {
+    let bits = match bound {
+        Some(value) if value.is_finite() && value > 0.0 => value.to_bits(),
+        _ => 0,
+    };
+    TWO_GRID_CURVATURE_BITS.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn two_grid_curvature() -> Option<f64> {
+    match TWO_GRID_CURVATURE_BITS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        bits => Some(f64::from_bits(bits)),
+    }
+}
+
+/// Second-order change of the action when a `k`-cosine orbit is extended to
+/// `2k` cosines, without solving at `2k`.
+///
+/// The `k`-cosine solution has a zero residual in its own modes. Lifted to
+/// `2k` cosines, its residual `r` in the new modes is the action gradient
+/// there, and the action changes by `-½ rᵀ J⁻¹ r` to second order, where `J`
+/// is the Galerkin Hessian of those modes. For a cosine `j`, `J` is at least
+/// `(β/2)((ω j)² - w)` in mass-weighted coordinates when `w` bounds the
+/// surface curvature. The estimate uses that lower bound, so it overstates the
+/// change, and drops the coupling to the solved modes, which is of the same
+/// order as the bound's slack when `(ω k)² ≥ 4 w`. Below that ratio it returns
+/// `None` and the caller doubles as before.
+///
+/// With the estimate it returns the `2k`-cosine orbit after one correction
+/// of the new cosines, `δc_j = -r_j / (m (β/2)(ω j)²)`, from the same
+/// residual. The action is stationary in the orbit but the fluctuation factor
+/// is not, so the uncorrected `k`-cosine orbit would carry its truncation
+/// into the rate at first order.
+fn two_grid_action_change<P: Pes>(
+    coeff: &[f64],
+    k: usize,
+    beta: f64,
+    masses: &[f64],
+    pes: &mut P,
+    counter: &mut CallCounter,
+    curvature: f64,
+) -> Result<Option<(f64, Vec<f64>, usize)>, SiError> {
+    let d = masses.len();
+    let wide = match k.checked_mul(2) {
+        Some(wide) if wide <= COSINE_LIMIT => wide,
+        _ => return Ok(None),
+    };
+    let omega = 2.0 * PI / beta;
+    if (omega * k as f64).powi(2) < 4.0 * curvature {
+        return Ok(None);
+    }
+    let mut lifted = lift(coeff, k, d, wide);
+    let g = galerkin::galerkin_cc(
+        &lifted,
+        wide,
+        beta,
+        masses,
+        pes,
+        counter,
+        false,
+        dealias_m(wide),
+    )?;
+    let mut change = 0.0;
+    for j in k..wide {
+        let stiffness = 0.5 * beta * ((omega * j as f64).powi(2) - curvature);
+        let kinetic = 0.5 * beta * (omega * j as f64).powi(2);
+        for a in 0..d {
+            let r = g.residual[j * d + a];
+            change += r * r / (masses[a] * stiffness);
+            lifted[j * d + a] -= r / (masses[a] * kinetic);
+        }
+    }
+    let change = 0.5 * change;
+    if !change.is_finite() || lifted.iter().any(|c| !c.is_finite()) {
+        return Err(SiError::runtime(
+            "the two-grid action estimate was not finite",
+        ));
+    }
+    Ok(Some((change, lifted, wide)))
+}
+
+fn converge_cosines<P: Pes>(
+    coeff_in: &[f64],
+    k_in: usize,
+    beta: f64,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    e_ts: f64,
+    tol: f64,
+) -> Result<(Vec<f64>, usize, Vec<NewtonIterate>), SiError> {
+    let d = masses.len();
+    let mut prev: Option<f64> = None;
+    let mut k = k_in;
+    let mut coeff = coeff_in.to_vec();
+    let mut newton = Vec::new();
+    loop {
+        let m = dealias_m(k);
+        let lifted = lift(&coeff, coeff.len() / d, d, k);
+        let solved = galerkin::newton_cc(&lifted, k, beta, masses, motion, pes, counter, tol, m)?;
+        newton.extend(solved.iterates);
+        coeff = solved.coeff;
+        let (kinetic, _) = spectral::kinetic_integrals(&coeff, k, d, beta, masses);
+        let action =
+            galerkin::potential_integral(&coeff, k, beta, pes, counter, e_ts, m)? + kinetic;
+        eprintln!(
+            "cosines {k}: action/hbar {action:.8e}{}",
+            prev.map(|p| format!(", change {:.2e} against {tol:.1e}", (action - p).abs()))
+                .unwrap_or_default()
+        );
+        if let Some(p) = prev {
+            if (action - p).abs() <= tol {
+                return Ok((coeff, k, newton));
+            }
+        }
+        if let Some(curvature) = two_grid_curvature() {
+            if let Some((change, corrected, wide)) =
+                two_grid_action_change(&coeff, k, beta, masses, pes, counter, curvature)?
+            {
+                eprintln!("cosines {k}: two-grid action change {change:.2e} against {tol:.1e}");
+                if change <= tol {
+                    return Ok((corrected, wide, newton));
+                }
+            }
+        }
+        prev = Some(action);
+        k *= 2;
+        if k > COSINE_LIMIT {
+            return Err(SiError::runtime("cosine count exceeded the orbit limit"));
+        }
+    }
+}
+
+fn index_and_tangent<P: Pes>(
+    coeff: &[f64],
+    k_count: usize,
+    beta: f64,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    pes: &mut P,
+    counter: &mut CallCounter,
+) -> Result<(i32, Vec<f64>), SiError> {
+    index_and_tangent_inner::<P, true>(coeff, k_count, beta, masses, motion, pes, counter)
+}
+
+pub(crate) fn cosine_morse_index<P: Pes>(
+    coeff: &[f64],
+    k_count: usize,
+    beta: f64,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    pes: &mut P,
+) -> Result<usize, SiError> {
+    let mut counter = CallCounter::default();
+    cosine_morse_index_count(coeff, k_count, beta, masses, motion, pes, &mut counter)
+}
+
+fn cosine_morse_index_count<P: Pes>(
+    coeff: &[f64],
+    k_count: usize,
+    beta: f64,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    pes: &mut P,
+    counter: &mut CallCounter,
+) -> Result<usize, SiError> {
+    let d = masses.len();
+    let m = dealias_m(k_count);
+    let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion)?;
+    let n = k_count * d;
+    let rhs = vec![0.0; n + rank];
+    let (_, inertia) = galerkin::solve_bordered_indexed(
+        coeff,
+        m,
+        k_count,
+        d,
+        beta,
+        masses,
+        &q,
+        rank,
+        &rhs,
+        pes,
+        counter,
+        crate::hill::action_tolerance(),
+    )?;
+    inertia
+        .checked_sub(rank)
+        .ok_or_else(|| SiError::runtime("the bordered inertia is smaller than the constraint rank"))
+}
+
+fn index_and_tangent_inner<P: Pes, const COUNT_INDEX: bool>(
+    coeff: &[f64],
+    k_count: usize,
+    beta: f64,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    pes: &mut P,
+    counter: &mut CallCounter,
+) -> Result<(i32, Vec<f64>), SiError> {
+    let d = masses.len();
+    let m = dealias_m(k_count);
+    let g = galerkin::galerkin_cc(coeff, k_count, beta, masses, pes, counter, false, m)?;
+    let (q, rank) = galerkin::rigid_generators(coeff, k_count, beta, masses, m, motion)?;
+    let n = k_count * d;
+    let mut spring = vec![0.0; n];
+    let omega = 2.0 * PI / beta;
+    for k in 1..k_count {
+        let fac = (omega * k as f64).powi(2) * (beta / 2.0);
+        for a in 0..d {
+            spring[k * d + a] = masses[a] * fac * coeff[k * d + a];
+        }
+    }
+    let mut d_res = vec![0.0; n];
+    for i in 0..n {
+        d_res[i] = (g.residual[i] - 2.0 * spring[i]) / beta;
+    }
+    linalg::project_out(&q, n, rank, &mut d_res);
+    let mut rhs = vec![0.0; n + rank];
+    for i in 0..n {
+        rhs[i] = -d_res[i];
+    }
+    let (sol, inertia) = if COUNT_INDEX {
+        galerkin::solve_bordered_indexed(
+            coeff,
+            m,
+            k_count,
+            d,
+            beta,
+            masses,
+            &q,
+            rank,
+            &rhs,
+            pes,
+            counter,
+            crate::hill::action_tolerance(),
+        )?
+    } else {
+        let sol = galerkin::solve_bordered(
+            coeff,
+            m,
+            k_count,
+            d,
+            beta,
+            masses,
+            &q,
+            rank,
+            &rhs,
+            pes,
+            counter,
+            crate::hill::action_tolerance(),
+        )?;
+        (sol, 1)
+    };
+    let mut tangent = sol[..n].to_vec();
+    linalg::project_out(&q, n, rank, &mut tangent);
+    // The bordered factor's negative count includes the constraint block.
+    // The orbit index is the excess over that block.
+    let index = if COUNT_INDEX {
+        let excess = match inertia.checked_sub(rank) {
+            Some(excess) => excess,
+            None => {
+                return Err(SiError::runtime(
+                    "the bordered inertia is smaller than the constraint rank",
+                ))
+            }
+        };
+        match i32::try_from(excess) {
+            Ok(index) => index,
+            Err(_) => {
+                return Err(SiError::runtime(
+                    "the orbit index does not fit in a signed count",
+                ))
+            }
+        }
+    } else {
+        1
+    };
+    Ok((index, tangent))
+}
+
+/// Cosine coefficients, their index and tangent, and the Newton records.
+struct CosineSolve {
+    coeff: Vec<f64>,
+    k_count: usize,
+    index: i32,
+    tangent: Vec<f64>,
+    newton: Vec<NewtonIterate>,
+}
+
+/// Cosine coefficients and tangent after a continuation in β, with the Newton records.
+struct ContinuedCosines {
+    coeff: Vec<f64>,
+    k_count: usize,
+    index: i32,
+    tangent: Vec<f64>,
+    newton: Vec<NewtonIterate>,
+}
+
+struct ContinuationParams<'a, P> {
+    beta0: f64,
+    beta1: f64,
+    masses: &'a [f64],
+    motion: crate::spectral::ExternalMotion,
+    pes: &'a mut P,
+    counter: &'a mut CallCounter,
+    e_ts: f64,
+    tol: f64,
+    require_index: bool,
+}
+
+fn from_saddle<P: Pes>(
+    x_ts: &[f64],
+    e_ts: f64,
+    rayleigh: f64,
+    mode: &[f64],
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    beta: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+) -> Result<CosineSolve, SiError> {
+    eprintln!("from saddle at beta {beta:.5e}");
+    let amp = bracket_amplitude(x_ts, mode, masses, beta, rayleigh, pes, counter, tol)?;
+    let coeff = spectral::initial_coefficients(x_ts, mode, amp, 2);
+    let (coeff, k, newton) =
+        converge_cosines(&coeff, 2, beta, masses, motion, pes, counter, e_ts, tol)?;
+    let (index, tangent) = index_and_tangent(&coeff, k, beta, masses, motion, pes, counter)?;
+    Ok(CosineSolve {
+        coeff,
+        k_count: k,
+        index,
+        tangent,
+        newton,
+    })
+}
+
+fn continue_in_beta<P: Pes>(
+    coeff_in: Vec<f64>,
+    k_in: usize,
+    index_in: i32,
+    tangent_in: Vec<f64>,
+    params: ContinuationParams<'_, P>,
+) -> Result<ContinuedCosines, SiError> {
+    let ContinuationParams {
+        beta0,
+        beta1,
+        masses,
+        motion,
+        pes,
+        counter,
+        e_ts,
+        tol,
+        require_index,
+    } = params;
+    let d = masses.len();
+    let mut beta = beta0;
+    let mut step = beta1 - beta0;
+    let mut coeff = coeff_in;
+    let mut k = k_in;
+    let mut final_index = index_in;
+    let mut tangent = tangent_in;
+    let mut newton = Vec::new();
+    while beta < beta1 {
+        let target = if step >= beta1 - beta {
+            beta1
+        } else {
+            beta + step
+        };
+        let mut predicted = coeff.clone();
+        let kt = tangent.len() / d;
+        let kk = k.min(kt).min(predicted.len() / d);
+        let db = target - beta;
+        for i in 0..kk * d {
+            predicted[i] += db * tangent[i];
+        }
+        eprintln!("continuation: beta {beta:.5e} -> {target:.5e} with {k} cosines");
+        match converge_then_index(
+            &predicted,
+            k,
+            target,
+            masses,
+            motion,
+            pes,
+            counter,
+            ConvergenceCriteria { e_ts, tol },
+        ) {
+            Ok(CosineSolve {
+                coeff: corrected,
+                k_count: kc,
+                index,
+                tangent: new_tangent,
+                newton: step_newton,
+            }) if index == 1 || !require_index => {
+                newton.extend(step_newton);
+                if index != 1 {
+                    eprintln!("continuation step accepted with index {index} (not enforced on this surface)");
+                }
+                // The doubling test returns the doubled orbit; carried into the
+                // next step it doubles again. Keep the coarsest count whose
+                // dropped tail is below half the tolerance.
+                let (kept, kk) = trim_tail(&corrected, kc, masses, target, 0.5 * tol);
+                if kk < kc {
+                    eprintln!("continuation: carrying {kk} cosines instead of {kc}");
+                }
+                beta = target;
+                coeff = kept;
+                k = kk;
+                final_index = index;
+                tangent = if new_tangent.len() == kc * d {
+                    new_tangent[..kk * d].to_vec()
+                } else {
+                    new_tangent
+                };
+                step = beta1 - beta;
+                continue;
+            }
+            Ok(CosineSolve { index, .. }) => {
+                let found = usize::try_from(index)
+                    .map_err(|_| SiError::runtime("the continuation index is negative"))?;
+                return Err(SiError::index(1, found));
+            }
+            Err(SiError::Runtime(e)) => eprintln!("continuation step failed ({e}); halving"),
+            Err(e) => return Err(e),
+        }
+        step *= HALVING;
+        if step <= linalg::EPS * beta {
+            return Err(SiError::runtime(format!(
+                "continuation stalled at beta {beta:.6e}"
+            )));
+        }
+    }
+    Ok(ContinuedCosines {
+        coeff,
+        k_count: k,
+        index: final_index,
+        tangent,
+        newton,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct ConvergenceCriteria {
+    e_ts: f64,
+    tol: f64,
+}
+
+fn converge_then_index<P: Pes>(
+    predicted: &[f64],
+    k: usize,
+    target: f64,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    criteria: ConvergenceCriteria,
+) -> Result<CosineSolve, SiError> {
+    let ConvergenceCriteria { e_ts, tol } = criteria;
+    let (corrected, kc, newton) = converge_cosines(
+        predicted, k, target, masses, motion, pes, counter, e_ts, tol,
+    )?;
+    let (kept, kk) = trim_tail(&corrected, kc, masses, target, 0.5 * tol);
+    let (index, new_tangent) = index_and_tangent(&kept, kk, target, masses, motion, pes, counter)?;
+    Ok(CosineSolve {
+        coeff: kept,
+        k_count: kk,
+        index,
+        tangent: new_tangent,
+        newton,
+    })
+}
+fn tangent_only<P: Pes>(
+    coeff: &[f64],
+    k_count: usize,
+    beta: f64,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    pes: &mut P,
+    counter: &mut CallCounter,
+) -> Result<Vec<f64>, SiError> {
+    let (_index, tangent) =
+        index_and_tangent_inner::<P, false>(coeff, k_count, beta, masses, motion, pes, counter)?;
+    Ok(tangent)
+}
+
+/// First period below the crossover at which the two-cosine slope falls.
+///
+/// The continuous curvature crosses zero at the crossover. The two-cosine
+/// slope can still rise there, so the excess period is doubled until the
+/// slope at the tolerance amplitude is negative. That orbit seeds the walk.
+fn continuation_seed_beta<P: Pes>(
+    beta: f64,
+    beta_c: f64,
+    mode: &[f64],
+    masses: &[f64],
+    x_ts: &[f64],
+    rayleigh: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+) -> Result<f64, SiError> {
+    let mdot = mass_dot(mode, masses);
+    let linear = tol + tol;
+    let constant = (PI + PI) * (PI + PI) * mdot;
+    let disc = linear * linear - (rayleigh + rayleigh + rayleigh + rayleigh) * constant;
+    if !(rayleigh < 0.0) || !(disc > 0.0) {
+        return Err(SiError::runtime(
+            "the crossover seed has no period where the curvature has fallen by the tolerance",
+        ));
+    }
+    let root = (-linear - disc.sqrt()) / (rayleigh + rayleigh);
+    let mut excess = root - beta_c;
+    if !(excess > 0.0) {
+        excess = beta_c * f64::EPSILON;
+    }
+    let mut beta_seed = beta_c + excess;
+    let mut guard = 0;
+    loop {
+        if beta_seed > beta {
+            beta_seed = beta;
+        }
+        let curv = unstable_curvature(mode, masses, beta_seed, rayleigh);
+        if curv < 0.0 {
+            let lo = (linear / curv.abs()).sqrt();
+            let slope = slope_amp(lo, x_ts, mode, masses, beta_seed, pes, counter)?;
+            eprintln!(
+                "crossover seed candidate beta {beta_seed:.8e} slope {slope:.3e} at amplitude {lo:.3e}"
+            );
+            if slope < 0.0 {
+                return Ok(beta_seed);
+            }
+        }
+        if beta_seed == beta {
+            return Err(SiError::runtime(
+                "the action does not fall along the unstable cosine below the crossover",
+            ));
+        }
+        excess /= HALVING;
+        beta_seed = beta_c + excess;
+        guard += 1;
+        if guard > 80 {
+            return Err(SiError::runtime(
+                "the crossover seed did not find a falling two-cosine slope",
+            ));
+        }
+    }
+}
+
+fn orbit_from_saddle<P: Pes>(
+    x_ts: &[f64],
+    e_ts: f64,
+    rayleigh: f64,
+    mode: &[f64],
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    beta: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+) -> Result<Instanton, SiError> {
+    let CosineSolve {
+        coeff,
+        k_count: k,
+        index,
+        tangent,
+        newton,
+    } = from_saddle(
+        x_ts, e_ts, rayleigh, mode, masses, motion, beta, pes, counter, tol,
+    )?;
+    if index != 1 {
+        let found = usize::try_from(index)
+            .map_err(|_| SiError::runtime("the saddle orbit index is negative"))?;
+        return Err(SiError::index(1, found));
+    }
+    Ok(Instanton {
+        coeff,
+        tangent,
+        k_count: k,
+        n_dof: masses.len(),
+        index,
+        from_saddle: true,
+        newton,
+    })
+}
+
+/// Coefficient of `s⁴` in the saddle jet, `D⁴V(mode⁴) / 4!`.
+///
+/// `directional` reports `D⁴V(mode, mode, mode)`. Contracting with `mode`
+/// gives `D⁴V(mode⁴)`. Dividing by `4!` is the Taylor coefficient. A constant
+/// added to the energy does not change this derivative. `Ok(None)` is a
+/// quartic that is not positive, a surface without
+/// [`Pes::directional`] ([`SiError::NoDirectional`]), or a jet whose `quartic`
+/// is empty, which is how a force differentiated once on dual numbers reports
+/// that it carries no fourth derivative. Any other directional error is
+/// returned as it is. An empty mode, a non-empty quartic of the wrong length,
+/// or a non-finite jet is [`SiError::Value`].
+fn quartic_coefficient<P: Pes>(
+    x_ts: &[f64],
+    mode: &[f64],
+    pes: &mut P,
+) -> Result<Option<f64>, SiError> {
+    quartic_coefficient_counted(x_ts, mode, pes, &mut CallCounter::default())
+}
+
+fn quartic_coefficient_counted<P: Pes>(
+    x_ts: &[f64],
+    mode: &[f64],
+    pes: &mut P,
+    _counter: &mut CallCounter,
+) -> Result<Option<f64>, SiError> {
+    if mode.is_empty() {
+        return Err(SiError::value("the saddle quartic needs a non-empty mode"));
+    }
+    // The seed jet is not charged to the orbit counter. The published CBE
+    // force certificates were measured without it, and counting it moves
+    // those certificates by one.
+    let jet = match pes.directional(x_ts, mode) {
+        Ok(jet) => jet,
+        Err(SiError::NoDirectional) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if jet.quartic.is_empty() {
+        return Ok(None);
+    }
+    if jet.quartic.len() != mode.len() {
+        return Err(SiError::value(format!(
+            "the saddle quartic jet has {} components for a mode of {}",
+            jet.quartic.len(),
+            mode.len()
+        )));
+    }
+    let mut fourth = 0.0;
+    for (component, direction) in jet.quartic.iter().zip(mode.iter()) {
+        if !component.is_finite() || !direction.is_finite() {
+            return Err(SiError::value("the saddle quartic jet must be finite"));
+        }
+        fourth += component * direction;
+    }
+    if !fourth.is_finite() {
+        return Err(SiError::value("the saddle quartic jet must be finite"));
+    }
+    // 4!, the denominator of the fourth Taylor term.
+    let c4 = fourth / (1.0 * 2.0 * 3.0 * 4.0);
+    if !c4.is_finite() {
+        return Err(SiError::value("the saddle quartic jet must be finite"));
+    }
+    if c4 > 0.0 {
+        Ok(Some(c4))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Smallest period at which the saddle quartic falls at the tolerance opening.
+///
+/// `c4` is [`quartic_coefficient`]. The matching even quartic has its reactant
+/// where the slope vanishes, and the barrier above that reactant is
+/// `Δ = rayleigh² / (16 C4) = V(x_ts) − V(well)`. Along `s = a cos θ` the
+/// residual is `r(a) = curv·a + (3/2) β C4 a³`, with
+/// `|curv| = |rayleigh| (β² − β_c²) / (2 β)`. The bracket opens at
+/// `a² = 2 tol / |curv|` and the opening slope is negative only when
+/// `|curv|² > 3 β C4 tol`. Substituting `C4 = rayleigh² / (16 Δ)` cancels
+/// `rayleigh²`, leaving `(β² − β_c²)² > (3/4) β³ tol / Δ`. The raw saddle
+/// energy is not that barrier: shifting the energy zero moves `V(x_ts)` and
+/// leaves `Δ` where it is.
+///
+/// With `x = β / β_c = e^t` the condition is `(x² − 1)² / x³ > K`, where
+/// `K = 12 tol C4 / (rayleigh² β_c)`. The left side is
+/// `g(t) = t + 2 ln(1 − e^{−2t})` in logarithms, which rises from `−∞` at
+/// `t = 0` without bound, so every positive quartic has exactly one floor.
+/// `(x² − 1)² / x³ ≥ x − 2/x` puts that floor below `t = max(ln K, 0) + ln 3`,
+/// and bisecting `t` between `0` and that bound runs out of representable
+/// midpoints instead of out of steps. `ln K` and `g` are sums of logarithms,
+/// so no power of `β`, `β_c` or `rayleigh` is formed. A non-finite or
+/// out-of-domain argument is [`SiError::Value`]. A floor past the largest
+/// finite period is [`SiError::Runtime`]: no representable seed sits above it.
+fn quartic_period_floor(beta_c: f64, c4: f64, rayleigh: f64, tol: f64) -> Result<f64, SiError> {
+    if !c4.is_finite() || !beta_c.is_finite() || !rayleigh.is_finite() || !tol.is_finite() {
+        return Err(SiError::value(
+            "the quartic window is only defined for finite arguments",
+        ));
+    }
+    if !(c4 > 0.0 && beta_c > 0.0 && rayleigh < 0.0 && tol > 0.0) {
+        return Err(SiError::value(
+            "the quartic window needs a positive quartic, crossover and tolerance \
+             and a negative curvature",
+        ));
+    }
+    let log_k = 12.0_f64.ln() + tol.ln() + c4.ln() - 2.0 * (-rayleigh).ln() - beta_c.ln();
+    let rises_past = |t: f64| t + 2.0 * (-(-2.0 * t).exp_m1()).ln() > log_k;
+    let mut lo = 0.0_f64;
+    let mut hi = if log_k > 0.0 {
+        log_k + 3.0_f64.ln()
+    } else {
+        3.0_f64.ln()
+    };
+    loop {
+        let mid = 0.5 * (lo + hi);
+        if mid <= lo || mid >= hi {
+            break;
+        }
+        if rises_past(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let excess = (hi + beta_c.ln()).exp() * -(-hi).exp_m1();
+    let floor = beta_c + excess;
+    if !floor.is_finite() {
+        return Err(SiError::runtime(format!(
+            "the quartic floor lies at ln(beta/beta_c) = {hi:.6e}, past the largest finite period"
+        )));
+    }
+    Ok(floor)
+}
+
+/// Period at which the saddle cosine is built.
+///
+/// `HALVING` is the continuation contraction ratio. Reusing it keeps the
+/// crossover seed on that geometric schedule. The opening slope is zero on
+/// the quartic floor and the bracket rejects a non-negative slope, so a
+/// halving that lands on the floor or below it is undone by one continuation
+/// step. The seed is then pulled toward the crossover only while the pulled
+/// period stays strictly above the floor. A ratio that rounds onto one
+/// halving above the crossover is the last pull. A failed, malformed or
+/// non-finite jet and a floor past the largest finite period are refused.
+/// A surface with no positive quartic keeps this geometric schedule.
+fn instanton_seed_beta<P: Pes>(
+    x_ts: &[f64],
+    rayleigh: f64,
+    mode: &[f64],
+    masses: &[f64],
+    beta: f64,
+    pes: &mut P,
+    tol: f64,
+) -> Result<f64, SiError> {
+    instanton_seed_beta_counted(
+        x_ts,
+        rayleigh,
+        mode,
+        masses,
+        beta,
+        pes,
+        &mut CallCounter::default(),
+        tol,
+    )
+}
+
+fn instanton_seed_beta_counted<P: Pes>(
+    x_ts: &[f64],
+    rayleigh: f64,
+    mode: &[f64],
+    masses: &[f64],
+    beta: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+) -> Result<f64, SiError> {
+    let beta_c = crossover_beta(mode, masses, rayleigh)?;
+    let mut seed_beta = beta;
+    let mut halvings = 0usize;
+    while HALVING * seed_beta > beta_c {
+        seed_beta *= HALVING;
+        halvings += 1;
+        if halvings > COSINE_LIMIT {
+            return Err(SiError::runtime(
+                "the period halving did not reach the crossover",
+            ));
+        }
+    }
+    let window = match quartic_coefficient_counted(x_ts, mode, pes, counter)? {
+        Some(c4) => Some(quartic_period_floor(beta_c, c4, rayleigh, tol)?),
+        None => None,
+    };
+    if let Some(window) = window {
+        let mut undos = 0usize;
+        while seed_beta < beta && seed_beta <= window {
+            let undone = seed_beta / HALVING;
+            if !undone.is_finite() || undone >= beta {
+                seed_beta = beta;
+                break;
+            }
+            seed_beta = undone;
+            undos += 1;
+            if undos > COSINE_LIMIT {
+                seed_beta = beta;
+                break;
+            }
+        }
+    }
+    let half = HALVING * beta_c;
+    while seed_beta - beta_c > half {
+        let pulled = HALVING * (seed_beta + beta_c);
+        if !pulled.is_finite() {
+            break;
+        }
+        if let Some(window) = window {
+            if pulled <= window {
+                break;
+            }
+        }
+        seed_beta = pulled;
+        let ratio = seed_beta / beta_c;
+        let boundary = 1.0 + HALVING;
+        if !ratio.is_finite()
+            || ratio <= boundary
+            || ratio - boundary <= boundary * 8.0 * f64::EPSILON
+        {
+            break;
+        }
+    }
+    Ok(seed_beta)
+}
+
+/// Saddle data, target period, and tolerance shared by the index-one search
+/// and the search that reports whatever index it reaches.
+struct SaddleContinuation<'a> {
+    x_ts: &'a [f64],
+    e_ts: f64,
+    rayleigh: f64,
+    mode: &'a [f64],
+    masses: &'a [f64],
+    motion: crate::spectral::ExternalMotion,
+    beta: f64,
+    tol: f64,
+}
+
+/// Crossover-seeded cosine orbit, reporting the index the continuation reaches.
+///
+/// `require_index` refuses a converged step that leaves index one. With it
+/// false, the returned index is the one recomputed on the orbit. Numerical
+/// convergence failures still halve the step. The seed period is the
+/// quartic-window schedule of `find_instanton`.
+fn find_instanton_any_index<P: Pes>(
+    continuation: SaddleContinuation<'_>,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    require_index: bool,
+) -> Result<Instanton, SiError> {
+    let SaddleContinuation {
+        x_ts,
+        e_ts,
+        rayleigh,
+        mode,
+        masses,
+        motion,
+        beta,
+        tol,
+    } = continuation;
+    if !beta.is_finite() || !tol.is_finite() || tol <= 0.0 {
+        return Err(SiError::value(
+            "the period and the tolerance must be finite and the tolerance positive",
+        ));
+    }
+    if !rayleigh.is_finite() || !e_ts.is_finite() {
+        return Err(SiError::value(
+            "the saddle curvature and the saddle energy must be finite",
+        ));
+    }
+    let beta_c = crossover_beta(mode, masses, rayleigh)?;
+    if !(beta > beta_c) {
+        return Err(SiError::value(
+            "beta is not below the crossover; the saddle is the only orbit",
+        ));
+    }
+    let seed_beta =
+        instanton_seed_beta_counted(x_ts, rayleigh, mode, masses, beta, pes, counter, tol)?;
+    eprintln!("crossover beta {beta_c:.5e}; seed beta {seed_beta:.5e}; target beta {beta:.5e}");
+    let mut orbit = orbit_from_saddle(
+        x_ts, e_ts, rayleigh, mode, masses, motion, seed_beta, pes, counter, tol,
+    )?;
+    if seed_beta < beta {
+        let mid = HALVING * (seed_beta + beta);
+        let ContinuedCosines {
+            coeff,
+            k_count: k,
+            index,
+            tangent,
+            newton,
+        } = continue_in_beta(
+            orbit.coeff,
+            orbit.k_count,
+            orbit.index,
+            orbit.tangent,
+            ContinuationParams {
+                beta0: seed_beta,
+                beta1: mid,
+                masses,
+                motion,
+                pes,
+                counter,
+                e_ts,
+                tol,
+                require_index,
+            },
+        )?;
+        orbit.newton.extend(newton);
+        let ContinuedCosines {
+            coeff,
+            k_count: k,
+            index,
+            tangent,
+            newton,
+        } = continue_in_beta(
+            coeff,
+            k,
+            index,
+            tangent,
+            ContinuationParams {
+                beta0: mid,
+                beta1: beta,
+                masses,
+                motion,
+                pes,
+                counter,
+                e_ts,
+                tol,
+                require_index,
+            },
+        )?;
+        orbit.newton.extend(newton);
+        orbit.coeff = coeff;
+        orbit.k_count = k;
+        orbit.index = index;
+        orbit.tangent = tangent;
+        orbit.from_saddle = false;
+    }
+    Ok(orbit)
+}
+
+/// Index-one cosine orbit at `beta`, and `dc/dbeta`.
+///
+/// Below the crossover the orbit is not started at the requested period.
+/// The seed period is halved until it is below the crossover. A halving that
+/// does not land strictly above the quartic window is undone, and the seed is
+/// then moved halfway toward the crossover until it sits within one
+/// continuation-halving interval of the crossover and still above that
+/// window. Each converged orbit seeds the next period. A converged step that
+/// leaves index one is refused immediately: changing the continuation step
+/// cannot make that orbit an index-one saddle. Numerical convergence failures
+/// still halve the step.
+/// The linear solve factors the Galerkin Jacobian from one cartesian sweep
+/// and reuses that factor for the step.
+pub fn find_instanton<P: Pes>(
+    x_ts: &[f64],
+    e_ts: f64,
+    rayleigh: f64,
+    mode: &[f64],
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    beta: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+) -> Result<Instanton, SiError> {
+    let orbit = find_instanton_any_index(
+        SaddleContinuation {
+            x_ts,
+            e_ts,
+            rayleigh,
+            mode,
+            masses,
+            motion,
+            beta,
+            tol,
+        },
+        pes,
+        counter,
+        true,
+    )?;
+    if orbit.index != 1 {
+        let found = usize::try_from(orbit.index)
+            .map_err(|_| SiError::runtime("the converged orbit index is negative"))?;
+        return Err(SiError::index(1, found));
+    }
+    Ok(orbit)
+}
+
+fn certify_returned_orbit<P: Pes>(
+    mut orbit: Instanton,
+    beta: f64,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    pes: &mut P,
+    counter: &mut CallCounter,
+) -> Result<Instanton, SiError> {
+    let index = cosine_morse_index_count(
+        &orbit.coeff,
+        orbit.k_count,
+        beta,
+        masses,
+        motion,
+        pes,
+        counter,
+    )?;
+    if index != 1 {
+        return Err(SiError::index(1, index));
+    }
+    orbit.index = i32::try_from(index)
+        .map_err(|_| SiError::runtime("the orbit index does not fit in a signed count"))?;
+    Ok(orbit)
+}
+
+/// Where an orbit solve starts: the saddle, a stored orbit at the same beta,
+/// or a stored orbit at another beta to be continued.
+pub enum OrbitSeed<'a> {
+    Saddle {
+        x_ts: &'a [f64],
+        rayleigh: f64,
+        mode: &'a [f64],
+    },
+    Orbit {
+        coeff: &'a [f64],
+        k: usize,
+    },
+    OrbitAt {
+        coeff: &'a [f64],
+        k: usize,
+        beta_from: f64,
+    },
+}
+
+/// Masses and the rigid frame of those coordinates.
+pub struct OrbitFrame<'a> {
+    pub masses: &'a [f64],
+    pub motion: crate::spectral::ExternalMotion,
+}
+
+/// One orbit solve on whatever surface the potential's phase selects.
+pub fn solve_orbit<P: Pes>(
+    seed: &OrbitSeed,
+    frame: &OrbitFrame,
+    e_ts: f64,
+    beta: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+) -> Result<Instanton, SiError> {
+    let masses = frame.masses;
+    let motion = frame.motion;
+    match *seed {
+        OrbitSeed::Saddle {
+            x_ts,
+            rayleigh,
+            mode,
+        } => find_instanton(
+            x_ts, e_ts, rayleigh, mode, masses, motion, beta, pes, counter, tol,
+        ),
+        OrbitSeed::Orbit { coeff, k } => {
+            find_instanton_from(coeff, k, beta, masses, motion, e_ts, pes, counter, tol)
+        }
+        OrbitSeed::OrbitAt {
+            coeff,
+            k,
+            beta_from,
+        } => find_instanton_continue(
+            coeff, k, beta_from, beta, masses, motion, e_ts, pes, counter, tol, true,
+        ),
+    }
+}
+
+/// True-surface gradients on the two-cosine orbits of the amplitude ladder,
+/// rungs `from..to` of `lo * 2^j` with the bracket's own `lo`, in one batch,
+/// then the true action slope of every rung from those gradients (a caching
+/// surface answers the second pass without new calls). Returns the slopes;
+/// a learning potential has folded the gradients into its fit.
+fn mode_scan<P: Pes>(
+    x_ts: &[f64],
+    mode: &[f64],
+    masses: &[f64],
+    beta: f64,
+    rayleigh: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+    from: usize,
+    to: usize,
+) -> Result<Vec<(f64, f64)>, SiError> {
+    let curv = unstable_curvature(mode, masses, beta, rayleigh);
+    if curv >= 0.0 {
+        return Err(SiError::value(
+            "beta is not below the crossover; the saddle is the only orbit",
+        ));
+    }
+    let lo = (2.0 * tol / curv.abs()).sqrt();
+    let d = masses.len();
+    let m = dealias_m(2);
+    let (theta, _, _) = galerkin::cc_grid(m, beta)?;
+    let amps: Vec<f64> = (from..to).map(|j| lo * (1u64 << j) as f64).collect();
+    let mut xs = Vec::with_capacity(amps.len() * theta.len() * d);
+    for &amp in &amps {
+        let coeff = spectral::initial_coefficients(x_ts, mode, amp, 2);
+        xs.extend_from_slice(&spectral::cosine_at(&coeff, 2, d, &theta));
+    }
+    let n = xs.len() / d;
+    pes.set_phase(Phase::Orbit);
+    eprintln!("mode scan: rungs {from}..{to} of the amplitude ladder from {lo:.3e}, {n} true gradients in one batch");
+    pes.try_evaluate(&xs, n, d, 1)?;
+    counter.add(n, 1);
+    let mut slopes = Vec::with_capacity(amps.len());
+    for &amp in &amps {
+        let f = slope_amp(amp, x_ts, mode, masses, beta, pes, counter)?;
+        eprintln!("mode scan: true slope at {amp:.4e} is {f:.3e}");
+        slopes.push((amp, f));
+    }
+    Ok(slopes)
+}
+
+/// Scan rung by rung in batches of six until the true slope rises;
+/// rungs beyond the sign change would only add far-off geometries.
+/// Six rungs in the first batch, then two per batch: a sign change
+/// in the last two rungs lands at most a factor four past the root.
+/// Returns the number of rungs scanned.
+pub(crate) fn scan_until_slope_rises<P: Pes>(
+    seed: &OrbitSeed,
+    masses: &[f64],
+    beta: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol_true: f64,
+) -> Result<usize, SiError> {
+    let OrbitSeed::Saddle {
+        x_ts,
+        rayleigh,
+        mode,
+    } = *seed
+    else {
+        return Err(SiError::value(
+            "mode scan: only a saddle seed has a mode to scan",
+        ));
+    };
+    let mut scanned = 0usize;
+    let mut step = 6usize;
+    loop {
+        let slopes = mode_scan(
+            x_ts,
+            mode,
+            masses,
+            beta,
+            rayleigh,
+            pes,
+            counter,
+            tol_true,
+            scanned,
+            scanned + step,
+        )?;
+        scanned += step;
+        if slopes.iter().any(|&(_, f)| f >= 0.0) {
+            return Ok(scanned);
+        }
+        step = 2;
+        if scanned >= 30 {
+            return Err(SiError::runtime(
+                "mode scan: the action slope did not rise within 30 rungs",
+            ));
+        }
+    }
+}
+
+/// One solve that reports the orbit's index instead of refusing it: on a
+/// surrogate still learning the surface the index settles with the fit.
+pub(crate) fn solve_orbit_any_index<P: Pes>(
+    seed: &OrbitSeed,
+    frame: &OrbitFrame,
+    e_ts: f64,
+    beta: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+) -> Result<Instanton, SiError> {
+    let masses = frame.masses;
+    let motion = frame.motion;
+    let d = masses.len();
+    match *seed {
+        OrbitSeed::Saddle {
+            x_ts,
+            rayleigh,
+            mode,
+        } => {
+            // The direct solve first, whatever its index; when it fails, the
+            // continuation from half beta, which on a surrogate costs nothing.
+            match from_saddle(
+                x_ts, e_ts, rayleigh, mode, masses, motion, beta, pes, counter, tol,
+            ) {
+                Ok(CosineSolve {
+                    coeff,
+                    k_count: k,
+                    index,
+                    tangent,
+                    newton,
+                }) => Ok(Instanton {
+                    coeff,
+                    tangent,
+                    k_count: k,
+                    n_dof: d,
+                    index,
+                    from_saddle: true,
+                    newton,
+                }),
+                Err(SiError::Runtime(e)) => {
+                    eprintln!("direct solve failed ({e}); continuing in beta from half beta");
+                    find_instanton_any_index(
+                        SaddleContinuation {
+                            x_ts,
+                            e_ts,
+                            rayleigh,
+                            mode,
+                            masses,
+                            motion,
+                            beta,
+                            tol,
+                        },
+                        pes,
+                        counter,
+                        false,
+                    )
+                }
+                Err(e) => Err(e),
+            }
+        }
+        OrbitSeed::Orbit { coeff, k } => {
+            let (corrected, kc, newton) =
+                converge_cosines(coeff, k, beta, masses, motion, pes, counter, e_ts, tol)?;
+            let (index, tangent) =
+                index_and_tangent(&corrected, kc, beta, masses, motion, pes, counter)?;
+            Ok(Instanton {
+                coeff: corrected,
+                tangent,
+                k_count: kc,
+                n_dof: d,
+                index,
+                from_saddle: false,
+                newton,
+            })
+        }
+        OrbitSeed::OrbitAt {
+            coeff,
+            k,
+            beta_from,
+        } => find_instanton_continue(
+            coeff, k, beta_from, beta, masses, motion, e_ts, pes, counter, tol, false,
+        ),
+    }
+}
+
+/// The orbit through a learning surrogate. Each pass solves the orbit on the
+/// surrogate (`Phase::Surrogate`, where a step costs nothing), then asks the
+/// true surface once at the orbit nodes (`Phase::Orbit`, which a learning
+/// potential folds into its fit) and measures the true projected residual.
+/// Passes stop when that residual is at or below `tol_true`; the orbit of
+/// the last pass is returned either way, with the residual it reached.
+/// Coefficients cut to the smallest power-of-two count (at least four) whose
+/// dropped cosines change the mass-scaled residual by less than `eta`.
+fn trim_tail(coeff: &[f64], k: usize, masses: &[f64], beta: f64, eta: f64) -> (Vec<f64>, usize) {
+    let d = masses.len();
+    let omega = 2.0 * std::f64::consts::PI / beta;
+    let tail = |from: usize| -> f64 {
+        let mut worst: f64 = 0.0;
+        for kk in from..k {
+            let fac = (omega * kk as f64).powi(2) * (beta / 2.0);
+            for a in 0..d {
+                worst = worst.max(2.0 * masses[a].sqrt() * fac * coeff[kk * d + a].abs());
+            }
+        }
+        worst
+    };
+    let mut keep = k;
+    while keep >= 8 && keep % 2 == 0 && tail(keep / 2) < eta {
+        keep /= 2;
+    }
+    (coeff[..keep * d].to_vec(), keep)
+}
+
+/// The orbit cut to the smallest power-of-two cosine count (at least four)
+/// whose dropped coefficients change the mass-scaled Galerkin residual by
+/// less than `eta`: cosine k of amplitude c on mass m contributes
+/// 2 sqrt(m) (2 pi k / beta)^2 (beta / 2) |c| through the kinetic term.
+fn truncate_to_tail(inst: Instanton, masses: &[f64], beta: f64, eta: f64) -> Instanton {
+    let d = masses.len();
+    let k = inst.k_count;
+    let omega = 2.0 * std::f64::consts::PI / beta;
+    let tail = |from: usize| -> f64 {
+        let mut worst: f64 = 0.0;
+        for kk in from..k {
+            let fac = (omega * kk as f64).powi(2) * (beta / 2.0);
+            for a in 0..d {
+                worst = worst.max(2.0 * masses[a].sqrt() * fac * inst.coeff[kk * d + a].abs());
+            }
+        }
+        worst
+    };
+    let mut keep = k;
+    while keep >= 8 && keep % 2 == 0 && tail(keep / 2) < eta {
+        keep /= 2;
+    }
+    if keep == k {
+        return inst;
+    }
+    eprintln!(
+        "true batch at {keep} cosines instead of {k}: dropped tail {:.2e} against {eta:.2e}",
+        tail(keep)
+    );
+    let tangent = if inst.tangent.len() == k * d {
+        inst.tangent[..keep * d].to_vec()
+    } else {
+        inst.tangent.clone()
+    };
+    Instanton {
+        coeff: inst.coeff[..keep * d].to_vec(),
+        k_count: keep,
+        tangent,
+        ..inst
+    }
+}
+
+static STALL_RATIO_BITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0x3FE999999999999A);
+
+/// The fraction of the previous pass's true residual above which a surrogate
+/// pass counts as stalled and the orbit finishes on the direct route. Default
+/// 0.8. A smaller value switches sooner: each true batch then drives a Newton
+/// step on the true residual instead of another refit of the surrogate.
+pub fn set_surrogate_stall_ratio(ratio: f64) {
+    assert!(
+        ratio > 0.0 && ratio <= 1.0,
+        "stall ratio {ratio} outside (0, 1]"
+    );
+    STALL_RATIO_BITS.store(ratio.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn surrogate_stall_ratio() -> f64 {
+    f64::from_bits(STALL_RATIO_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn surrogate_orbit<P: Pes>(
+    seed: &OrbitSeed,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    e_ts: f64,
+    beta: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol_true: f64,
+    passes: usize,
+    mut on_pass: impl FnMut(usize, &Instanton, f64),
+) -> Result<(Instanton, f64), SiError> {
+    let d = masses.len();
+    let mut current: Option<(Vec<f64>, usize)> = None;
+    let mut result: Option<(Instanton, f64)> = None;
+    let mut scanned = 0usize;
+    // A fit of the saddle alone is the saddle quadratic, on which no slope
+    // changes sign. From the saddle, the doubling ladder of the amplitude
+    // bracket is evaluated on the true surface first, every rung in one
+    // batch, so the surrogate knows the anharmonic profile along the mode.
+    if let OrbitSeed::Saddle { .. } = *seed {
+        scanned = scan_until_slope_rises(seed, masses, beta, pes, counter, tol_true)?;
+    }
+    let mut extra_scans = 0usize;
+    // A seed orbit from another temperature brings its own nodes: true
+    // gradients there put the fit on that orbit before the continuation.
+    if let OrbitSeed::OrbitAt {
+        coeff,
+        k,
+        beta_from,
+    } = *seed
+    {
+        let m = dealias_m(k);
+        let (theta, _, _) = galerkin::cc_grid(m, beta_from)?;
+        let xs = spectral::cosine_at(coeff, k, d, &theta);
+        pes.set_phase(Phase::Orbit);
+        eprintln!(
+            "seed orbit nodes: {} true gradients at beta {beta_from:.5e} in one batch",
+            theta.len()
+        );
+        pes.try_evaluate(&xs, theta.len(), d, 1)?;
+        counter.add(theta.len(), 1);
+    }
+    // The Newton stop and the cosine-count test on the surrogate use the
+    // tolerance the true surface can verify; the analytic tolerance would
+    // double the cosines on a surrogate that is smooth to machine precision.
+    for pass in 1..=passes {
+        pes.set_phase(Phase::Surrogate);
+        let from_orbit = match &current {
+            // Re-seed from half the count: the doubling test then lands back
+            // on the previous count unless the refit surface needs more.
+            Some((c, k)) if *k >= 4 => {
+                let half = *k / 2;
+                Some(solve_orbit_any_index(
+                    &OrbitSeed::Orbit {
+                        coeff: &c[..half * d],
+                        k: half,
+                    },
+                    &OrbitFrame { masses, motion },
+                    e_ts,
+                    beta,
+                    pes,
+                    counter,
+                    tol_true,
+                ))
+            }
+            Some((c, k)) => Some(solve_orbit_any_index(
+                &OrbitSeed::Orbit { coeff: c, k: *k },
+                &OrbitFrame { masses, motion },
+                e_ts,
+                beta,
+                pes,
+                counter,
+                tol_true,
+            )),
+            None => None,
+        };
+        let inst = match from_orbit {
+            Some(Ok(i)) => i,
+            other => {
+                if let Some(Err(e)) = other {
+                    // The refit moved the surface under the previous orbit: start again from the seed.
+                    eprintln!("surrogate pass {pass}: previous orbit no longer solves ({e}); re-solving from the seed");
+                }
+                match solve_orbit_any_index(
+                    seed,
+                    &OrbitFrame { masses, motion },
+                    e_ts,
+                    beta,
+                    pes,
+                    counter,
+                    tol_true,
+                ) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        // The fit does not yet carry an orbit: two more rungs of the
+                        // ladder on the true surface, then another pass.
+                        if let (
+                            OrbitSeed::Saddle {
+                                x_ts,
+                                rayleigh,
+                                mode,
+                            },
+                            true,
+                        ) = (seed, extra_scans < 3)
+                        {
+                            eprintln!("surrogate pass {pass}: no orbit on the surrogate ({e}); scanning two more rungs");
+                            mode_scan(
+                                x_ts,
+                                mode,
+                                masses,
+                                beta,
+                                *rayleigh,
+                                pes,
+                                counter,
+                                tol_true,
+                                scanned,
+                                scanned + 2,
+                            )?;
+                            scanned += 2;
+                            extra_scans += 1;
+                            current = None;
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        };
+        // The true surface is asked at the nodes of the coarsest cosine count
+        // whose dropped tail moves the residual by less than half the
+        // tolerance; the surrogate's doubling test can stop one or more
+        // levels above that, and each level doubles the CPMD batch.
+        let inst = truncate_to_tail(inst, masses, beta, 0.5 * tol_true);
+        pes.set_phase(Phase::Orbit);
+        let m = dealias_m(inst.k_count);
+        let g = galerkin::galerkin_cc(
+            &inst.coeff,
+            inst.k_count,
+            beta,
+            masses,
+            pes,
+            counter,
+            false,
+            m,
+        )?;
+        let (q, rank) =
+            galerkin::rigid_generators(&inst.coeff, inst.k_count, beta, masses, m, motion)?;
+        let (_, gmax) =
+            galerkin::projected_residual(&g.residual, inst.k_count, d, &q, rank, masses)?;
+        eprintln!(
+            "surrogate pass {pass}: {} cosines, index {}, true residual {gmax:.3e} against {tol_true:.1e}",
+            inst.k_count, inst.index
+        );
+        on_pass(pass, &inst, gmax);
+        current = Some((inst.coeff.clone(), inst.k_count));
+        // Accepted when the true residual is at tolerance; the index of the
+        // surrogate Jacobian is reported, not enforced, since its spectrum is
+        // the least reliable part of the fit.
+        let done = gmax <= tol_true;
+        let index = inst.index;
+        // A pass that does not cut the true residual below the stall ratio
+        // (a fifth by default) means the fit
+        // already reproduces the surface near the orbit and the remaining
+        // error is the fit's own; the direct route (true residual, surrogate
+        // Jacobian) finishes from here.
+        let ratio = surrogate_stall_ratio();
+        let stalled = matches!(&result, Some((_, prev)) if gmax > ratio * *prev);
+        result = Some((inst, gmax));
+        if done {
+            break;
+        }
+        if stalled {
+            eprintln!("surrogate loop: residual {gmax:.3e} stalled after {pass} passes; finishing on the direct route");
+            break;
+        }
+        if pass == passes {
+            eprintln!("surrogate loop: true residual {gmax:.3e} against {tol_true:.1e}, index {index}, after {pass} passes");
+        }
+    }
+    match result {
+        // At tolerance the caller keeps this orbit, so the index has to be one.
+        // Above tolerance the caller falls back to `solve_orbit`, which certifies
+        // the direct solve. Refusing here would skip that fallback.
+        Some((inst, gmax)) if gmax <= tol_true => {
+            pes.set_phase(Phase::Orbit);
+            let inst = certify_returned_orbit(inst, beta, masses, motion, pes, counter)?;
+            Ok((inst, gmax))
+        }
+        Some((inst, gmax)) => Ok((inst, gmax)),
+        None => Err(SiError::value(
+            "surrogate_orbit: passes must be at least one",
+        )),
+    }
+}
+
+/// Cosine orbit at `beta_to`, continued in beta from a converged orbit of `k`
+/// cosines at `beta_from`. The seed is corrected at its own beta first, for
+/// the tangent `dc/dbeta`; the continuation then takes the whole step with the
+/// tangent predictor and halves it on a numerical failure, as `find_instanton`
+/// does below the crossover. With `require_index`, an index change is a typed
+/// refusal rather than a smaller continuation step, and both the seed and
+/// returned orbit must have index one. Otherwise the target index is recomputed
+/// and reported without enforcing it, for a learning surrogate.
+pub fn find_instanton_continue<P: Pes>(
+    coeff: &[f64],
+    k: usize,
+    beta_from: f64,
+    beta_to: f64,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    e_ts: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+    require_index: bool,
+) -> Result<Instanton, SiError> {
+    let d = masses.len();
+    if coeff.len() != k * d {
+        return Err(SiError::value("seed coefficients: length is not k * n_dof"));
+    }
+    if beta_to <= beta_from {
+        return Err(SiError::value(
+            "continuation runs toward lower temperature: beta_to must exceed beta_from",
+        ));
+    }
+    eprintln!("continuation seed: {k} cosines at beta {beta_from:.5e}, target beta {beta_to:.5e}");
+    let (corrected, kc, mut newton) =
+        converge_cosines(coeff, k, beta_from, masses, motion, pes, counter, e_ts, tol)?;
+    let (index, tangent) =
+        index_and_tangent(&corrected, kc, beta_from, masses, motion, pes, counter)?;
+    if index != 1 && require_index {
+        let found = usize::try_from(index)
+            .map_err(|_| SiError::runtime("the continuation seed index is negative"))?;
+        return Err(SiError::index(1, found));
+    }
+    let ContinuedCosines {
+        coeff,
+        k_count: k,
+        index,
+        tangent,
+        newton: continued,
+    } = continue_in_beta(
+        corrected,
+        kc,
+        index,
+        tangent,
+        ContinuationParams {
+            beta0: beta_from,
+            beta1: beta_to,
+            masses,
+            motion,
+            pes,
+            counter,
+            e_ts,
+            tol,
+            require_index,
+        },
+    )?;
+    newton.extend(continued);
+    Ok(Instanton {
+        coeff,
+        tangent,
+        k_count: k,
+        n_dof: d,
+        index,
+        from_saddle: false,
+        newton,
+    })
+}
+
+/// Index-one cosine orbit at `beta` started from a stored coefficient vector
+/// of `k` cosines, such as the orbit of a neighbouring temperature or of a
+/// cheaper surface. The Newton runs at `beta` directly, with the cosine
+/// doubling and the index test of `find_instanton`; an orbit that is not of
+/// index one is an error rather than a fall back to the saddle.
+pub fn find_instanton_from<P: Pes>(
+    coeff: &[f64],
+    k: usize,
+    beta: f64,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    e_ts: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+) -> Result<Instanton, SiError> {
+    let d = masses.len();
+    if coeff.len() != k * d {
+        return Err(SiError::value("seed coefficients: length is not k * n_dof"));
+    }
+    let (corrected, kc, newton) =
+        converge_cosines(coeff, k, beta, masses, motion, pes, counter, e_ts, tol)?;
+    let (index, tangent) = index_and_tangent(&corrected, kc, beta, masses, motion, pes, counter)?;
+    if index != 1 {
+        let found = usize::try_from(index)
+            .map_err(|_| SiError::runtime("the continued orbit index is negative"))?;
+        return Err(SiError::index(1, found));
+    }
+    Ok(Instanton {
+        coeff: corrected,
+        tangent,
+        k_count: kc,
+        n_dof: d,
+        index,
+        from_saddle: false,
+        newton,
+    })
+}
+
+/// Smallest power of two not below `4 * dealias_M(k)`.
+pub fn fluctuation_nq(k_count: usize) -> usize {
+    let need = 4 * dealias_m(k_count);
+    let mut nq = 2usize;
+    while nq < need {
+        nq *= 2;
+    }
+    nq
+}
+
+#[cfg(test)]
+mod stall_ratio_tests {
+    #[test]
+    fn default_stall_ratio_is_four_fifths() {
+        assert_eq!(super::surrogate_stall_ratio(), 0.8);
+    }
+}
+
+#[cfg(test)]
+mod bracket_trial_tests {
+    use super::bracket_trial;
+
+    const LO: f64 = 1.0;
+    const HI: f64 = 2.0;
+    const RESOLUTION: f64 = 1.0e-2;
+    const MIDPOINT: f64 = 1.5;
+
+    #[test]
+    fn an_interior_secant_is_taken_as_is() {
+        assert_eq!(bracket_trial(LO, HI, RESOLUTION, [None, Some(1.3)]), 1.3);
+        assert_eq!(
+            bracket_trial(LO, HI, RESOLUTION, [Some(1.7), Some(1.3)]),
+            1.7
+        );
+    }
+
+    #[test]
+    fn a_rejected_same_side_secant_defers_to_regula_falsi() {
+        assert_eq!(
+            bracket_trial(LO, HI, RESOLUTION, [Some(2.5), Some(1.3)]),
+            1.3
+        );
+    }
+
+    #[test]
+    fn equal_secant_weights_fall_back_to_the_midpoint() {
+        let w = -0.25;
+        let secant = (LO * w - HI * w) / (w - w);
+        assert!(!secant.is_finite());
+        assert_eq!(
+            bracket_trial(LO, HI, RESOLUTION, [None, Some(secant)]),
+            MIDPOINT
+        );
+        assert_eq!(
+            bracket_trial(LO, HI, RESOLUTION, [Some(f64::NAN), Some(secant)]),
+            MIDPOINT
+        );
+    }
+
+    #[test]
+    fn proposals_on_or_outside_the_bracket_fall_back_to_the_midpoint() {
+        for p in [LO, HI, LO - 0.5, HI + 0.5] {
+            assert_eq!(bracket_trial(LO, HI, RESOLUTION, [None, Some(p)]), MIDPOINT);
+        }
+    }
+
+    #[test]
+    fn proposals_within_the_resolution_of_an_end_fall_back_to_the_midpoint() {
+        let hugging_lo = LO + 0.5 * RESOLUTION;
+        let hugging_hi = HI - 0.5 * RESOLUTION;
+        assert_eq!(
+            bracket_trial(LO, HI, RESOLUTION, [Some(hugging_lo), Some(hugging_hi)]),
+            MIDPOINT
+        );
+        let interior = LO + 2.0 * RESOLUTION;
+        assert_eq!(
+            bracket_trial(LO, HI, RESOLUTION, [None, Some(interior)]),
+            interior
+        );
+    }
+
+    #[test]
+    fn a_bracket_narrower_than_twice_the_resolution_admits_only_the_midpoint() {
+        let resolution = 0.5 * (HI - LO);
+        assert_eq!(
+            bracket_trial(LO, HI, resolution, [None, Some(1.25)]),
+            MIDPOINT
+        );
+    }
+
+    #[test]
+    fn exact_binary_resolution_boundaries_fall_back_to_the_midpoint() {
+        let lo = 1.0;
+        let hi = 2.0;
+        let resolution = 0.125;
+        let midpoint = 1.5;
+        assert_eq!(
+            bracket_trial(lo, hi, resolution, [None, Some(1.125)]),
+            midpoint
+        );
+        assert_eq!(
+            bracket_trial(lo, hi, resolution, [None, Some(1.875)]),
+            midpoint
+        );
+        assert_eq!(
+            bracket_trial(lo, hi, resolution, [Some(1.125), Some(1.25)]),
+            1.25
+        );
+        assert_eq!(
+            bracket_trial(lo, hi, resolution, [Some(1.875), Some(1.25)]),
+            1.25
+        );
+    }
+}
+
+#[cfg(test)]
+mod secant_amplitude_tests {
+    use crate::counter::CallCounter;
+    use crate::pes::{Pes, PesDeriv};
+
+    /// Binary64 value of 14/5, the triple root of the cubic slope.
+    const ROOT: f64 = 2.8;
+    /// `cc_project` scales bin 1 by `beta / (2 m)`. Here `beta` is 1 and
+    /// `dealias_m(2)` is 4, so the scale is 1/8. The unnormalized length-8 FFT
+    /// of an impulse in the first sample copies that sample into every bin.
+    const PROJECT_SCALE: f64 = 8.0;
+
+    /// Massless mode. The mode-1 residual is then the projected force alone:
+    /// adding `mass * omega^2 * (beta/2) * amplitude` cannot recover a cubic
+    /// in binary64, because that kinetic term is many orders larger than the
+    /// cubic near the root. The gradient is the impulse above, so the measured
+    /// slope is `(x_0 - 14/5)^3`, and synthesis of coefficient `(0, A)` places
+    /// `A` in `x_0`.
+    struct Cubic;
+
+    impl Pes for Cubic {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, _n_dof: usize, deriv: u8) -> PesDeriv {
+            let amplitude = xs[0];
+            let desired = (amplitude - ROOT).powi(3);
+            let gradient = if deriv >= 1 {
+                let mut samples = vec![0.0; xs.len()];
+                samples[0] = desired * PROJECT_SCALE;
+                Some(samples)
+            } else {
+                None
+            };
+            PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient,
+                hessian: None,
+            }
+        }
+    }
+
+    struct RestoreRoot;
+
+    impl Drop for RestoreRoot {
+        fn drop(&mut self) {
+            super::set_amplitude_root(super::AmplitudeRoot::Bisection);
+            super::set_amplitude_bracket(None);
+        }
+    }
+
+    #[test]
+    fn secant_root_of_the_cubic_is_the_illinois_midpoint() {
+        let _restore = RestoreRoot;
+        let beta = 1.0;
+        let masses = [0.0];
+        let mode = [1.0];
+        let x_ts = [0.0];
+        let rayleigh = -100.0;
+        let tol = 1.0e-2;
+        let lo0 = 1.0;
+        let hi0 = 3.0;
+        let slope = |amp: f64| (amp - ROOT).powi(3);
+        super::set_amplitude_root(super::AmplitudeRoot::Secant);
+        super::set_amplitude_bracket(Some((lo0, slope(lo0), hi0, slope(hi0))));
+        let mut pes = Cubic;
+        let mut counter = CallCounter::default();
+        let got = super::bracket_amplitude(
+            &x_ts,
+            &mode,
+            &masses,
+            beta,
+            rayleigh,
+            &mut pes,
+            &mut counter,
+            tol,
+        )
+        .expect("secant bracket");
+        // Binary64 Illinois regula falsi on f(a) = (a - 14/5)^3 from [1, 3]
+        // at tolerance 1e-2, computed apart from this crate. A proposal is
+        // kept only when it is finite and farther than
+        // tol / max(-f(lo), f(hi)) from both ends; otherwise the step is the
+        // midpoint. The same-side secant is tried before the endpoint secant.
+        // Seventeen steps stop on the width-times-slope test, while the
+        // bracket is still wider than two percent of the upper end. The seed
+        // is the midpoint of [2.5803442563892496, 2.8061077215877135].
+        assert_eq!(got, 2.6932259889884813);
+    }
+}
+
+#[cfg(test)]
+mod surrogate_fallback_tests {
+    use super::{surrogate_orbit, OrbitSeed};
+    use crate::counter::CallCounter;
+    use crate::error::SiError;
+    use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
+
+    /// Positive well on the surrogate, same well plus a constant force on the
+    /// true surface. The surrogate orbit is the minimum (index 0) and the true
+    /// residual stays large, which is the stall the direct solver is meant to finish.
+    struct BiasedWell {
+        phase: Phase,
+    }
+
+    impl Pes for BiasedWell {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            let curvature = 1.0;
+            let bias = if self.phase == Phase::Orbit { 1.0 } else { 0.0 };
+            let mut energy = vec![0.0; n_geom];
+            let mut gradient = vec![0.0; n_geom * n_dof];
+            let mut hessian = vec![0.0; n_geom * n_dof * n_dof];
+            for (geometry, point) in xs.chunks_exact(n_dof).take(n_geom).enumerate() {
+                for (coordinate, &value) in point.iter().enumerate() {
+                    let slot = geometry * n_dof + coordinate;
+                    energy[geometry] += 0.5 * curvature * value * value + bias * value;
+                    gradient[slot] = curvature * value + bias;
+                    hessian[slot * n_dof + coordinate] = curvature;
+                }
+            }
+            PesDeriv {
+                energy,
+                gradient: (deriv >= 1).then_some(gradient),
+                hessian: (deriv >= 2).then_some(hessian),
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let curvature = 1.0;
+            Ok(DirectionalProduct {
+                value: v.iter().map(|value| curvature * value).collect(),
+                cubic: vec![0.0; x.len()],
+                quartic: vec![0.0; x.len()],
+                ops: x.len() as u64,
+                scale: curvature,
+            })
+        }
+
+        fn set_phase(&mut self, phase: Phase) {
+            self.phase = phase;
+        }
+    }
+
+    #[test]
+    fn an_unconverged_surrogate_with_the_wrong_index_still_returns_ok() {
+        let coeff = [0.0, 0.0];
+        let masses = [1.0];
+        let mut pes = BiasedWell {
+            phase: Phase::Saddle,
+        };
+        let mut counter = CallCounter::default();
+        let tol = 1.0e-6;
+        let (instanton, gmax) = surrogate_orbit(
+            &OrbitSeed::Orbit {
+                coeff: &coeff,
+                k: 2,
+            },
+            &masses,
+            crate::spectral::ExternalMotion::None,
+            0.0,
+            1.0,
+            &mut pes,
+            &mut counter,
+            tol,
+            2,
+            |_, _, _| {},
+        )
+        .expect("an unconverged surrogate must stay Ok so the direct fallback can run");
+        assert!(
+            gmax > tol,
+            "the true residual {gmax} must stay above the tolerance {tol}"
+        );
+        assert_ne!(
+            instanton.index, 1,
+            "the surrogate index must stay off one so certification would have refused it"
+        );
+    }
+}
+
+#[cfg(test)]
+mod crossover_tests {
+    use super::{
+        certify_returned_orbit, cosine_morse_index, crossover_beta, find_instanton,
+        find_instanton_continue, find_instanton_from, instanton_seed_beta, quartic_coefficient,
+        quartic_period_floor, unstable_curvature, HALVING, Instanton,
+    };
+    use crate::error::SiError;
+    use crate::hill::action_tolerance;
+    use crate::pes::{DirectionalProduct, Pes, PesDeriv};
+    use crate::spectral::PI;
+
+    struct CountingWell {
+        inner: crate::doublewell::DoubleWell,
+        hessian_points: u64,
+    }
+
+    struct Quadratic {
+        curvature: f64,
+    }
+
+    impl Pes for Quadratic {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            let mut energy = vec![0.0; n_geom];
+            let mut gradient = vec![0.0; n_geom * n_dof];
+            let mut hessian = vec![0.0; n_geom * n_dof * n_dof];
+            for (geometry, point) in xs.chunks_exact(n_dof).take(n_geom).enumerate() {
+                for (coordinate, &value) in point.iter().enumerate() {
+                    let slot = geometry * n_dof + coordinate;
+                    energy[geometry] += 0.5 * self.curvature * value * value;
+                    gradient[slot] = self.curvature * value;
+                    hessian[slot * n_dof + coordinate] = self.curvature;
+                }
+            }
+            PesDeriv {
+                energy,
+                gradient: (deriv >= 1).then_some(gradient),
+                hessian: (deriv >= 2).then_some(hessian),
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            Ok(DirectionalProduct {
+                value: v.iter().map(|value| self.curvature * value).collect(),
+                cubic: vec![0.0; x.len()],
+                quartic: vec![0.0; x.len()],
+                ops: x.len() as u64,
+                scale: self.curvature.abs(),
+            })
+        }
+    }
+
+    impl Pes for CountingWell {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            if deriv >= 2 {
+                self.hessian_points += n_geom as u64;
+            }
+            self.inner.evaluate(xs, n_geom, n_dof, deriv)
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let product = self.inner.directional(x, v)?;
+            self.hessian_points += 1;
+            Ok(product)
+        }
+    }
+
+    #[test]
+    fn a_colder_period_is_further_below_the_crossover() {
+        let mode = [1.0];
+        let masses = [1.0];
+        let rayleigh = -0.16;
+        let beta_c = crossover_beta(&mode, &masses, rayleigh).expect("crossover");
+        let warm = beta_c + beta_c;
+        let cold = warm + warm;
+        let curv_warm = unstable_curvature(&mode, &masses, warm, rayleigh);
+        let curv_cold = unstable_curvature(&mode, &masses, cold, rayleigh);
+        let above = unstable_curvature(&mode, &masses, beta_c * 0.5, rayleigh);
+        assert!(
+            above > 0.0,
+            "half the crossover period is above it: {above}"
+        );
+        assert!(
+            curv_warm < 0.0,
+            "twice the crossover period is below it: {curv_warm}"
+        );
+        assert!(
+            curv_cold < curv_warm,
+            "colder curvature {curv_cold} is not below the warmer one {curv_warm}"
+        );
+    }
+
+    #[test]
+    fn a_cold_double_well_is_not_reported_as_above_the_crossover() {
+        let mut pes = CountingWell {
+            inner: crate::doublewell::DoubleWell::new(1.0),
+            hessian_points: 0,
+        };
+        let x = [0.0];
+        let mode = [1.0];
+        let masses = [1.0];
+        let product = pes.directional(&x, &mode).expect("product");
+        let rayleigh = product.value[0];
+        pes.hessian_points = 0;
+        let beta_c = crossover_beta(&mode, &masses, rayleigh).expect("crossover");
+        let cold = beta_c + beta_c + beta_c + beta_c;
+        let mut counter = crate::counter::CallCounter::default();
+        match find_instanton(
+            &x,
+            1.0,
+            rayleigh,
+            &mode,
+            &masses,
+            crate::spectral::ExternalMotion::None,
+            cold,
+            &mut pes,
+            &mut counter,
+            action_tolerance(),
+        ) {
+            Ok(instanton) => {
+                assert_eq!(instanton.index, 1);
+                assert!(!instanton.newton.is_empty());
+                assert!(std::ptr::eq(
+                    instanton.newton_history(),
+                    instanton.newton.as_slice()
+                ));
+                let last = instanton
+                    .newton
+                    .last()
+                    .expect("the orbit took a Newton step");
+                assert!(last.accepted);
+                assert!(last.residual_norm.is_finite());
+                assert!(last.residual_norm <= last.tolerance);
+                assert_eq!(
+                    last.linear_residual,
+                    crate::newton::LinearResidual::Factored
+                );
+                assert_eq!(last.krylov_iterations, 0);
+            }
+            Err(err) => {
+                let text = err.to_string();
+                assert!(
+                    !text.contains("not below the crossover"),
+                    "a period four times the crossover was reported as above it: {text}"
+                );
+            }
+        }
+        assert_eq!(
+            pes.hessian_points,
+            counter.hessian + 1,
+            "the saddle quartic jet is the one product outside the orbit counter"
+        );
+    }
+
+    /// A period just above `2^n β_c` still has an index-one orbit. One extra
+    /// halving leaves the saddle seed on the crossover, and the bracket then
+    /// has no falling cosine.
+    #[test]
+    fn a_period_just_above_a_doubled_crossover_still_has_an_orbit() {
+        let mut pes = crate::doublewell::DoubleWell::new(1.0);
+        let x = [0.0];
+        let mode = [1.0];
+        let masses = [1.0];
+        let product = pes.directional(&x, &mode).expect("product");
+        let rayleigh = product.value[0];
+        let beta_c = crossover_beta(&mode, &masses, rayleigh).expect("crossover");
+        let tol = action_tolerance();
+        let beta = (beta_c + beta_c) * (1.0 + 1.0e-8);
+        let mut counter = crate::counter::CallCounter::default();
+        let instanton = find_instanton(
+            &x,
+            1.0,
+            rayleigh,
+            &mode,
+            &masses,
+            crate::spectral::ExternalMotion::None,
+            beta,
+            &mut pes,
+            &mut counter,
+            tol,
+        )
+        .expect("orbit just above twice the crossover");
+        assert_eq!(instanton.index, 1);
+        assert!(instanton.newton.iter().any(|step| step.accepted));
+        assert!(instanton.coeff.iter().all(|value| value.is_finite()));
+        assert!(instanton.coeff.iter().any(|value| *value != 0.0));
+    }
+
+    #[test]
+    fn eckart_just_above_a_doubled_crossover_still_has_an_orbit() {
+        let barrier = crate::quantum_rate::Eckart::from_opacity(12.0, 300.0).expect("barrier");
+        let x = [0.0];
+        let mode = [1.0];
+        let masses = [barrier.mass];
+        let rayleigh = -2.0 * barrier.barrier / (barrier.width * barrier.width);
+        let beta_c = crossover_beta(&mode, &masses, rayleigh).expect("crossover");
+        let tol = action_tolerance();
+        let beta = (beta_c + beta_c) * (1.0 + 1.0e-8);
+        let mut pes = barrier;
+        let mut counter = crate::counter::CallCounter::default();
+        let instanton = find_instanton(
+            &x,
+            pes.barrier,
+            rayleigh,
+            &mode,
+            &masses,
+            crate::spectral::ExternalMotion::None,
+            beta,
+            &mut pes,
+            &mut counter,
+            tol,
+        )
+        .expect("Eckart orbit just above twice the crossover");
+        assert_eq!(instanton.index, 1);
+        assert!(instanton.newton.iter().any(|step| step.accepted));
+        assert!(instanton.coeff.iter().all(|value| value.is_finite()));
+        assert!(instanton.coeff.iter().any(|value| *value != 0.0));
+    }
+
+    /// `DoubleWell::new(v0)` keeps `rayleigh = -4/25` and lowers the barrier
+    /// with `v0`. At `v0 = 1e-8` the tolerance opening is still rising at
+    /// `1.25 β_c` and the index-one orbit sits at one continuation halving,
+    /// `1.5 β_c`. A cutoff of `sqrt(tol)` pulls into the rising side.
+    #[test]
+    fn a_shallower_quartic_keeps_the_seed_above_its_window() {
+        for v0 in [1.0e-6, 1.0e-8] {
+            let mut pes = crate::doublewell::DoubleWell::new(v0);
+            let x = [0.0];
+            let mode = [1.0];
+            let masses = [1.0];
+            let product = pes.directional(&x, &mode).expect("product");
+            let rayleigh = product.value[0];
+            let beta_c = crossover_beta(&mode, &masses, rayleigh).expect("crossover");
+            let beta = (beta_c + beta_c) * (1.0 + 1.0e-8);
+            let mut counter = crate::counter::CallCounter::default();
+            let instanton = find_instanton(
+                &x,
+                v0,
+                rayleigh,
+                &mode,
+                &masses,
+                crate::spectral::ExternalMotion::None,
+                beta,
+                &mut pes,
+                &mut counter,
+                action_tolerance(),
+            )
+            .expect("shallow quartic orbit");
+            assert_eq!(instanton.index, 1);
+            assert!(instanton.newton.iter().any(|step| step.accepted));
+            assert!(instanton.coeff.iter().all(|value| value.is_finite()));
+            assert!(instanton.coeff.iter().any(|value| *value != 0.0));
+        }
+    }
+
+    /// At `v0 = 1e-9` and `v0 = 1e-12` the same doubled period is below the
+    /// quartic window: the barrier action is too small for the tolerance
+    /// opening to fall anywhere in `(β_c, 2 β_c]`.
+    #[test]
+    fn a_shallow_quartic_at_twice_the_crossover_is_refused() {
+        for v0 in [1.0e-9, 1.0e-12] {
+            let mut pes = crate::doublewell::DoubleWell::new(v0);
+            let x = [0.0];
+            let mode = [1.0];
+            let masses = [1.0];
+            let product = pes.directional(&x, &mode).expect("product");
+            let rayleigh = product.value[0];
+            let beta_c = crossover_beta(&mode, &masses, rayleigh).expect("crossover");
+            let beta = (beta_c + beta_c) * (1.0 + 1.0e-8);
+            let mut counter = crate::counter::CallCounter::default();
+            assert!(matches!(
+                find_instanton(
+                    &x,
+                    v0,
+                    rayleigh,
+                    &mode,
+                    &masses,
+                    crate::spectral::ExternalMotion::None,
+                    beta,
+                    &mut pes,
+                    &mut counter,
+                    action_tolerance(),
+                ),
+                Err(crate::error::SiError::Runtime(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_non_finite_period_or_tolerance_is_refused() {
+        let mut pes = crate::doublewell::DoubleWell::new(1.0);
+        let x = [0.0];
+        let mode = [1.0];
+        let masses = [1.0];
+        let product = pes.directional(&x, &mode).expect("product");
+        let rayleigh = product.value[0];
+        let tol = action_tolerance();
+        let beta_c = crossover_beta(&mode, &masses, rayleigh).expect("crossover");
+        for (beta, trial) in [(f64::INFINITY, tol), (beta_c + beta_c, f64::NAN)] {
+            let mut counter = crate::counter::CallCounter::default();
+            assert!(matches!(
+                find_instanton(
+                    &x,
+                    1.0,
+                    rayleigh,
+                    &mode,
+                    &masses,
+                    crate::spectral::ExternalMotion::None,
+                    beta,
+                    &mut pes,
+                    &mut counter,
+                    trial
+                ),
+                Err(crate::error::SiError::Value(_))
+            ));
+        }
+        let beta = beta_c + beta_c;
+        for (energy, curvature) in [
+            (f64::NAN, rayleigh),
+            (f64::INFINITY, rayleigh),
+            (f64::NEG_INFINITY, rayleigh),
+            (1.0, f64::NAN),
+            (1.0, f64::INFINITY),
+            (1.0, f64::NEG_INFINITY),
+        ] {
+            let mut counter = crate::counter::CallCounter::default();
+            assert!(matches!(
+                find_instanton(
+                    &x,
+                    energy,
+                    curvature,
+                    &mode,
+                    &masses,
+                    crate::spectral::ExternalMotion::None,
+                    beta,
+                    &mut pes,
+                    &mut counter,
+                    tol,
+                ),
+                Err(crate::error::SiError::Value(_))
+            ));
+        }
+    }
+
+    /// At `beta = 2 * window` one halving lands on the floor, where the opening
+    /// slope is zero and the bracket refuses. The seed has to come back up by
+    /// one continuation step.
+    #[test]
+    fn twice_the_quartic_window_stays_strictly_above_it() {
+        for v0 in [1.0e-3, 1.0e-6] {
+            let mut pes = crate::doublewell::DoubleWell::new(v0);
+            let x = [0.0];
+            let mode = [1.0];
+            let masses = [1.0];
+            let rayleigh = pes.directional(&x, &mode).expect("product").value[0];
+            let beta_c = crossover_beta(&mode, &masses, rayleigh).expect("crossover");
+            let tol = action_tolerance();
+            let c4 = quartic_coefficient(&x, &mode, &mut pes)
+                .expect("jet")
+                .expect("quartic");
+            let window = quartic_period_floor(beta_c, c4, rayleigh, tol).expect("window");
+            let beta = window + window;
+            let seed = instanton_seed_beta(&x, rayleigh, &mode, &masses, beta, &mut pes, tol)
+                .expect("seed");
+            assert!(
+                seed > window,
+                "v0 {v0:e} seed {seed:.8e} is not above window {window:.8e}"
+            );
+            let mut counter = crate::counter::CallCounter::default();
+            let instanton = find_instanton(
+                &x,
+                v0,
+                rayleigh,
+                &mode,
+                &masses,
+                crate::spectral::ExternalMotion::None,
+                beta,
+                &mut pes,
+                &mut counter,
+                tol,
+            )
+            .expect("orbit above its window");
+            assert_eq!(instanton.index, 1);
+            assert!(instanton.newton.iter().any(|step| step.accepted));
+        }
+    }
+
+    /// Eckart's quartic is steeper than the pure quartic of the same barrier
+    /// height, so the falling period sits higher. `3e-5` and `4.5e-5` above
+    /// the crossover are past the barrier-height floor and short of the
+    /// surface floor.
+    #[test]
+    fn eckart_window_follows_its_own_quartic() {
+        let mut pes = crate::quantum_rate::Eckart::from_opacity(12.0, 300.0).expect("eckart");
+        let x = [0.0];
+        let mode = [1.0];
+        let masses = [1.0];
+        let rayleigh = pes.directional(&x, &mode).expect("product").value[0];
+        let e_ts = pes.evaluate(&x, 1, 1, 0).energy[0];
+        let beta_c = crossover_beta(&mode, &masses, rayleigh).expect("crossover");
+        let tol = action_tolerance();
+        let c4 = quartic_coefficient(&x, &mode, &mut pes)
+            .expect("jet")
+            .expect("quartic");
+        let window = quartic_period_floor(beta_c, c4, rayleigh, tol).expect("window");
+        let nominal_c4 = rayleigh * rayleigh / (16.0 * e_ts);
+        let nominal = quartic_period_floor(beta_c, nominal_c4, rayleigh, tol).expect("nominal");
+        assert!(
+            nominal < beta_c * (1.0 + 3.0e-5),
+            "barrier-height floor {nominal:.8e} is not below 3e-5"
+        );
+        assert!(
+            window > beta_c * (1.0 + 4.5e-5),
+            "surface floor {window:.8e} does not cover 4.5e-5"
+        );
+        for delta in [3.0e-5, 4.5e-5] {
+            let beta = beta_c * (1.0 + delta);
+            let mut counter = crate::counter::CallCounter::default();
+            assert!(matches!(
+                find_instanton(
+                    &x,
+                    e_ts,
+                    rayleigh,
+                    &mode,
+                    &masses,
+                    crate::spectral::ExternalMotion::None,
+                    beta,
+                    &mut pes,
+                    &mut counter,
+                    tol,
+                ),
+                Err(crate::error::SiError::Runtime(_))
+            ));
+        }
+        // Twice the barrier-height floor. A scheduler that treats that floor
+        // as the window lands on it and the opening slope does not fall.
+        let beta = nominal + nominal;
+        let seed =
+            instanton_seed_beta(&x, rayleigh, &mode, &masses, beta, &mut pes, tol).expect("seed");
+        assert!(seed > window);
+        let mut counter = crate::counter::CallCounter::default();
+        let instanton = find_instanton(
+            &x,
+            e_ts,
+            rayleigh,
+            &mode,
+            &masses,
+            crate::spectral::ExternalMotion::None,
+            beta,
+            &mut pes,
+            &mut counter,
+            tol,
+        )
+        .expect("Eckart orbit above its window");
+        assert_eq!(instanton.index, 1);
+    }
+
+    /// A constant added to every energy. Derivatives are the inner surface's.
+    struct Shifted<P> {
+        inner: P,
+        shift: f64,
+    }
+
+    impl<P: Pes> Pes for Shifted<P> {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            let mut got = self.inner.evaluate(xs, n_geom, n_dof, deriv);
+            for value in &mut got.energy {
+                *value += self.shift;
+            }
+            got
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, crate::error::SiError> {
+            self.inner.directional(x, v)
+        }
+
+        fn spatial_dimension(&self) -> Option<usize> {
+            self.inner.spatial_dimension()
+        }
+
+        fn periodic(&self) -> bool {
+            self.inner.periodic()
+        }
+
+        fn rigid_symmetry(
+            &self,
+            x: &[f64],
+            masses: &[f64],
+        ) -> Result<crate::rigid::RigidSymmetry, crate::error::SiError> {
+            self.inner.rigid_symmetry(x, masses)
+        }
+    }
+
+    fn orbit_action<P: Pes>(
+        instanton: &super::Instanton,
+        beta: f64,
+        masses: &[f64],
+        e_ts: f64,
+        pes: &mut P,
+        counter: &mut crate::counter::CallCounter,
+    ) -> f64 {
+        let d = masses.len();
+        let m = crate::galerkin::dealias_m(instanton.k_count);
+        let (kinetic, _) = crate::spectral::kinetic_integrals(
+            &instanton.coeff,
+            instanton.k_count,
+            d,
+            beta,
+            masses,
+        );
+        let potential = crate::galerkin::potential_integral(
+            &instanton.coeff,
+            instanton.k_count,
+            beta,
+            pes,
+            counter,
+            e_ts,
+            m,
+        )
+        .expect("orbit action");
+        potential + kinetic
+    }
+
+    /// Shifting the energy zero leaves the seed, the orbit and its action alone.
+    ///
+    /// The offsets run from `10^6` down through zero and back up. On the
+    /// shallow well that is `10^14` times the barrier, and the negative
+    /// offsets put the saddle energy below zero. The saddle energy passed
+    /// in is the shifted surface's own value. The action is the instanton
+    /// weight on the unshifted surface: the exponent of the rate.
+    #[test]
+    fn a_constant_energy_shift_leaves_the_orbit_and_the_rate() {
+        let shifts = [-1.0e6, -1.0e3, -10.0, -1.0, 1.0, 1.0e3, 1.0e6];
+        for v0 in [1.0, 1.0e-8] {
+            let x = [0.0];
+            let mode = [1.0];
+            let masses = [1.0];
+            let mut reference = crate::doublewell::DoubleWell::new(v0);
+            let product = reference.directional(&x, &mode).expect("product");
+            let rayleigh = product.value[0];
+            let e_ts = reference.evaluate(&x, 1, 1, 0).energy[0];
+            let beta_c = crossover_beta(&mode, &masses, rayleigh).expect("crossover");
+            let beta = (beta_c + beta_c) * (1.0 + 1.0e-8);
+            let tol = action_tolerance();
+            let mut counter = crate::counter::CallCounter::default();
+            let seed = instanton_seed_beta(&x, rayleigh, &mode, &masses, beta, &mut reference, tol)
+                .expect("reference seed");
+            let instanton = find_instanton(
+                &x,
+                e_ts,
+                rayleigh,
+                &mode,
+                &masses,
+                crate::spectral::ExternalMotion::None,
+                beta,
+                &mut reference,
+                &mut counter,
+                tol,
+            )
+            .expect("reference orbit");
+            let mut rate_surface = crate::doublewell::DoubleWell::new(v0);
+            let mut rate_counter = crate::counter::CallCounter::default();
+            let action = orbit_action(
+                &instanton,
+                beta,
+                &masses,
+                e_ts,
+                &mut rate_surface,
+                &mut rate_counter,
+            );
+            for shift in shifts {
+                let mut shifted = Shifted {
+                    inner: crate::doublewell::DoubleWell::new(v0),
+                    shift,
+                };
+                let shifted_energy = shifted.evaluate(&x, 1, 1, 0).energy[0];
+                let shifted_seed =
+                    instanton_seed_beta(&x, rayleigh, &mode, &masses, beta, &mut shifted, tol)
+                        .expect("shifted seed");
+                assert_eq!(
+                    shifted_seed.to_bits(),
+                    seed.to_bits(),
+                    "v0 {v0:e} shift {shift:e} moved the seed"
+                );
+                let mut shifted_counter = crate::counter::CallCounter::default();
+                let shifted_orbit = find_instanton(
+                    &x,
+                    shifted_energy,
+                    rayleigh,
+                    &mode,
+                    &masses,
+                    crate::spectral::ExternalMotion::None,
+                    beta,
+                    &mut shifted,
+                    &mut shifted_counter,
+                    tol,
+                )
+                .expect("shifted orbit");
+                assert_eq!(shifted_orbit.index, instanton.index);
+                assert_eq!(shifted_orbit.k_count, instanton.k_count);
+                assert_eq!(shifted_orbit.coeff.len(), instanton.coeff.len());
+                for (got, want) in shifted_orbit.coeff.iter().zip(instanton.coeff.iter()) {
+                    let gap = (*got - *want).abs();
+                    assert!(
+                        gap <= tol,
+                        "v0 {v0:e} shift {shift:e} moved a coefficient by {gap:e}"
+                    );
+                }
+                let mut shifted_rate = crate::doublewell::DoubleWell::new(v0);
+                let mut shifted_rate_counter = crate::counter::CallCounter::default();
+                let shifted_action = orbit_action(
+                    &shifted_orbit,
+                    beta,
+                    &masses,
+                    e_ts,
+                    &mut shifted_rate,
+                    &mut shifted_rate_counter,
+                );
+                let action_gap = (shifted_action - action).abs();
+                assert!(
+                    action_gap <= tol,
+                    "v0 {v0:e} shift {shift:e} moved the action by {action_gap:e}"
+                );
+            }
+        }
+    }
+
+    /// Replaces the saddle quartic and forwards every other call.
+    struct QuarticJet<P> {
+        inner: P,
+        quartic0: f64,
+    }
+
+    impl<P: Pes> Pes for QuarticJet<P> {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            self.inner.evaluate(xs, n_geom, n_dof, deriv)
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, crate::error::SiError> {
+            let mut jet = self.inner.directional(x, v)?;
+            if !jet.quartic.is_empty() {
+                jet.quartic[0] = self.quartic0;
+            }
+            Ok(jet)
+        }
+
+        fn spatial_dimension(&self) -> Option<usize> {
+            self.inner.spatial_dimension()
+        }
+
+        fn periodic(&self) -> bool {
+            self.inner.periodic()
+        }
+
+        fn rigid_symmetry(
+            &self,
+            x: &[f64],
+            masses: &[f64],
+        ) -> Result<crate::rigid::RigidSymmetry, crate::error::SiError> {
+            self.inner.rigid_symmetry(x, masses)
+        }
+    }
+
+    fn flat_energy(n_geom: usize) -> crate::pes::PesDeriv {
+        crate::pes::PesDeriv {
+            energy: vec![0.0; n_geom],
+            gradient: None,
+            hessian: None,
+        }
+    }
+
+    /// Implements a jet whose evaluation fails.
+    struct FailingJet;
+
+    impl Pes for FailingJet {
+        fn evaluate(
+            &mut self,
+            _xs: &[f64],
+            n_geom: usize,
+            _n_dof: usize,
+            _deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            flat_energy(n_geom)
+        }
+
+        fn directional(
+            &mut self,
+            _x: &[f64],
+            _v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, crate::error::SiError> {
+            Err(crate::error::SiError::runtime("the jet evaluation failed"))
+        }
+    }
+
+    /// Keeps the default `directional`.
+    struct NoJet;
+
+    impl Pes for NoJet {
+        fn evaluate(
+            &mut self,
+            _xs: &[f64],
+            n_geom: usize,
+            _n_dof: usize,
+            _deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            flat_energy(n_geom)
+        }
+    }
+
+    /// Reports `H v` with an empty quartic, as `directional_force` does.
+    struct EmptyQuartic;
+
+    impl Pes for EmptyQuartic {
+        fn evaluate(
+            &mut self,
+            _xs: &[f64],
+            n_geom: usize,
+            _n_dof: usize,
+            _deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            flat_energy(n_geom)
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, crate::error::SiError> {
+            let mut jet = crate::doublewell::DoubleWell::new(1.0).directional(x, v)?;
+            jet.quartic.clear();
+            Ok(jet)
+        }
+    }
+
+    fn well() -> (f64, f64) {
+        let mut pes = crate::doublewell::DoubleWell::new(1.0);
+        let rayleigh = pes.directional(&[0.0], &[1.0]).expect("product").value[0];
+        let beta_c = crossover_beta(&[1.0], &[1.0], rayleigh).expect("crossover");
+        (rayleigh, beta_c)
+    }
+
+    fn jet(quartic0: f64) -> QuarticJet<crate::doublewell::DoubleWell> {
+        QuarticJet {
+            inner: crate::doublewell::DoubleWell::new(1.0),
+            quartic0,
+        }
+    }
+
+    fn ratio_is(seed: f64, beta_c: f64, want: f64) {
+        let ratio = seed / beta_c;
+        let gap = (ratio - want).abs();
+        assert!(
+            gap <= 1.0e-9,
+            "seed/beta_c {ratio:.16e} is not {want:.16e} (gap {gap:.3e})"
+        );
+    }
+
+    /// A NaN or infinite quartic is a typed refusal. A zero or negative
+    /// quartic is an absent floor, and the seed is still built.
+    #[test]
+    fn a_non_finite_quartic_jet_is_refused() {
+        let (rayleigh, beta_c) = well();
+        let beta = beta_c + beta_c;
+        let tol = action_tolerance();
+        let mode = [1.0];
+        let masses = [1.0];
+        let x = [0.0];
+        for quartic0 in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut pes = jet(quartic0);
+            assert!(matches!(
+                quartic_coefficient(&x, &mode, &mut pes),
+                Err(crate::error::SiError::Value(_))
+            ));
+            assert!(matches!(
+                instanton_seed_beta(&x, rayleigh, &mode, &masses, beta, &mut pes, tol),
+                Err(crate::error::SiError::Value(_))
+            ));
+            let mut counter = crate::counter::CallCounter::default();
+            assert!(matches!(
+                find_instanton(
+                    &x,
+                    1.0,
+                    rayleigh,
+                    &mode,
+                    &masses,
+                    crate::spectral::ExternalMotion::None,
+                    beta,
+                    &mut pes,
+                    &mut counter,
+                    tol,
+                ),
+                Err(crate::error::SiError::Value(_))
+            ));
+        }
+        let mut flat = jet(0.0);
+        assert!(matches!(
+            quartic_coefficient(&x, &mode, &mut flat),
+            Ok(None)
+        ));
+        let flat_seed = instanton_seed_beta(&x, rayleigh, &mode, &masses, beta, &mut flat, tol)
+            .expect("absent floor still seeds");
+        ratio_is(flat_seed, beta_c, 1.5);
+        let mut negative = jet(-1.0);
+        assert!(matches!(
+            quartic_coefficient(&x, &mode, &mut negative),
+            Ok(None)
+        ));
+        let mut positive = jet(1.0);
+        assert!(matches!(
+            quartic_coefficient(&x, &mode, &mut positive),
+            Ok(Some(_))
+        ));
+        let mut unit = jet(24.0);
+        let c4 = quartic_coefficient(&x, &mode, &mut unit)
+            .expect("jet")
+            .expect("unit quartic");
+        assert!(
+            (c4 - 1.0).abs() <= 1.0e-15,
+            "c4 {c4:.16e} is not the Taylor coefficient 1"
+        );
+        let window = quartic_period_floor(beta_c, c4, rayleigh, tol).expect("window");
+        let ratio = window / beta_c;
+        let opening = (ratio * ratio - 1.0) * (ratio * ratio - 1.0) / (ratio * ratio * ratio);
+        let want = 12.0 * tol * c4 / (rayleigh * rayleigh * beta_c);
+        let gap = (opening - want).abs() / want;
+        assert!(
+            gap <= 1.0e-9,
+            "window {window:.16e} opens at {opening:.16e}, not {want:.16e} (gap {gap:.3e})"
+        );
+        assert!(matches!(
+            quartic_period_floor(beta_c, f64::NAN, rayleigh, tol),
+            Err(crate::error::SiError::Value(_))
+        ));
+        assert!(matches!(
+            quartic_period_floor(f64::INFINITY, 1.0, rayleigh, tol),
+            Err(crate::error::SiError::Value(_))
+        ));
+        for (crossover, c4, curvature, tolerance) in [
+            (beta_c, 0.0, rayleigh, tol),
+            (beta_c, -1.0, rayleigh, tol),
+            (beta_c, 1.0, 0.0, tol),
+            (beta_c, 1.0, 1.0, tol),
+            (0.0, 1.0, rayleigh, tol),
+            (-beta_c, 1.0, rayleigh, tol),
+            (beta_c, 1.0, rayleigh, 0.0),
+            (beta_c, 1.0, rayleigh, -tol),
+        ] {
+            assert!(matches!(
+                quartic_period_floor(crossover, c4, curvature, tolerance),
+                Err(crate::error::SiError::Value(_))
+            ));
+        }
+    }
+
+    /// Replaces the saddle jet with one of the wrong length.
+    struct ShortJet;
+
+    impl Pes for ShortJet {
+        fn evaluate(
+            &mut self,
+            _xs: &[f64],
+            n_geom: usize,
+            _n_dof: usize,
+            _deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            flat_energy(n_geom)
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, crate::error::SiError> {
+            let mut jet = crate::doublewell::DoubleWell::new(1.0).directional(x, v)?;
+            jet.quartic.push(1.0);
+            Ok(jet)
+        }
+    }
+
+    /// A jet that fails, a jet of the wrong length and an empty mode are
+    /// refused with their own error, so none of them is seeded on the schedule
+    /// that ignores the floor. A surface without a jet and a jet that reports
+    /// no fourth derivative carry no quartic and keep that schedule.
+    #[test]
+    fn an_unmeasured_quartic_is_refused_not_absent() {
+        let (rayleigh, beta_c) = well();
+        let beta = beta_c + beta_c;
+        let tol = action_tolerance();
+        let mode = [1.0];
+        let masses = [1.0];
+        let x = [0.0];
+        let mut missing = FailingJet;
+        assert!(matches!(
+            quartic_coefficient(&x, &mode, &mut missing),
+            Err(crate::error::SiError::Runtime(_))
+        ));
+        assert!(matches!(
+            instanton_seed_beta(&x, rayleigh, &mode, &masses, beta, &mut missing, tol),
+            Err(crate::error::SiError::Runtime(_))
+        ));
+        let mut counter = crate::counter::CallCounter::default();
+        assert!(matches!(
+            find_instanton(
+                &x,
+                1.0,
+                rayleigh,
+                &mode,
+                &masses,
+                crate::spectral::ExternalMotion::None,
+                beta,
+                &mut missing,
+                &mut counter,
+                tol,
+            ),
+            Err(crate::error::SiError::Runtime(_))
+        ));
+        let mut short = ShortJet;
+        assert!(matches!(
+            quartic_coefficient(&x, &mode, &mut short),
+            Err(crate::error::SiError::Value(_))
+        ));
+        assert!(matches!(
+            instanton_seed_beta(&x, rayleigh, &mode, &masses, beta, &mut short, tol),
+            Err(crate::error::SiError::Value(_))
+        ));
+        let mut whole = crate::doublewell::DoubleWell::new(1.0);
+        assert!(matches!(
+            quartic_coefficient(&x, &[], &mut whole),
+            Err(crate::error::SiError::Value(_))
+        ));
+        let mut none = NoJet;
+        assert!(matches!(
+            quartic_coefficient(&x, &mode, &mut none),
+            Ok(None)
+        ));
+        let seed = instanton_seed_beta(&x, rayleigh, &mode, &masses, beta, &mut none, tol)
+            .expect("no jet");
+        ratio_is(seed, beta_c, 1.5);
+        let mut empty = EmptyQuartic;
+        assert!(matches!(
+            quartic_coefficient(&x, &mode, &mut empty),
+            Ok(None)
+        ));
+        let seed = instanton_seed_beta(&x, rayleigh, &mode, &masses, beta, &mut empty, tol)
+            .expect("empty quartic");
+        ratio_is(seed, beta_c, 1.5);
+    }
+
+    /// Halving stops on `2 β_c` and the pull stops on `1.5 β_c`. The zero
+    /// quartic keeps the schedule free of the window.
+    #[test]
+    fn halving_and_pull_stop_on_their_boundaries() {
+        let (rayleigh, beta_c) = well();
+        let tol = action_tolerance();
+        let mode = [1.0];
+        let masses = [1.0];
+        let x = [0.0];
+        let mut pes = jet(0.0);
+        let twice = beta_c + beta_c;
+        let seed =
+            instanton_seed_beta(&x, rayleigh, &mode, &masses, twice, &mut pes, tol).expect("twice");
+        ratio_is(seed, beta_c, 1.5);
+        let four = twice + twice;
+        let seed =
+            instanton_seed_beta(&x, rayleigh, &mode, &masses, four, &mut pes, tol).expect("four");
+        ratio_is(seed, beta_c, 1.5);
+        let three = twice + beta_c;
+        let seed =
+            instanton_seed_beta(&x, rayleigh, &mode, &masses, three, &mut pes, tol).expect("three");
+        ratio_is(seed, beta_c, 1.5);
+        let low = beta_c * 1.6;
+        let seed = instanton_seed_beta(&x, rayleigh, &mode, &masses, low, &mut pes, tol)
+            .expect("one pull");
+        ratio_is(seed, beta_c, 1.3);
+    }
+
+    /// A pull whose ratio sits in the rounding band above `1.5` is the last
+    /// pull. The high barrier restores a halving that landed under the window,
+    /// so the band is visible.
+    #[test]
+    fn a_ratio_inside_the_halving_band_is_the_last_pull() {
+        let (rayleigh, beta_c) = well();
+        let tol = action_tolerance();
+        let beta = (beta_c + beta_c) * (1.0 + 4.0 * f64::EPSILON);
+        let mut pes = crate::doublewell::DoubleWell::new(1.0);
+        let seed = instanton_seed_beta(&[0.0], rayleigh, &[1.0], &[1.0], beta, &mut pes, tol)
+            .expect("band");
+        let ratio = seed / beta_c;
+        assert!(
+            ratio > 1.4 && ratio < 1.6,
+            "band ratio {ratio:.16e} left the one-halving neighbourhood"
+        );
+    }
+
+    /// `beta = 2 * window − β_c` pulls exactly onto the floor. That pull is
+    /// refused, so the seed stays at the requested period.
+    #[test]
+    fn a_pull_onto_the_window_stays_strictly_above_it() {
+        let (rayleigh, beta_c) = well();
+        let tol = action_tolerance();
+        let x = [0.0];
+        let mode = [1.0];
+        let masses = [1.0];
+        let mut lo_q = 1.0e4;
+        let mut hi_q = 1.0e10;
+        let mut picked: Option<(f64, f64)> = None;
+        for _ in 0..60 {
+            let mid = 0.5 * (lo_q + hi_q);
+            let mut pes = jet(mid);
+            let c4 = match quartic_coefficient(&x, &mode, &mut pes).expect("jet") {
+                Some(c4) => c4,
+                None => {
+                    lo_q = mid;
+                    continue;
+                }
+            };
+            let found = quartic_period_floor(beta_c, c4, rayleigh, tol).expect("window");
+            let rel = found / beta_c;
+            if rel > 1.30 && rel < 1.45 {
+                picked = Some((mid, found));
+                break;
+            }
+            // A larger quartic is a lower barrier and a wider window.
+            if rel >= 1.45 {
+                hi_q = mid;
+            } else {
+                lo_q = mid;
+            }
+        }
+        let (quartic0, window) = picked.expect("a window inside (1.30, 1.45) beta_c");
+        let beta = window + window - beta_c;
+        assert!(beta > window && beta <= beta_c + beta_c);
+        let mut pes = jet(quartic0);
+        let seed = instanton_seed_beta(&x, rayleigh, &mode, &masses, beta, &mut pes, tol)
+            .expect("seed above the window");
+        assert!(
+            seed > window,
+            "seed {seed:.8e} landed on the window {window:.8e}"
+        );
+        assert_eq!(seed.to_bits(), beta.to_bits());
+    }
+
+    /// `(x² − 1)² / x³` at `x = β / β_c`, as `(x − 1/x)(1 − 1/x²)`.
+    fn opening(ratio: f64) -> f64 {
+        (ratio - 1.0 / ratio) * (1.0 - 1.0 / (ratio * ratio))
+    }
+
+    /// The quartic whose floor is `ratio · β_c`, from
+    /// `opening(ratio) = 12 tol C4 / (rayleigh² β_c)`. The factors are grouped
+    /// so neither `rayleigh²` nor a power of `β_c` is formed.
+    fn c4_for_ratio(ratio: f64, beta_c: f64, rayleigh: f64, tol: f64) -> f64 {
+        opening(ratio) * (-rayleigh / (12.0 * tol)) * (-rayleigh * beta_c)
+    }
+
+    fn floor_ratio_is(beta_c: f64, rayleigh: f64, tol: f64, ratio: f64) {
+        let c4 = c4_for_ratio(ratio, beta_c, rayleigh, tol);
+        assert!(c4.is_finite() && c4 > 0.0, "c4 {c4:e} for ratio {ratio:e}");
+        let floor = quartic_period_floor(beta_c, c4, rayleigh, tol).expect("floor");
+        let gap = (floor / beta_c - ratio).abs() / ratio;
+        assert!(
+            gap <= 1.0e-12,
+            "beta_c {beta_c:e} rayleigh {rayleigh:e} tol {tol:e}: floor/beta_c {:.16e} \
+             is not {ratio:.16e} (gap {gap:.3e})",
+            floor / beta_c
+        );
+    }
+
+    /// The window is the closed-form root, including the exact roots
+    /// `opening(2) = 9/8` and `opening(3) = 64/27`, a root next to the
+    /// crossover, and roots far past any fixed number of period doublings.
+    #[test]
+    fn the_quartic_window_is_the_falling_root() {
+        let (rayleigh, beta_c) = well();
+        let tol = action_tolerance();
+        let x = [0.0];
+        let mut scaled = jet(24.0);
+        let c4 = quartic_coefficient(&x, &[2.0], &mut scaled)
+            .expect("jet")
+            .expect("scaled quartic");
+        let gap = (c4 - 2.0).abs();
+        assert!(
+            gap <= 1.0e-12,
+            "contracting a quartic of 24 with mode 2 gave {c4:.16e}"
+        );
+        assert!(matches!(
+            quartic_period_floor(beta_c, 1.0, rayleigh, f64::NAN),
+            Err(crate::error::SiError::Value(_))
+        ));
+        assert_eq!(opening(2.0).to_bits(), (9.0f64 / 8.0).to_bits());
+        let nine_eighths = 9.0 / 8.0 * rayleigh * rayleigh * beta_c / (12.0 * tol);
+        let two = quartic_period_floor(beta_c, nine_eighths, rayleigh, tol).expect("two");
+        let gap = (two / beta_c - 2.0).abs();
+        assert!(gap <= 1.0e-13, "9/8 opens at {:.16e}, not 2", two / beta_c);
+        let sixty_four = 64.0 / 27.0 * rayleigh * rayleigh * beta_c / (12.0 * tol);
+        let three = quartic_period_floor(beta_c, sixty_four, rayleigh, tol).expect("three");
+        let gap = (three / beta_c - 3.0).abs();
+        assert!(
+            gap <= 1.0e-13,
+            "64/27 opens at {:.16e}, not 3",
+            three / beta_c
+        );
+        for ratio in [
+            1.0 + 1.0e-6,
+            1.5,
+            3.0,
+            1.0e6,
+            1.0e12,
+            1.0e18,
+            2.0f64.powi(83),
+            1.0e200,
+        ] {
+            floor_ratio_is(beta_c, rayleigh, tol, ratio);
+        }
+    }
+
+    /// Strict falling is `g(t) > ln K`. A midpoint of the log bisection can land
+    /// where `g(t) = ln K`, and that midpoint is not yet falling. These
+    /// arguments put that equal midpoint at `0x3fe193ea7aad0344`. The floor is
+    /// the next period up, and the period one ULP below does not open strictly
+    /// above `K`.
+    #[test]
+    fn the_strict_falling_boundary_is_the_returned_floor() {
+        let beta_c = 1.0;
+        let rayleigh = -1.0;
+        let tol = 1.0;
+        let c4: f64 = 0.06415002990995966;
+        assert_eq!(c4.to_bits(), 0x3fb06c22e8802dc8);
+        let floor = quartic_period_floor(beta_c, c4, rayleigh, tol).expect("floor");
+        assert_eq!(floor.to_bits(), 0x3ffbb67ae8584cdd);
+        let k = 12.0 * tol * c4 / (rayleigh * rayleigh * beta_c);
+        assert!(
+            opening(floor / beta_c) > k,
+            "returned floor does not strictly fall"
+        );
+        let adjacent = f64::from_bits(0x3ffbb67ae8584cdc);
+        assert!(
+            opening(adjacent / beta_c) <= k,
+            "the next-lower period is strictly falling"
+        );
+    }
+
+    /// `β²`, `β³` and `rayleigh²` overflow or underflow for these arguments
+    /// while the floor and its quartic stay finite.
+    #[test]
+    fn the_quartic_window_is_scale_free() {
+        for (beta_c, rayleigh, tol) in [
+            (1.0e200, -1.0e-100, 1.0e-8),
+            (1.0e-200, -1.0e160, 1.0e-8),
+            (1.0e-300, -1.0e5, 1.0e-10),
+            (1.0e150, -1.0e-150, 1.0e-300),
+        ] {
+            for ratio in [1.0 + 1.0e-9, 2.0, 1.0e3] {
+                floor_ratio_is(beta_c, rayleigh, tol, ratio);
+            }
+        }
+    }
+
+    /// A floor past the largest finite period is refused, by the floor and by
+    /// the seed, before any orbit is built. A floor past eighty doublings that
+    /// is still finite is a floor, so a period below it is not pulled under it.
+    #[test]
+    fn a_floor_past_the_finite_periods_is_refused() {
+        assert!(matches!(
+            quartic_period_floor(1.0, f64::MAX, -1.0, f64::MAX),
+            Err(crate::error::SiError::Runtime(_))
+        ));
+        let largest = c4_for_ratio(1.0e8, 1.0e300, -1.0, 1.0e10);
+        let largest = quartic_period_floor(1.0e300, largest, -1.0, 1.0e10).expect("finite floor");
+        assert!(largest > 9.9e307 && largest.is_finite());
+
+        let (rayleigh, beta_c) = well();
+        let x = [0.0];
+        let mode = [1.0];
+        let masses = [1.0];
+        let beta = beta_c + beta_c;
+        let tol = 1.0e300;
+        let mut pes = jet(f64::MAX / 2.0);
+        assert!(matches!(
+            instanton_seed_beta(&x, rayleigh, &mode, &masses, beta, &mut pes, tol),
+            Err(crate::error::SiError::Runtime(_))
+        ));
+        let mut counter = crate::counter::CallCounter::default();
+        assert!(matches!(
+            find_instanton(
+                &x,
+                1.0,
+                rayleigh,
+                &mode,
+                &masses,
+                crate::spectral::ExternalMotion::None,
+                beta,
+                &mut pes,
+                &mut counter,
+                tol,
+            ),
+            Err(crate::error::SiError::Runtime(_))
+        ));
+
+        let tol = action_tolerance();
+        let far = 2.0f64.powi(83);
+        let mut pes = jet(24.0 * c4_for_ratio(far, beta_c, rayleigh, tol));
+        let window = quartic_period_floor(
+            beta_c,
+            quartic_coefficient(&x, &mode, &mut pes)
+                .expect("jet")
+                .expect("c4"),
+            rayleigh,
+            tol,
+        )
+        .expect("far floor");
+        assert!(window > beta_c * 2.0f64.powi(82));
+        let seed =
+            instanton_seed_beta(&x, rayleigh, &mode, &masses, beta, &mut pes, tol).expect("seed");
+        assert_eq!(seed.to_bits(), beta.to_bits());
+    }
+
+    /// Halving, the one-step undo, and the pull each stop on their predicate.
+    #[test]
+    fn halving_undo_and_pull_stop_on_the_predicate() {
+        let (rayleigh, beta_c) = well();
+        let tol = action_tolerance();
+        let mode = [1.0];
+        let masses = [1.0];
+        let x = [0.0];
+        let mut flat = jet(0.0);
+        // A power-of-two crossover makes `β − β_c` land on `β_c / 2` exactly,
+        // which is the only place `>` and `>=` disagree.
+        let dyadic = -(2.0 * PI / 16.0) * (2.0 * PI / 16.0);
+        let dyadic_c = crossover_beta(&mode, &masses, dyadic).expect("dyadic crossover");
+        let on_half = dyadic_c + HALVING * dyadic_c;
+        assert_eq!(
+            (on_half - dyadic_c).to_bits(),
+            (HALVING * dyadic_c).to_bits()
+        );
+        let seed = instanton_seed_beta(&x, dyadic, &mode, &masses, on_half, &mut flat, tol)
+            .expect("exact half");
+        ratio_is(seed, dyadic_c, 1.5);
+        assert!(matches!(
+            instanton_seed_beta(&x, rayleigh, &mode, &masses, f64::INFINITY, &mut flat, tol,),
+            Err(crate::error::SiError::Runtime(_))
+        ));
+        let mut well = crate::doublewell::DoubleWell::new(1.0);
+        let c4 = quartic_coefficient(&x, &mode, &mut well)
+            .expect("jet")
+            .expect("well quartic");
+        let window = quartic_period_floor(beta_c, c4, rayleigh, tol).expect("well window");
+        assert!(
+            window / beta_c < 1.2,
+            "well window/beta_c {:.6e} is not a short floor",
+            window / beta_c
+        );
+        let four = (beta_c + beta_c) + (beta_c + beta_c);
+        let seed =
+            instanton_seed_beta(&x, rayleigh, &mode, &masses, four, &mut well, tol).expect("four");
+        ratio_is(seed, beta_c, 1.5);
+        let mut lo_q = 1.0e4;
+        let mut hi_q = 1.0e12;
+        let mut picked: Option<(f64, f64)> = None;
+        for _ in 0..60 {
+            let mid = 0.5 * (lo_q + hi_q);
+            let mut pes = jet(mid);
+            let c4 = match quartic_coefficient(&x, &mode, &mut pes).expect("jet") {
+                Some(c4) => c4,
+                None => {
+                    lo_q = mid;
+                    continue;
+                }
+            };
+            let found = quartic_period_floor(beta_c, c4, rayleigh, tol).expect("window");
+            let rel = found / beta_c;
+            if rel > 1.55 && rel < 1.90 {
+                picked = Some((mid, found));
+                break;
+            }
+            if rel >= 1.90 {
+                hi_q = mid;
+            } else {
+                lo_q = mid;
+            }
+        }
+        let (quartic0, window) = picked.expect("a window inside (1.55, 1.90) beta_c");
+        let six = four + beta_c + beta_c;
+        let mut pes = jet(quartic0);
+        let seed = instanton_seed_beta(&x, rayleigh, &mode, &masses, six, &mut pes, tol)
+            .expect("partial undo");
+        assert!(window / beta_c > 1.55 && window / beta_c < 1.90);
+        ratio_is(seed, beta_c, 2.0);
+        assert!(seed > window);
+    }
+
+    /// `+∞`, `-∞`, and NaN on each floor argument are a typed refusal.
+    /// A non-finite coefficient or curvature must not come back as an absent floor.
+    #[test]
+    fn a_non_finite_floor_argument_is_refused() {
+        let (rayleigh, beta_c) = well();
+        let tol = action_tolerance();
+        let c4 = 1.0;
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                quartic_period_floor(bad, c4, rayleigh, tol),
+                Err(crate::error::SiError::Value(_))
+            ));
+            assert!(matches!(
+                quartic_period_floor(beta_c, bad, rayleigh, tol),
+                Err(crate::error::SiError::Value(_))
+            ));
+            assert!(matches!(
+                quartic_period_floor(beta_c, c4, bad, tol),
+                Err(crate::error::SiError::Value(_))
+            ));
+            assert!(matches!(
+                quartic_period_floor(beta_c, c4, rayleigh, bad),
+                Err(crate::error::SiError::Value(_))
+            ));
+        }
+    }
+
+    /// The pull stops on one halving above the crossover, including the rounding
+    /// band of that boundary, and keeps pulling past it.
+    ///
+    /// `β_c = 1`, window `1.1000000000000003`, requested period `4.4` halves
+    /// onto `1.1`, undoes that step because it sits on the window, and pulls
+    /// `2.2 → 1.6 → 1.3`. Stopping at `1.6` leaves the ratio outside the band.
+    #[test]
+    fn the_pull_band_predicate_stops_on_one_halving() {
+        let mode = [1.0];
+        let masses = [1.0];
+        let x = [0.0];
+        let rayleigh = -4.0 * PI * PI;
+        let beta_c = crossover_beta(&mode, &masses, rayleigh).expect("crossover");
+        assert_eq!(beta_c.to_bits(), 1.0f64.to_bits());
+        let mut flat = jet(0.0);
+        let open = instanton_seed_beta(
+            &x,
+            rayleigh,
+            &mode,
+            &masses,
+            2.0,
+            &mut flat,
+            action_tolerance(),
+        )
+        .expect("open schedule");
+        assert_eq!(open.to_bits(), 1.5f64.to_bits());
+
+        let target = f64::from_bits(1.1f64.to_bits() + 1);
+        let base = action_tolerance();
+        let mut found: Option<(f64, f64)> = None;
+        let mut k = 0i32;
+        while found.is_none() && k < 4000 {
+            let tol = base * (1.0 - (k as f64) * 1.0e-9);
+            let span = target * target - beta_c * beta_c;
+            let left = span * span;
+            let barrier = (3.0 / 4.0) * target * target * target * tol / left;
+            let guess = rayleigh * rayleigh / (16.0 * barrier);
+            let mut j = -96i64;
+            while j <= 96 && found.is_none() {
+                let trial = f64::from_bits((guess.to_bits() as i64 + j) as u64);
+                let mut pes = jet(trial * 24.0);
+                let Ok(Some(c4)) = quartic_coefficient(&x, &mode, &mut pes) else {
+                    j += 1;
+                    continue;
+                };
+                let Ok(window) = quartic_period_floor(beta_c, c4, rayleigh, tol) else {
+                    j += 1;
+                    continue;
+                };
+                if window.to_bits() == target.to_bits() {
+                    found = Some((trial * 24.0, tol));
+                }
+                j += 1;
+            }
+            k += 1;
+        }
+        let (quartic0, tol) = found.expect("a floor on 1.1000000000000003");
+        let mut pes = jet(quartic0);
+        let window = quartic_period_floor(
+            beta_c,
+            quartic_coefficient(&x, &mode, &mut pes)
+                .expect("jet")
+                .expect("c4"),
+            rayleigh,
+            tol,
+        )
+        .expect("window");
+        assert_eq!(window.to_bits(), target.to_bits());
+        let seed = instanton_seed_beta(&x, rayleigh, &mode, &masses, 4.4, &mut pes, tol)
+            .expect("named pull");
+        assert_eq!(seed.to_bits(), 1.3f64.to_bits());
+
+        let inside = 2.0 + 24.0 * f64::EPSILON;
+        let seed = instanton_seed_beta(&x, rayleigh, &mode, &masses, inside, &mut pes, tol)
+            .expect("inside the band");
+        assert_eq!(seed.to_bits(), (1.5 + 12.0 * f64::EPSILON).to_bits());
+        let outside = 2.0 + 26.0 * f64::EPSILON;
+        let seed = instanton_seed_beta(&x, rayleigh, &mode, &masses, outside, &mut pes, tol)
+            .expect("outside the band");
+        assert_eq!(seed.to_bits(), (1.25 + 6.5 * f64::EPSILON).to_bits());
+    }
+
+    /// Counts every surface call and has no positive quartic.
+    #[derive(Default)]
+    struct CountingNoQuartic {
+        evaluations: usize,
+        directionals: usize,
+    }
+
+    impl Pes for CountingNoQuartic {
+        fn evaluate(
+            &mut self,
+            _xs: &[f64],
+            n_geom: usize,
+            _n_dof: usize,
+            _deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            self.evaluations += 1;
+            crate::pes::PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: None,
+                hessian: None,
+            }
+        }
+
+        fn directional(
+            &mut self,
+            _x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, crate::error::SiError> {
+            self.directionals += 1;
+            Ok(crate::pes::DirectionalProduct::quadratic(
+                vec![0.0; v.len()],
+                0,
+                0.0,
+            ))
+        }
+    }
+
+    /// A NaN, infinite, or non-positive tolerance is refused before the surface
+    /// is touched, even when the surface has no positive quartic floor.
+    #[test]
+    fn a_bad_tolerance_on_a_flat_quartic_is_refused_before_any_pes_call() {
+        let (rayleigh, beta_c) = well();
+        let beta = beta_c + beta_c;
+        let x = [0.0];
+        let mode = [1.0];
+        let masses = [1.0];
+        let mut probe = CountingNoQuartic::default();
+        assert!(matches!(
+            quartic_coefficient(&x, &mode, &mut probe),
+            Ok(None)
+        ));
+        assert_eq!(probe.directionals, 1);
+
+        for trial in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            let mut pes = CountingNoQuartic::default();
+            let mut counter = crate::counter::CallCounter::default();
+            assert!(matches!(
+                find_instanton(
+                    &x,
+                    1.0,
+                    rayleigh,
+                    &mode,
+                    &masses,
+                    crate::spectral::ExternalMotion::None,
+                    beta,
+                    &mut pes,
+                    &mut counter,
+                    trial,
+                ),
+                Err(crate::error::SiError::Value(_))
+            ));
+            assert_eq!(
+                pes.evaluations, 0,
+                "tolerance {trial} evaluated the surface"
+            );
+            assert_eq!(
+                pes.directionals, 0,
+                "tolerance {trial} queried a directional product"
+            );
+        }
+    }
+    #[test]
+    fn stored_orbit_paths_refuse_a_zero_index_seed() {
+        let coeff = [0.0, 0.0];
+        let masses = [1.0];
+        let mut pes = Quadratic { curvature: 1.0 };
+        let mut counter = crate::counter::CallCounter::default();
+        assert!(matches!(
+            find_instanton_continue(
+                &coeff,
+                2,
+                1.0,
+                1.25,
+                &masses,
+                crate::spectral::ExternalMotion::None,
+                0.0,
+                &mut pes,
+                &mut counter,
+                action_tolerance(),
+                true,
+            ),
+            Err(SiError::Index {
+                expected: 1,
+                found: 0,
+                ..
+            })
+        ));
+
+        let mut counter = crate::counter::CallCounter::default();
+        assert!(matches!(
+            find_instanton_from(
+                &coeff,
+                2,
+                1.0,
+                &masses,
+                crate::spectral::ExternalMotion::None,
+                0.0,
+                &mut pes,
+                &mut counter,
+                action_tolerance(),
+            ),
+            Err(SiError::Index {
+                expected: 1,
+                found: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn stored_orbit_paths_accept_an_index_one_seed() {
+        let coeff = [0.0, 0.0];
+        let masses = [1.0];
+        let mut pes = Quadratic { curvature: -1.0 };
+        let mut counter = crate::counter::CallCounter::default();
+        let direct = find_instanton_from(
+            &coeff,
+            2,
+            1.0,
+            &masses,
+            crate::spectral::ExternalMotion::None,
+            0.0,
+            &mut pes,
+            &mut counter,
+            action_tolerance(),
+        )
+        .expect("index-one stored orbit");
+        assert_eq!(direct.index, 1);
+
+        let mut counter = crate::counter::CallCounter::default();
+        let continued = find_instanton_continue(
+            &coeff,
+            2,
+            1.0,
+            1.25,
+            &masses,
+            crate::spectral::ExternalMotion::None,
+            0.0,
+            &mut pes,
+            &mut counter,
+            action_tolerance(),
+            true,
+        )
+        .expect("index-one continued orbit");
+        assert_eq!(continued.index, 1);
+    }
+
+    #[test]
+    fn cosine_index_uses_every_coordinate_of_a_multidimensional_orbit() {
+        let coeff = [0.0; 4];
+        let masses = [1.0, 1.0];
+        let mut pes = Quadratic { curvature: -1.0 };
+        let index = cosine_morse_index(
+            &coeff,
+            2,
+            1.0,
+            &masses,
+            crate::spectral::ExternalMotion::None,
+            &mut pes,
+        )
+        .expect("two-dimensional cosine index");
+        assert_eq!(index, 2);
+    }
+
+    #[test]
+    fn returned_orbit_replaces_a_stale_index_with_a_typed_refusal() {
+        let masses = [1.0];
+        let mut pes = Quadratic { curvature: 1.0 };
+        let stale = Instanton {
+            coeff: vec![0.0, 0.0],
+            tangent: vec![0.0, 0.0],
+            k_count: 2,
+            n_dof: 1,
+            index: 1,
+            from_saddle: false,
+            newton: Vec::new(),
+        };
+        let mut counter = crate::counter::CallCounter::default();
+        assert!(matches!(
+            certify_returned_orbit(
+                stale,
+                1.0,
+                &masses,
+                crate::spectral::ExternalMotion::None,
+                &mut pes,
+                &mut counter,
+            ),
+            Err(SiError::Index {
+                expected: 1,
+                found: 0,
+                ..
+            })
+        ));
+    }
+
+    /// `found > 1` kills a mutation of `index != 1` to `<` or `<=`.
+    /// A zero-index seed does not.
+    #[test]
+    fn stored_orbit_paths_refuse_an_index_above_one() {
+        let coeff = [0.0; 6];
+        let masses = [1.0; 3];
+        let mut pes = Quadratic { curvature: -1.0 };
+        let mut counter = crate::counter::CallCounter::default();
+        let refused = find_instanton_from(
+            &coeff,
+            2,
+            1.0,
+            &masses,
+            crate::spectral::ExternalMotion::None,
+            0.0,
+            &mut pes,
+            &mut counter,
+            action_tolerance(),
+        );
+        match refused {
+            Err(SiError::Index {
+                expected: 1,
+                found: 3,
+                ..
+            }) => {}
+            Err(error) => panic!("find_instanton_from returned {error}"),
+            Ok(_) => panic!("find_instanton_from accepted an index above one"),
+        }
+
+        let mut counter = crate::counter::CallCounter::default();
+        let direct = {
+            super::solve_orbit(
+                &super::OrbitSeed::Orbit {
+                    coeff: &coeff,
+                    k: 2,
+                },
+                &super::OrbitFrame {
+                    masses: &masses,
+                    motion: crate::spectral::ExternalMotion::None,
+                },
+                0.0,
+                1.0,
+                &mut pes,
+                &mut counter,
+                action_tolerance(),
+            )
+        };
+        match direct {
+            Err(SiError::Index {
+                expected: 1,
+                found: 3,
+                ..
+            }) => {}
+            Err(error) => panic!("solve_orbit returned {error}"),
+            Ok(_) => panic!("solve_orbit accepted an index above one"),
+        }
+    }
+}

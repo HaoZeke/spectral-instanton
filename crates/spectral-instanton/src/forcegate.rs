@@ -1,0 +1,436 @@
+//! Every geometry goes through one rgpot callback.
+//!
+//! rgpot-core, pin `d8b35c25`, returns forces and has no Hessian. A repeated
+//! geometry is answered from the callback's cache and is not evaluated again.
+//! A Hessian-vector product is one forward step of the same callback, reusing
+//! the centre gradient. A dense Hessian is the central difference of that
+//! gradient at the comparison step, counted once per matrix.
+
+use std::collections::HashMap;
+use std::os::raw::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use crate::error::SiError;
+use crate::pes::{Pes, PesDeriv};
+use rgpot_core::potential::{PotentialCallback, PotentialImpl};
+use rgpot_core::status::rgpot_status_t;
+use rgpot_core::tensor::{
+    rgpot_tensor_cpu_f64_2d, rgpot_tensor_cpu_f64_matrix3, rgpot_tensor_cpu_i32_1d,
+    rgpot_tensor_data, rgpot_tensor_free, rgpot_tensor_owned_cpu_f64_2d,
+};
+use rgpot_core::types::{rgpot_force_input_t, rgpot_force_out_t};
+
+struct Hook<F> {
+    eval: F,
+    n_dof: usize,
+    calls: u64,
+    hits: u64,
+    hessians: u64,
+    cache: HashMap<Vec<u64>, (f64, Vec<f64>)>,
+    last: Option<(f64, Vec<f64>)>,
+    failed: Option<SiError>,
+}
+
+/// Force evaluations dispatched by [`PotentialImpl::calculate`].
+pub struct RgpotGate<F> {
+    hook: Box<Hook<F>>,
+    pot: PotentialImpl,
+    product: Option<Box<dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send>>,
+    product_calls: u64,
+    failed: Option<SiError>,
+    /// Last directional product's op-count rounding bar. Zero until a jet records one.
+    roundoff: Arc<AtomicU64>,
+    spatial_dimension: Option<usize>,
+    periodic: bool,
+}
+
+impl<F> RgpotGate<F>
+where
+    F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError>,
+{
+    pub fn new(eval: F) -> Self {
+        let hook = Box::new(Hook {
+            eval,
+            n_dof: 0,
+            calls: 0,
+            hits: 0,
+            hessians: 0,
+            cache: HashMap::new(),
+            last: None,
+            failed: None,
+        });
+        let ptr = (&*hook) as *const Hook<F> as *mut c_void;
+        let pot = PotentialImpl::new(trampoline::<F> as PotentialCallback, ptr, None);
+        Self {
+            hook,
+            pot,
+            product: None,
+            product_calls: 0,
+            failed: None,
+            roundoff: Arc::new(AtomicU64::new(0)),
+            spatial_dimension: None,
+            periodic: false,
+        }
+    }
+
+    /// Declare a free molecule or a periodic cell.
+    ///
+    /// `None` leaves the gate anchored. The cold rate accepts a declared
+    /// dimension for a one-dimensional free molecule, a periodic cell, or a
+    /// pure translation. Dimension three stays on the system frame.
+    pub fn with_layout(mut self, spatial_dimension: Option<usize>, periodic: bool) -> Self {
+        self.spatial_dimension = spatial_dimension;
+        self.periodic = periodic;
+        self
+    }
+
+    /// Slot a jet writes with `ops * eps * scale` after each product.
+    pub fn roundoff_slot(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.roundoff)
+    }
+
+    pub fn product_roundoff(&self) -> f64 {
+        f64::from_bits(self.roundoff.load(Ordering::Relaxed))
+    }
+
+    /// Curvature closure. A later call replaces the one stored here.
+    pub fn set_product<H>(&mut self, product: H)
+    where
+        H: FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError> + Send + 'static,
+    {
+        self.product = Some(Box::new(product));
+    }
+
+    pub fn calls(&self) -> u64 {
+        self.hook.calls
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hook.hits
+    }
+
+    pub fn hessians(&self) -> u64 {
+        self.hook.hessians
+    }
+
+    pub fn product_calls(&self) -> u64 {
+        self.product_calls
+    }
+
+    /// Take an error latched by the infallible [`Pes::evaluate`] boundary.
+    ///
+    /// `Pes::product` can return its error directly. Batch evaluation cannot,
+    /// so it returns finite placeholders and requires the caller to fail the
+    /// calculation after reading this latch.
+    pub fn take_failure(&mut self) -> Option<SiError> {
+        self.failed.take()
+    }
+
+    /// Energy and `dV` for one geometry. A second call with the same
+    /// coordinates does not evaluate the surface again.
+    pub fn one(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        self.hook.n_dof = x.len();
+        self.hook.failed = None;
+        let n_atoms = x.len().div_ceil(3).max(1);
+        let mut pos = vec![0.0; n_atoms * 3];
+        pos[..x.len()].copy_from_slice(x);
+        let mut kinds = vec![1_i32; n_atoms];
+        let mut cell = [0.0; 9];
+        cell[0] = 100.0;
+        cell[4] = 100.0;
+        cell[8] = 100.0;
+        let input = rgpot_force_input_t {
+            positions: unsafe { rgpot_tensor_cpu_f64_2d(pos.as_mut_ptr(), n_atoms as i64, 3) },
+            atomic_numbers: unsafe { rgpot_tensor_cpu_i32_1d(kinds.as_mut_ptr(), n_atoms as i64) },
+            box_matrix: unsafe { rgpot_tensor_cpu_f64_matrix3(cell.as_mut_ptr()) },
+        };
+        let mut output = rgpot_force_out_t {
+            forces: std::ptr::null_mut(),
+            energy: 0.0,
+            variance: 0.0,
+        };
+        let status = unsafe { self.pot.calculate(&input, &mut output) };
+        unsafe {
+            rgpot_tensor_free(input.positions);
+            rgpot_tensor_free(input.atomic_numbers);
+            rgpot_tensor_free(input.box_matrix);
+        }
+        if status != rgpot_status_t::RGPOT_SUCCESS {
+            unsafe { rgpot_tensor_free(output.forces) };
+            let why = self
+                .hook
+                .failed
+                .clone()
+                .unwrap_or_else(|| SiError::runtime(format!("rgpot status {status:?}")));
+            return Err(why);
+        }
+        unsafe { rgpot_tensor_free(output.forces) };
+        self.hook
+            .last
+            .clone()
+            .ok_or_else(|| SiError::runtime("rgpot callback returned no gradient"))
+    }
+
+    /// `H v` from the closure passed to [`Self::set_product`].
+    pub fn hvp(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        if x.len() != v.len() {
+            return Err(SiError::value("Hessian action length"));
+        }
+        let Some(product) = self.product.as_mut() else {
+            return Err(SiError::runtime("rgpot curvature product was not supplied"));
+        };
+        self.product_calls += 1;
+        let out = product(x, v)?;
+        if out.len() != x.len() {
+            return Err(SiError::value("Hessian action length"));
+        }
+        Ok(out)
+    }
+}
+
+impl<F> Pes for RgpotGate<F>
+where
+    F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError>,
+{
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.hvp(x, v)
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+
+    fn spatial_dimension(&self) -> Option<usize> {
+        self.spatial_dimension
+    }
+
+    fn periodic(&self) -> bool {
+        self.periodic
+    }
+
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        let mut energy = Vec::with_capacity(n_geom);
+        let mut gradient = Vec::with_capacity(n_geom * n_dof);
+        for i in 0..n_geom {
+            let row = &xs[i * n_dof..(i + 1) * n_dof];
+            match self.one(row) {
+                Ok((e, g)) => {
+                    energy.push(e);
+                    if deriv >= 1 {
+                        gradient.extend_from_slice(&g);
+                    }
+                }
+                Err(error) => {
+                    self.failed.get_or_insert(error);
+                    energy.push(0.0);
+                    if deriv >= 1 {
+                        gradient.extend(std::iter::repeat_n(0.0, n_dof));
+                    }
+                }
+            }
+        }
+        let hessian = if deriv >= 2 {
+            let mut blocks = Vec::with_capacity(n_geom * n_dof * n_dof);
+            for i in 0..n_geom {
+                if self.failed.is_some() {
+                    blocks.extend(std::iter::repeat_n(0.0, n_dof * n_dof));
+                    continue;
+                }
+                let row = &xs[i * n_dof..(i + 1) * n_dof];
+                match self.central_hessian(row, crate::cbe::HESS_STEP) {
+                    Ok(block) => blocks.extend(block),
+                    Err(error) => {
+                        self.failed.get_or_insert(error);
+                        blocks.extend(std::iter::repeat_n(0.0, n_dof * n_dof));
+                    }
+                }
+            }
+            Some(blocks)
+        } else {
+            None
+        };
+        PesDeriv {
+            energy,
+            gradient: if deriv >= 1 { Some(gradient) } else { None },
+            hessian,
+        }
+    }
+}
+
+impl<F> RgpotGate<F>
+where
+    F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError>,
+{
+    /// Central difference of the gradient at `step`, the same probe the
+    /// comparison surface uses. The centre geometry is not evaluated again.
+    pub fn central_hessian(&mut self, x: &[f64], step: f64) -> Result<Vec<f64>, SiError> {
+        let d = x.len();
+        let mut hess = vec![0.0; d * d];
+        for column in 0..d {
+            let mut plus = x.to_vec();
+            let mut minus = x.to_vec();
+            plus[column] += step;
+            minus[column] -= step;
+            let (_, gp) = self.one(&plus)?;
+            let (_, gm) = self.one(&minus)?;
+            for row in 0..d {
+                hess[row * d + column] = (gp[row] - gm[row]) / (2.0 * step);
+            }
+        }
+        for row in 0..d {
+            for column in (row + 1)..d {
+                let mean = 0.5 * (hess[row * d + column] + hess[column * d + row]);
+                hess[row * d + column] = mean;
+                hess[column * d + row] = mean;
+            }
+        }
+        self.hook.hessians += 1;
+        Ok(hess)
+    }
+}
+
+unsafe extern "C" fn trampoline<F>(
+    user_data: *mut c_void,
+    input: *const rgpot_force_input_t,
+    output: *mut rgpot_force_out_t,
+) -> rgpot_status_t
+where
+    F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError>,
+{
+    let hooked = catch_unwind(AssertUnwindSafe(|| unsafe {
+        answer::<F>(user_data, input, output)
+    }));
+    match hooked {
+        Ok(Ok(())) => rgpot_status_t::RGPOT_SUCCESS,
+        Ok(Err(error)) => {
+            if !user_data.is_null() {
+                unsafe { (*(user_data as *mut Hook<F>)).failed = Some(error) };
+            }
+            rgpot_status_t::RGPOT_INTERNAL_ERROR
+        }
+        Err(_) => rgpot_status_t::RGPOT_INTERNAL_ERROR,
+    }
+}
+
+unsafe fn answer<F>(
+    user_data: *mut c_void,
+    input: *const rgpot_force_input_t,
+    output: *mut rgpot_force_out_t,
+) -> Result<(), SiError>
+where
+    F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError>,
+{
+    if user_data.is_null() || input.is_null() || output.is_null() {
+        return Err(SiError::runtime("rgpot callback received a null pointer"));
+    }
+    let hook = unsafe { &mut *(user_data as *mut Hook<F>) };
+    let positions = unsafe { (*input).positions };
+    if positions.is_null() {
+        return Err(SiError::runtime("rgpot positions are null"));
+    }
+    let data = unsafe { rgpot_tensor_data(positions) } as *const f64;
+    if data.is_null() {
+        return Err(SiError::runtime("rgpot positions have no data"));
+    }
+    let n_dof = hook.n_dof;
+    let n_atoms = n_dof.div_ceil(3).max(1);
+    let raw = unsafe { std::slice::from_raw_parts(data, n_atoms * 3) };
+    let x = raw[..n_dof].to_vec();
+    let key: Vec<u64> = x.iter().map(|v| v.to_bits()).collect();
+    let (energy, gradient) = if let Some(cached) = hook.cache.get(&key) {
+        hook.hits += 1;
+        cached.clone()
+    } else {
+        let got = (hook.eval)(&x)?;
+        if got.1.len() != n_dof {
+            return Err(SiError::runtime(
+                "the surface gradient length does not match the geometry",
+            ));
+        }
+        hook.calls += 1;
+        hook.cache.insert(key, got.clone());
+        got
+    };
+    hook.last = Some((energy, gradient.clone()));
+    let mut forces = vec![0.0; n_atoms * 3];
+    for (slot, component) in forces.iter_mut().zip(&gradient) {
+        *slot = -component;
+    }
+    unsafe {
+        (*output).energy = energy;
+        (*output).variance = 0.0;
+        (*output).forces = rgpot_tensor_owned_cpu_f64_2d(forces.as_ptr(), n_atoms as i64, 3);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn batch_errors_are_latched_without_nan_placeholders() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&attempts);
+        let mut gate = RgpotGate::new(move |_x: &[f64]| -> Result<(f64, Vec<f64>), SiError> {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Err(SiError::runtime("typed engine failure"))
+        });
+        let got = gate.evaluate(&[1.0, 2.0], 1, 2, 2);
+        assert_eq!(got.energy, vec![0.0]);
+        assert_eq!(got.gradient, Some(vec![0.0, 0.0]));
+        assert_eq!(got.hessian, Some(vec![0.0; 4]));
+        assert!(got.energy.iter().all(|value| value.is_finite()));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        let failure = gate.take_failure().expect("latched failure");
+        assert!(failure.to_string().contains("typed engine failure"));
+        assert!(gate.take_failure().is_none());
+    }
+
+    fn bent_triatomic() -> (Vec<f64>, Vec<f64>) {
+        let geometry = vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let masses = vec![1.0; geometry.len()];
+        (geometry, masses)
+    }
+
+    #[test]
+    fn the_gate_forwards_a_molecular_layout_to_the_climb() {
+        use crate::pes::Pes;
+        let (geometry, masses) = bent_triatomic();
+        let bare = RgpotGate::new(|x: &[f64]| Ok((0.0, vec![0.0; x.len()])));
+        let anchored = bare
+            .rigid_symmetry(&geometry, &masses)
+            .expect("anchored symmetry");
+        assert_eq!(anchored, crate::rigid::RigidSymmetry::ANCHORED);
+        let gate =
+            RgpotGate::new(|x: &[f64]| Ok((0.0, vec![0.0; x.len()]))).with_layout(Some(3), false);
+        let symmetry = gate
+            .rigid_symmetry(&geometry, &masses)
+            .expect("molecular symmetry");
+        assert_eq!(symmetry.translations, 3);
+        assert_eq!(symmetry.rotations, 3);
+        let (basis, _, _) =
+            crate::spectral::eckart_basis(&geometry, &masses).expect("eckart basis");
+        assert_eq!(basis.len() / geometry.len(), symmetry.rigid_modes());
+    }
+
+    #[test]
+    fn the_gate_forwards_a_periodic_layout() {
+        use crate::pes::Pes;
+        let geometry = vec![0.0, 0.0, 1.0, 0.0];
+        let masses = vec![1.0; geometry.len()];
+        let gate =
+            RgpotGate::new(|x: &[f64]| Ok((0.0, vec![0.0; x.len()]))).with_layout(Some(2), true);
+        let symmetry = gate
+            .rigid_symmetry(&geometry, &masses)
+            .expect("periodic symmetry");
+        assert_eq!(symmetry.translations, 2);
+        assert_eq!(symmetry.rotations, 0);
+        assert!(gate.periodic());
+        assert_eq!(gate.spatial_dimension(), Some(2));
+    }
+}

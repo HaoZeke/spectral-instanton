@@ -1,0 +1,62 @@
+blas	netlib
+arm	system	T	rep	ln_kappa	bar	forces	hvps	saddle_hvps	energies	status
+cold	proton	150	0	1114.397094433746	0.000052386509	2122	9341	2	0	certified
+cold	proton	100	0	2150.621843573651	0.000054417447	4424	35900	2	0	certified
+cold	proton	50	0	5274.948416792260	0.000070130699	5847	55466	2	0	certified
+continuation	proton	150	0	-	-	9722	1550	0	10431	orbit-index-1
+continuation	proton	100	0	-	-	7067	2056	0	8223	orbit-index-1
+continuation	proton	50	0	-	-	21289	4104	0	23597	orbit-index-1
+li-family	proton	0	0	-	-	500081	0	0	11132	paths 24
+li	proton	150	0	-	-	1423	646	0	1617	orbit-index-1 projection 4.752e0
+li	proton	100	0	-	-	3160	1416	0	3611	orbit-index-1 projection 5.000e0
+li	proton	50	0	-	-	7408	3214	0	8372	orbit-index-1 projection 5.000e0
+cold	proton	150	1	1114.397094433746	0.000052386509	2122	9341	2	0	certified
+cold	proton	100	1	2150.621843573651	0.000054417447	4424	35900	2	0	certified
+cold	proton	50	1	5274.948416792260	0.000070130699	5847	55466	2	0	certified
+continuation	proton	150	1	-	-	9722	1550	0	10431	orbit-index-1
+continuation	proton	100	1	-	-	7067	2056	0	8223	orbit-index-1
+continuation	proton	50	1	-	-	21289	4104	0	23597	orbit-index-1
+li-family	proton	0	1	-	-	500081	0	0	11132	paths 24
+li	proton	150	1	-	-	1423	646	0	1617	orbit-index-1 projection 4.752e0
+li	proton	100	1	-	-	3160	1416	0	3611	orbit-index-1 projection 5.000e0
+li	proton	50	1	-	-	7408	3214	0	8372	orbit-index-1 projection 5.000e0
+cold	proton	150	2	1114.397094433746	0.000052386509	2122	9341	2	0	certified
+cold	proton	100	2	2150.621843573651	0.000054417447	4424	35900	2	0	certified
+cold	proton	50	2	5274.948416792260	0.000070130699	5847	55466	2	0	certified
+continuation	proton	150	2	-	-	9722	1550	0	10431	orbit-index-1
+continuation	proton	100	2	-	-	7067	2056	0	8223	orbit-index-1
+continuation	proton	50	2	-	-	21289	4104	0	23597	orbit-index-1
+li-family	proton	0	2	-	-	500081	0	0	11132	paths 24
+li	proton	150	2	-	-	1423	646	0	1617	orbit-index-1 projection 4.752e0
+li	proton	100	2	-	-	3160	1416	0	3611	orbit-index-1 projection 5.000e0
+li	proton	50	2	-	-	7408	3214	0	8372	orbit-index-1 projection 5.000e0
+cold	proton	150	3	1114.397094433746	0.000052386509	2122	9341	2	0	certified
+cold	proton	100	3	2150.621843573651	0.000054417447	4424	35900	2	0	certified
+cold	proton	50	3	5274.948416792260	0.000070130699	5847	55466	2	0	certified
+continuation	proton	150	3	-	-	9722	1550	0	10431	orbit-index-1
+continuation	proton	100	3	-	-	7067	2056	0	8223	orbit-index-1
+continuation	proton	50	3	-	-	21289	4104	0	23597	orbit-index-1
+li-family	proton	0	3	-	-	500081	0	0	11132	paths 24
+li	proton	150	3	-	-	1423	646	0	1617	orbit-index-1 projection 4.752e0
+li	proton	100	3	-	-	3160	1416	0	3611	orbit-index-1 projection 5.000e0
+li	proton	50	3	-	-	7408	3214	0	8372	orbit-index-1 projection 5.000e0
+cold	proton	150	4	1114.397094433746	0.000052386509	2122	9341	2	0	certified
+cold	proton	100	4	2150.621843573651	0.000054417447	4424	35900	2	0	certified
+cold	proton	50	4	5274.948416792260	0.000070130699	5847	55466	2	0	certified
+continuation	proton	150	4	-	-	9722	1550	0	10431	orbit-index-1
+continuation	proton	100	4	-	-	7067	2056	0	8223	orbit-index-1
+continuation	proton	50	4	-	-	21289	4104	0	23597	orbit-index-1
+li-family	proton	0	4	-	-	500081	0	0	11132	paths 24
+li	proton	150	4	-	-	1423	646	0	1617	orbit-index-1 projection 4.752e0
+li	proton	100	4	-	-	3160	1416	0	3611	orbit-index-1 projection 5.000e0
+li	proton	50	4	-	-	7408	3214	0	8372	orbit-index-1 projection 5.000e0
+cold	proton	150	5	1114.397094433746	0.000052386509	2122	9341	2	0	certified
+cold	proton	100	5	2150.621843573651	0.000054417447	4424	35900	2	0	certified
+cold	proton	50	5	5274.948416792260	0.000070130699	5847	55466	2	0	certified
+continuation	proton	150	5	-	-	9722	1550	0	10431	orbit-index-1
+continuation	proton	100	5	-	-	7067	2056	0	8223	orbit-index-1
+continuation	proton	50	5	-	-	21289	4104	0	23597	orbit-index-1
+li-family	proton	0	5	-	-	500081	0	0	11132	paths 24
+li	proton	150	5	-	-	1423	646	0	1617	orbit-index-1 projection 4.752e0
+li	proton	100	5	-	-	3160	1416	0	3611	orbit-index-1 projection 5.000e0
+li	proton	50	5	-	-	7408	3214	0	8372	orbit-index-1 projection 5.000e0

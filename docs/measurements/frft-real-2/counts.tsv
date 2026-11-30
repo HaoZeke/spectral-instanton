@@ -1,0 +1,24 @@
+system	T_K	arm	newton	hvps	forces	status
+H+CH4	300	production-kinetic-moment-chirp	14	6272	827	ok
+H+CH4	300	plain-cosine	17	5885	573	ok
+H+CH4	300	opt-in-CosineDecay	12	5895	645	ok; 1.018e-6 from production inside summed 1.049e-4 bar
+H+CH4	150	production-kinetic-moment-chirp	24	21458	2065	ok
+H+CH4	150	plain-cosine	24	24745	2156	ok
+H+CH4	150	opt-in-CosineDecay	25	18806	1802	ok
+H+CH4	150	chirp-deep-2-superseding	19	19592	1892	lower than production in all three counts
+H+CH4	100	production-kinetic-moment-chirp	34	51467	3947	ok
+H+CH4	100	plain-cosine	36	54017	4243	ok
+H+CH4	100	opt-in-CosineDecay	34	50690	3947	ok
+H+CH4	100	chirp-deep-2-superseding	29	44929	3714	lower than production and CosineDecay in all three counts
+coupled-proton	100	production-kinetic-moment-chirp	35	35900	4424	ok
+coupled-proton	100	opt-in-CosineDecay	32	38604	4373	HVP regression +7.5%; per-system opt-in only
+coupled-proton	100	chirp-deep-2-superseding	30	26169	4047	lower than production and CosineDecay in all three counts
+coupled-proton	50	production-kinetic-moment-chirp	39	55466	5847	ok
+coupled-proton	50	opt-in-CosineDecay	36	68035	3934	HVP regression +22.7%; per-system opt-in only
+coupled-proton	50	chirp-deep-2-superseding	34	52096	5518	lower than production in all three counts
+malonaldehyde	250	deposited-plain-cosine		0	228	323 energies; 86 Hessians; no Rust chirp arm
+malonaldehyde	200	deposited-plain-cosine		0	403	595 energies; 176 Hessians; no Rust chirp arm
+malonaldehyde	150	deposited-plain-cosine		0	475	667 energies; 207 Hessians; no Rust chirp arm
+malonaldehyde	100	deposited-plain-cosine		0	1532	2302 energies; 757 Hessians; no Rust chirp arm
+H+H2	310.295696	deposited-spectral		23501	8282	rate determinant does not settle; rotational factor singular
+H+H2	258.579747	deposited-spectral				Newton did not finish; converged path snapshot only

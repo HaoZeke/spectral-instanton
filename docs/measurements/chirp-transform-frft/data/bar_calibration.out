@@ -1,0 +1,15 @@
+proton_150: lam(cos)=0.0418 lam(chirp)=0.0429 joint=0.0429; held-out cos->chirp 1.027 chirp->cos 0.974 joint 1.000; sup|dS|/E2=0.922
+    cosine 5e-05:K=28 1e-06:K=36 1e-08:K=48
+    chirp 5e-05:K=24 1e-06:K=32 1e-08:K=40
+proton_100: lam(cos)=0.0406 lam(chirp)=0.0425 joint=0.0425; held-out cos->chirp 1.045 chirp->cos 0.957 joint 1.000; sup|dS|/E2=0.914
+    cosine 5e-05:K=40 1e-06:K=56 1e-08:K=80
+    chirp 5e-05:K=28 1e-06:K=40 1e-08:K=48
+proton_50: lam(cos)=0.1407 lam(chirp)=0.1557 joint=0.1557; held-out cos->chirp 1.102 chirp->cos 0.900 joint 0.996; sup|dS|/E2=0.901
+    cosine 5e-05:K=96 1e-06:K=128 1e-08:K=160
+    chirp 5e-05:K=80 1e-06:K=96 1e-08:K=128
+cbe_150: lam(cos)=0.2420 lam(chirp)=0.2810 joint=0.2810; held-out cos->chirp 1.161 chirp->cos 0.861 joint 1.000; sup|dS|/E2=0.917
+    cosine 5e-05:K=28 1e-06:K=40 1e-08:K=56
+    chirp 5e-05:K=24 1e-06:K=36 1e-08:K=48
+cbe_100: lam(cos)=0.1362 lam(chirp)=0.1703 joint=0.1703; held-out cos->chirp 1.246 chirp->cos 0.800 joint 0.997; sup|dS|/E2=0.927
+    cosine 5e-05:K=40 1e-06:K=64 1e-08:K=96
+    chirp 5e-05:K=36 1e-06:K=56 1e-08:K=80

@@ -1,0 +1,194 @@
+# Changelog
+
+The notes are built from `newsfragments/` with towncrier.
+
+<!-- towncrier release notes start -->
+
+## spectral-instanton 0.2.0 (2026-11-29)
+
+### Features
+
+- A cold-ladder prefix can be sealed in an SICD file. Reading it refuses a bad checksum, a different model or system, and a non-finite stored rate. An overflowing cold seed width is a separate refusal from a coefficient buffer of the wrong length.
+- A mapped orbit is enriched until its phase eigenvalue lies under the kernel floor, the potential's null space is the invariance count, and a pitchfork is continued from the roots of the reduced bifurcation equation. Above the crossover the rate uses only the harmonic transmission.
+- A one-dimensional free molecule, a periodic cell, or a pure translation supplies the cold translation count. Dimension three stays on the ColdSystem frame, which already certifies linear rotors and periodic cells. A free molecule in a declared dimension other than one or three is refused once two atoms are separated, because that geometry has a rotation.
+- A rigid generator is omitted only when the Cartesian gradient is invariant and its Matsubara residual lies under the next kept eigenvalue, and that span is projected before the floor test. An index-0 orbit is refused. The cosine march starts just below the crossover, steps only toward lower temperature, and returns the reason when a step is not accepted.
+- A temperature below 8 K is continued from the converged 8 K orbit, and a rigid motion is removed only when the gradient ladder says the potential is invariant under it. The Stark–Werner sources are vendored with their checksums; an HTTP error from the archive fails the test, and only an unreachable host is skipped.
+- An opt-in Takahashi--Imada finite-bead action evaluates stationarity and the matching fluctuation operator from rgpot gradients and directional products, while unsupported Suzuki and Chin compositions return typed refusals.
+- Below 8 K the residual floor is the force noise times the Jacobian condition, and the period slack is the gap that moves the residual by less than that floor. A shortened Newton step is kept while the residual falls, and the map parameter scales with the period so the cold kink stays resolved.
+- CPMD job frames are written by readcon-core's ConFrameWriter.
+  The readcon-core pin stays at 17d1a1e2 until the v0.24.0 tag is cut and its CI is green, and then the pin moves to that tag.
+- Each timing record names the commit of code/si, whether its tracked files differed, and the versions of the interpreter and array libraries.
+- Every size in code/worked_eckart.py follows from the decay rate of the closed-form orbit and the machine epsilon.
+  Both Newton loops run to the rounding floor.
+  The exterior pair sum of the Hill determinant is a closed form, so the example runs in seconds.
+- Golden-rule instanton rates for a constant diabatic coupling, with a piecewise spectral orbit, signed fluctuation determinants, and the inverted regime.
+- Molecule log κ keeps the saddle vibrations and the rotational inertia, and a cold orbit that the uniform cosine Newton rejects is marched in the sinh-mapped basis instead of being scored unconverged.
+- One `rate(pes, saddle, minima, temperatures)` entry for any potential, from above the crossover down toward 5 K, with the certified cosine-tail stop and the tangent Jacobian.
+- Spatial shares use linkcell's Hilbert partition, halo, and halo width.
+  The local Skilling key and cell dilation in domain.rs are gone.
+- Stark–Werner F+H2 is fetched by checksum at build time and differentiated through its three distances, so the bent stationary point is index 1 with six rigid zeros. A pitchfork step holds the bend amplitude and frees the period, which is pseudo-arclength through the bifurcation rather than a fixed-temperature Newton step.
+- The Hill assembly can leave rigid modes in the curvature or project them out, selected by one flag, and an orbit is scored only when its projected action gradient is under 1e-6.
+- The Hill determinant omits the phase mode and the rigid motions counted from the geometry, and only when each omitted eigenvalue is a numerical zero on the scale of the spectrum. A kept eigenvalue on that floor is refused as a near-bifurcation. A branch pair found past that point contributes its symmetry number.
+- The Hill kernel is the eigenvalue each rigid column overlaps, so a truncated column residual no longer leaves those zeros in the F+H2 determinant. A pitchfork step that has already converged is kept when a longer cosine basis leaves the Newton basin.
+- The cold Hill window is extended by a block-banded factorisation until a doubling of the determinant is under 1e-3. A degenerate negative pair is continued in the plane of its two eigenvectors.
+- The cold mapped residual is scored on a grid where the quadrature of the gradient roundoff lies under the convergence gate, and a march that leaves the index-1 sheet is reseeded from the crossover.
+- The crate builds on maryada 0.2.1 and rustc 1.89; maryada's exp, log, tanh, cosh and sinh enclosures are now tighter.
+- The directory code/si contains the drivers that write the H + CH4, Eckart and double-well records.
+  The script code/si/pes/build.sh compiles the surface.
+- The driver code/si/src/retime_block.py times the spectral calculation, the bead methods, the Eckart barrier and the double well in one interleaved block of fresh processes.
+  The median of the six sorted times is the mean of the 3rd and the 4th, and the record stores the type-7 interquartile range.
+- The driver code/si/src/retime_costs.py times the temperature curve, the malonaldehyde spectral run and the block-Thomas factorization at 128 beads together, as fresh processes.
+  Ice rows print a type-7 quartile gap, and the 128-bead median takes the place of the unfinished 342 s pass.
+- The driver code/si/src/run_h2h.py runs the ring-polymer head-to-head on one thread.
+  It writes data/h2h-analytic.json with the host block of every other record, the order statistics that bound each median, and their coverage.
+- The driver code/si/src/run_malo.py finds the malonaldehyde instanton at 100 K from the saddle with orbit.find_instanton and writes data/malo-spectral.json.
+  It uses the GFN2-xTB surface of the bead ladder.
+  Each geometry is one unbatched dxtb call, and the calls of one evaluation run in one single-threaded process per core.
+- The driver code/si/src/run_malo.py writes one line to stderr for each evaluation, with the elapsed time, the number of geometries, and the derivative order.
+- The fluctuation series gains a Borel-Laplace enclosure, `Series::prove_borel`: the Borel transform of the double-well and Eckart top series is a Stieltjes function by an explicit positive measure, so the Laplace integral of its S-fraction convergents encloses the factor from the same coefficients, 5 to 623 times tighter than the direct S-fraction at equal coefficient counts, measured on the double-well and Eckart toy tops only. `Series::borel_bracket` is the conditional form. A kit and a measurement record the Borel-Pade-Laplace resummation of the exact-Eckart hbar series.
+- The golden-rule mode bar is the certified cubic remainder of the computed rate, and a slower or flat step is a typed refusal.
+- The golden-rule prefactor reads a smooth nonzero coupling at the hopping point, including a third rgpot scalar, and refuses a zero. A constant coupling is unchanged.
+- The mapped series stops when the omitted eigenvalues agree under refinement. A resonant saddle block no longer blows up the Newton–Krylov preconditioner, and a pitchfork is declared only for a physical near-equal pair.
+- The module code/figstyle.py sets one theme for every figure, and code/make_figures.py draws the timing, worked-example and structure figures.
+- The module code/si/src/orbit.py solves every orbit with full Newton steps, a start from the saddle, continuation in beta and stops derived from the machine epsilon.
+- The phase eigenvalue is removed by its overlap with the orbit velocity, not by an eigenvalue-size floor. A pitchfork step displaces along the new negative eigenvector by the normal-form amplitude and continues only when that orbit is index 1. The kink–antikink weight is ln(J/√(2π)) plus the integral of exp(−ΔS) over the separation, and only when the mode scales as 1/nq² and the peak velocities have opposite sign.
+- The rate driver writes the code commit, the library versions and the host into its record, as every timed driver does.
+- The script code/build.sh builds the manuscript and the Supporting Information until their cross-references settle.
+- The script code/make_figures.py sets the limits, ticks and label positions of every figure from the plotted records.
+  The malonaldehyde panel of the convergence figure reads data/malo-spectral.json.
+  The structure panels draw the 64-cosine orbits that the recorded runs saved.
+- The script code/make_numbers.py prints the malonaldehyde factor from data/malo-spectral.json.
+  The settings table lists every recorded Newton solve.
+  An exact Mann-Whitney table compares the timings of each method with the spectral runs.
+  The ranks and the coverage of the timing intervals come from data/h2h-analytic.json.
+  Each rate of the worked example is the slope between the two sizes on either side of the tolerance.
+  The ring lists of the bead tables come from the records.
+  The script checks each statement of the text about the record blocks, the threads and the repeats against the records.
+- The script code/make_numbers.py writes every printed number, table and CSV file from the records.
+- The script code/si/src/check_malo_saddle.py rebuilds the stored malonaldehyde Hessians at their geometries and writes their largest element differences and the sinh sum of the saddle to data/records/malo-saddle-hessian.json.
+- The script code/worked_eckart.py solves the worked Eckart example of the manuscript and writes data/worked-eckart.json.
+- The struct PrefactorLimit carries an optional node ceiling for the adaptive Hill prefactor grid, and its default leaves the grid uncapped. A finite production_prefactor or kink_prefactor returns the bits it returned before, and a non-finite directional roundoff returns SiError::NonFinite.
+  The functions production_prefactor_with_limit and kink_prefactor_with_limit take that limit, and they return the new error SiError::GridCeiling, which names the requested node count and the ceiling, when a refinement would pass it.
+  The flag --nq-max of si-gpridge-cpmd sets the ceiling for the shooting prefactor, for each rung of the CPMD ladder, and for the shared CBE climb, and a ceiling of zero is refused with exit code 2 before the output directory, the saddle or the engine is touched.
+  It does not restore unwrap_or(64) and never returns a coarse determinant.
+- The zero-mode factor is counted once. A seed that falls back onto the saddle or leaves index 1 is rejected, and its amplitude is the cubic root along the unstable mode. A collinear cold orbit whose bends leave index 1 is refused when no bent branch exists. F + H2 is the London surface passed to the same rate call.
+- Timing records list the CPU cores each run was allowed to use.
+- `ColdPreconditioner::NodalHessian`, selected through the new entry point `cold_ln_kappa_with_preconditioner`, preconditions the cold orbit's Newton-Krylov solves with the absolute value of the orbit's own Jacobian, assembled from the Hessian at every node: `d` products per node, or `d - 6` on a nonlinear molecule, whose rigid columns come from the gradient. `ColdOptions` and the existing entry points are unchanged and use the saddle blocks, so no default result moves (bit-identical on Netlib and OpenBLAS at every row measured). The accepted corrections, and so the step and force counts, can differ between the two preconditioners; the rate is certified by its own bar under either. The operator is refused with a typed error when a physical eigenvalue is not above `n * eps * ||A||_2`, the conventional rank tolerance, with the norm taken from the operator's own eigenvalues. It spends fewer total products than the saddle blocks on the coupled well at 150 to 50 K and on H+CH4 at 150 and 100 K, and more on H+CH4 at 300 K (19.0 percent) and on malonaldehyde through the rgpot XTB engine at 250 and 200 K (27.3 and 26.7 percent with Netlib), so it is opt-in per system. A linear molecule has five independent rigid directions and costs `d` products per node.
+- `GpCurvaturePes::with_refit_policy(RefitPolicy::Judged { sigmas })` and `si-gpridge-cbe --refit judged --judge-sigmas Z` are an opt-in alternative to refitting on every batch. After the first fit each new row is judged, in order, against the posterior that holds the rows before it (the energy and every gradient component within `sigmas` posterior standard deviations of the mean, from `gpr_model_predict_batch_checked`), and an explained row is appended at the fitted hyperparameters with `gpr_model_append_fixed_checked`. A contradicted row, a posterior that cannot take an append (the HS-SVD posterior of the default model refuses with `GPR_ERR_UNSUPPORTED`) or a variance that cannot vouch for the row refits cold on every row. The policy is gated with `gpr_abi_check(1, 13)`, so a library that does not publish the append is a typed error. The default stays `RefitPolicy::Cold`.
+- `NewtonIterate` reports each correction in two more norms, `state_step_norm` (`‖α δc‖₂` in the units of the coefficients) and `weighted_step_norm` (`‖α M^{1/2} δc‖₂`).
+  It names the Krylov method that solved the step in `krylov_solver` and gives `krylov_final_relative_residual`, which is `None` where no Krylov iteration ran instead of zero.
+  `KrylovSolver::Fgmres` names the flexible GMRES that the bordered cold step runs when its `BorderedSolver` sets a preconditioner or a restart.
+  The `NewtonHistory` trait reads these as columns, and `ColdRate`, `CbeLnKappa`, `CoupledLnKappa`, `CoupledSolve`, `Instanton` and `TemperatureClimb` return their records from `newton_history`.
+
+  `NewtonIterate` is now `#[non_exhaustive]`, so code outside the crate reads it and cannot build it with a struct literal.
+
+  A cold step whose recycled start already meets the forcing term records the residual and right-hand side norm of the recycled correction, where it recorded zero, and reports no Krylov solver.
+- `Pes::taylor_jet` returns interval enclosures of the exact Taylor coefficients of a surface along a line, and refuses with a type on every surface until the rgpot-core Taylor jets are released and pinned. `fluctuation_jet` contracts those jets over a weighted field, `Series::from_jet` turns them into a fluctuation series that stops where an enclosure contains zero, and the S-fraction enclosure is `Bracket::Proven` only with a Stieltjes witness and `Bracket::Conditional` otherwise. `Series::from_coefficients` accepts an externally computed series.
+- `cold_asymptotic_ladder` is an opt-in dilute-kink ladder. Its tail frequency is the soft mass-weighted reactant mode along the approach. A cosine doubling past the cosine limit is a refusal, and the cosine gate returns `CosineGate` instead of an uncertified rate.
+- `hvp_tower_from_force` is one-dimensional and refuses any other number of coordinates. `eckart_pinned_correction` evaluates the thermal correction of Dušek, Lawrence and Richardson, arXiv:2509.01454, for that one coordinate. HTML (11) is `Γ_1 = Γ_x + Γ_t − Γ_r` and HTML (12) is `k_inst,1 = k_inst,0 [1 + ℏ Γ_1]`. The spatial diagrams are (35a–c), including the flux prefactor (35c). The temporal diagrams are (36a–c), converted by the Cauchy–Riemann relation (37). The imaginary-time period is `βℏ`, so the orbit, Hessian, diagrams, crossover and leading rate follow that period. The one-dimensional scattering reactant term is identically zero. A non-positive eigenvalue of the pinned fluctuation operator is refused. Appendix C tests (80c), (80d) and (80e); (80b) is the leading rate. `action_diagrams` remains the kink collective-coordinate contraction and is not those formulas. `gamma2` still refuses to certify the sum as a rate.
+- `jacobi_orbit` solves the periodic orbit at a prescribed energy with the period as an unknown, by Newton on the symmetric bordered Jacobi system with MINRES, for any `Pes`. `cold_ln_kappa_jacobi` reaches a temperature by Newton in the energy and returns the unchanged scorer's certified rate at the orbit's own period, with the move to the requested temperature as a separate `PeriodTransfer` estimate that carries no bar. Both are opt-in; the default cold path is bit-identical.
+- `si-gpridge-local` (feature `gpridge`) computes the cold rate from a gpridge surface refined by true points along the instanton orbit, and it is a cost result, not a speed-up.
+  The loop reports `converged` only after a true-engine validation pass: the true engine corrects the settled orbit and recomputes `ln kappa`, the two rates must agree to within the bar, and the true engine's rate is the one reported.
+  A pass that disagrees adds its true points to the fit and the loop goes on; after `--max-validations` passes it returns `SiError::ValidationRefused`, never a rate.
+  On H + CH4 at 300 K (six runs per BLAS) the validated stop is within 3.3e-7 of the direct engine's `ln kappa` with 227 true forces and 10608 true Hessian products for the default `conservative` criterion (453 and 30779 with `--acquire energy-scale`), against 827 and 5997 direct, validation included.
+  It takes about 540 times the direct wall with OpenBLAS (286 s against 0.53 s) and about 850 times with Netlib for the default criterion, and about 200 times for `energy-scale`.
+  Without the validation the `energy-scale` rate was 3.18e-4 (OpenBLAS) and 1.87e-4 (Netlib) from the direct engine's and was reported as converged.
+  On H + CH4 at 150 K and 100 K and on the proton well the loop did not settle in the measured runs, so no rate was reported and no validation was reached.
+  A rate whose fluctuation curvature would come from gpridge Hessians the model was never trained on is refused with `SiError::UntrainedCurvature`, and a surrogate solve that exhausts its round budget stops with `SiError::BudgetExhausted`.
+  The measured numbers, as a CSV with the hashes of the raw logs, are in `docs/measurements/gp-local-cost.md` and `docs/measurements/gp-local-cost/run6/`; they were measured before the series was moved onto the current develop and were not repeated there.
+- `si-uniform-crossover` evaluates Lawrence's erfc connection through \(T_c\) for the symmetric and asymmetric Eckart barriers.
+- `symmetric_eckart_rate`, `asymmetric_eckart_rate` and `eckart_morse_rate` add the order-ħ instanton correction on the full fluctuation operator, with the cumulant `exp(Γ₁)` beside the linear factor. A non-converged transverse jet and a near-crossover action deficit are `Acc1xRefusal`.
+
+### Fixes
+
+- A Gamma2 certificate request is refused. The Richardson bead step remains a diagnostic and is not added to a rate, because observed gaps do not bound the Matsubara tail. `si-gpridge-cpmd --gamma2`, `--gamma2-proton`, and `--gamma2-cbe` no longer print a per-temperature Gamma2 JSON record. A multi-temperature run exits 2 at the first Wick diagnostic.
+- A cold continuation step that falls below the resolution of the branch is refused with the typed `SiError::ColdContinuation(ContinuationFailure::StepBelowBranchResolution { step, beta, cosines })` instead of a free-text `SiError::Runtime`. The step, the β reached and the cosine count are fields, so callers match the variant and not the message. The CoupledWell 450 K row, just below the crossover, is pinned against the pure-mpmath Gel'fand-Yaglom referee for both the default and the strict route, and the referee's negative-mode bracket is a helper in `proton_gy_referee.py` that the 450 K script calls directly.
+- A cold-ladder resume keeps a refused rung and rewrites the checkpoint after every new station. A recycled rung uses the caller's strict flag and the seed's chirp map. A tangent rung uses the caller's strict flag and refits on the caller's chirp map. An SICD file CRC covers the version word plus the payload, and its temporary file is created exclusively.
+- A converged orbit whose Morse index is not one is refused with the typed `SiError::Index` on the public cosine, Hill, and CBE routes. A surrogate pass above the true residual tolerance is not certified: the caller falls back to the direct solve, or refuses, instead of turning that pass into an index error that skips the fallback. A zero-mode count mismatch, `SiError::ZeroModes`, is a morse-index refusal. A kept primed pivot inside the eigensolver roundoff band is an unresolved Morse index, and the reported Hill product counts include the Morse-certificate Hessian products.
+- A log-derivative step, energy, curvature, or Morse width that is not finite is refused, and the march does not return a probability for a step that fails to advance.
+- A mapped continuation that is refused no longer fails a temperature the cosine series then converges. Muller-Brown at 20 K in a sweep to 5 K again returns its rate.
+- A non-finite instanton action deficit is `Acc1xRefusal::NonFiniteDeficit`. On the asymmetric Eckart row the linear and cumulant corrections are unresolved within the summed oracle bar.
+- A non-finite right-hand side or operator product is refused with `SiError::NonFinite` by MINRES, the open GMRES, the restarted GMRES and the bordered cold solve.
+  MINRES returned `Ok` with a NaN iterate, the open GMRES a singular-Hessenberg `SiError::Runtime`, and the restarted GMRES `Ok` with a zero step.
+
+  `projected_residual` now returns a `Result` and refuses a non-finite residual entry.
+  The non-finite action residual, step and norm refusals of the temperature climb, the cosine Newton and the coupled-well Newton are `SiError::NonFinite`, where some were `SiError::Runtime`.
+- A projected-column log-determinant bound is summed into the certified sector bar, a column build refuses a generation restart past its cap, and a positive column defect on the Fairgrieve-Jepson route is refused rather than omitted.
+- A sector-determinant gap is certified only when the last three successive gap ratios are each below one, with the largest of them charged to the geometric tail; an open-segment value held at level 2 or 3 is charged every later gap in full, and a sector refusal inside the local-GP loop is recorded instead of ending the run.
+- A strict fixed-beta refusal now reports a Morse index only after the residual has reached its own convergence bar. A nonstationary predictor or intermediate Newton iterate keeps the typed runtime refusal, while a converged noncontracting point runs the nested Morse classification.
+- A surface that returns no gradient for a gradient batch, or no Hessian for a Jacobian batch, is refused by the Galerkin residual and by the Cartesian L-BFGS steps, instead of being read as zeros.
+- A terminal fixed-beta jump whose first Newton step does not decrease the merit is now rejected with the trust radius reduced, as a rejected arclength step is, and the continuation retakes it in shorter rungs. It returned `SiError::Runtime("fixed-beta Newton did not decrease the merit")` before, which ended the solve, so a `Runtime` error becomes a retry here. The rejection is counted in `ColdRate::rejected`. The seeded ladder route still returns an error when its single fixed-beta corrector is rejected.
+
+  No measured saddle-block default row moves: proton 150, 100, 50, 20, 10 and 5 K and CBE 150, 100, 50 and 40 K return the same Newton, product and force counts and the same rates and refusal classes with and without this change, on Netlib and OpenBLAS. The path is reached on the default solve only where a terminal jump stalls, which none of these rows does.
+- An arclength rung that corrects to a beta beyond the target is dropped, and the step is retaken as the terminal jump from the last branch point. Such a rung was refined with cosine doublings at a beta that is not wanted, and the terminal step then ran backwards from it. The dropped rung is counted in `ColdRate::rejected`, which therefore also counts overshoots. This changes default-path results where the overshoot occurs, and no row whose rungs stay below the target moves.
+
+  Moved rows, saddle-block default, Newton steps / orbit products / total products / forces at the raw temperature:
+  proton 100 K goes from 35 / 32488 / 35900 / 4424 to 36 / 22707 / 26119 / 3007, and its rate moves by 6e-10 at the pre-CODATA temperature (3e-10 at the raw one) against a bar of 5.4e-5;
+  proton 5 K goes from 79 / 293585 / - / 33157 with a sector-extrapolation `SiError::Runtime` to 80 / 294039 / - / 29700 with an `SiError::Index` refusal. Neither returns a rate. The orbit sits at a near-zero eigenvalue of the projected index, so which refusal is returned is not a property of the row;
+  malonaldehyde 200 K (GFN2-xTB, measured on the previous base commit 42a8d26b) takes 2 more Newton steps and about 1.5 percent fewer total products and 2.5 percent fewer forces (16 / 2516 / 12782 / 951 to 18 / 2325 / 12591 / 927), and its rate moves by 2e-7 against a bar of 5.3e-5.
+  Proton 150, 50, 20 and 10 K and CBE 150, 100, 50 and 40 K keep their counts, rates and refusal classes on Netlib and OpenBLAS. Malonaldehyde 250 and 150 K and H+CH4 300 K were measured on the previous base commit and keep their counts, up to the 1e-11 reproducibility of the GFN2 surface; malonaldehyde 100 K did not finish in either build.
+- Both crates build on a clean machine. The rgpot unit constants are pinned in source at rgpot `d8b35c25`, so no build script searches the cargo git cache or compiles a C++ probe, and `generic-pes-rate` has no build script. The H + CH4 surface library is built only with the new `cbe-surface` feature, into `OUT_DIR`; the library, the research programs and the tests find it at run time (`SPECTRAL_INSTANTON_CBE_LIB`, the feature build, `build/libcbe.so` above the working directory, or beside the executable), and tests that need it are ignored without the feature.
+- Correct benchmark ladder restarts, constants, and accuracy reporting.
+- Every PDF carries SOURCE_DATE_EPOCH as its creation date, so a rebuild reproduces SHA256SUMS.
+- The Eckart–Morse oracle bar includes `β` times the DVR ground-state miss, and a certified `ln κ` whose summed bar exceeds the certification line is `Acc1xRefusal::UncertifiedRateBar`.
+- The H + CH4 reactant converges to the rounding floor of the analytic gradient, with the incoming hydrogen at a distance set by eps.
+- The binaries that parse their own command line refuse a flag they do not read, a valued flag with no value, and a stray positional argument with exit status 2, instead of running the default; `si-goswami-factor` also refuses an unknown family name.
+- The chirped cold solver no longer assigns a Morse sign to eigenvalues within
+  its scale-aware dense-eigensolve rounding allowance. Such rows return a typed
+  `UnresolvedMorse` refusal with the measured tolerance and smallest eigenvalue.
+- The closed Hill tail of `hill_log_ratio`, the saddle `ln(2 sinh)` sums of `ts_terms`, `si-gpridge-cpmd` and `si_lineb_2018`, and in `generic-pes-rate` the transverse sum of `rate`, the closed Hill tail and `harmonic_exact_log_q` stay finite for a stiff mode at low temperature, where `sinh` overflows. Where `sinh` is finite the Hill tail is unchanged to the bit.
+- The deterministic Gamma2 correction now encloses Ritz and reduced-Green arithmetic, evaluates the cubic sunset with a high-Fourier bound, labels discretization refinements as estimates, and returns typed refusals for unbounded collective-mode deflation.
+- The driver code/si/src/run_malo.py takes the saddle Hessian from code/si/data/malo_saddle.npz, the one every ring of the bead ladder uses, in place of a rebuild.
+  The spectral factor and the bead enclosure now share the sinh sum of the saddle.
+- The golden-rule mode term is the tail a noisy step can hide, and a many-atom diabatic rate without a shipped surface is `GoldenRefusal::ManyAtomUncertified`.
+- The golden-rule monodromy panel count is the Störmer half-radius, and a quadrature below the Hill aliasing order is `GoldenRefusal::QuadratureBelowNyquist`.
+- The i-PI launcher starts driver.x only once the i-PI socket accepts connections, and it stops i-PI when the driver fails.
+  A refused connection no longer hangs a timing session.
+- The opt-in whole-space Morse-index gate now encloses the coupled-well constants and refuses non-finite coefficients, invalid masses, non-finite nominal products and invalid potential scales.
+- The projected-column log-determinant bound counts every kept singular direction and returns the outward product kept·ρ/(1−ρ), where ρ = ‖E‖₂/σ_min. A product that ignores that count sits under the change in ln|det| and under the certification bar.
+- The public uniform logarithm above twice the crossover is a typed refusal: that leading sum is not a certified quantum correction.
+- The secant amplitude root (`AmplitudeRoot::Secant`) no longer projects a
+  regula falsi proposal onto a point one per cent inside the bracket. A proposal is
+  taken only when it is finite and lies farther than the root tolerance's amplitude
+  resolution from both bracket ends; otherwise the step bisects. The default
+  bisection root is unchanged.
+- The uniform Eckart rate stays finite at the asymmetric tenth, the erfcx correction no longer rounds a representable tail to zero, and an overflowing above-crossover orbit contributes its erfc tail rather than the instanton weight.
+- The uniform Eckart rate stays finite through each crossover pole, through cold endothermic orbits, and through a representable log-rate whose exponential overflows. The jet opening keeps the cubic second harmonic.
+- The uniform rate's scaled sum keeps a later residual after the running sum cancels exactly to zero.
+- `CbePes` refuses a batch whose coordinate buffer does not hold 18 values per geometry before it reaches the Fortran surface, which reads that many values and returns no status.
+- `GpCurvaturePes` keeps the symmetric part of the saddle Hessian it is given, so the saddle quadratic's energy and gradient are derivatives of one another (a symmetric Hessian is kept to the bit), and refuses a non-finite saddle. A training row with a non-finite geometry, energy or gradient no longer marks its geometry as seen before it is checked: it joins nothing, the next fit reports it once (`GpStats::rows_refused` counts it), and the same geometry can be learned again with corrected values.
+- `dense_hessian` and the saddle quadratic of `GpCurvaturePes` no longer overflow while taking the symmetric part or judging a pair. Two finite rounding bounds whose sum is not finite used to make every asymmetry pass; that sum is now an error. Two finite entries of one sign whose sum overflows now have a finite mean, formed as `0.5 * a + 0.5 * b` only when `a + b` is not finite, so every pair that did not overflow keeps its bits. A symmetric part that is not finite refuses the saddle expansion with `SiError::Value` before anything is built from it.
+- `generic_pes_rate::rate` refuses a zero, negative, infinite or NaN temperature. A zero was scored on the previous row's orbit and labelled 0 K, and a NaN was dropped from the output.
+- `scripts/regenerate_sha256sums.sh` writes paths in byte-sorted order and exits if a row is unreadable, duplicated, missing, or not a regular file. The manifest is left in place when that happens.
+- `si-gpridge-cbe` builds its saddle Hessian from the CBE surface's Hessian-vector products (`dense_hessian`) and reports a refused or non-finite product as an error, where it used to stop on a missing dense Hessian. `dense_hessian` keeps the rounding bound of every column, refuses an operator whose mirrored entries differ by more than the two columns' bounds together (the new `SiError::AsymmetricOperator` variant; a `match` on `SiError` without a wildcard arm needs one more arm), and returns the symmetric part, so the saddle quadratic's energy and gradient agree. `si-gpridge-cbe` now exits nonzero when the solver fails, where it used to print `failed:` and exit 0.
+- `si-gpridge-cpmd` rejects an unknown flag, a duplicate flag, and a value flag with no value. `--kink-nufft` and `--kink-compare` are not accepted. On the CPMD path `--nq-max` is the shooting-grid ceiling and caps the action grid, `--hill-modes` sets the Hill border, and `--hill-tol` replaces the ln κ target. `--ladder` reads `--nq-max` and refuses `--hill-modes` and `--hill-tol`. `--dft` refuses all three.
+- `spectral-instanton rate|orbit|scan` writes its report and then exits with status 3 when every configured temperature was refused; a refused configuration still exits 2.
+
+### Removals
+
+- The manuscript, its Supporting Information, the records under `data/` and `logs/`, the Python reference code and drivers under `code/`, the verification records (`VERIFY.md`, `VALIDATION.md`, `AXIOMS.md`, `PROOFS.md`, `lean/`, `certify/`), `CONSTANTS.tsv`, `CLAIMS.md`, the `Snakefile`, the Python benchmarks and `SHA256SUMS` moved, with their history, to the paper repository `HaoZeke/spectral_instanton_jcp`. The H + CH4 surface sources that the `cbe-surface` feature compiles moved into the crate, under `crates/spectral-instanton/cbe-surface/`, so that feature no longer needs a repository checkout.
+- The 150 K warm start code/si/data/cbe150_n160.npy is gone.
+- The module code/si/src/bead.py no longer carries the folded half-ring Newton solver.
+- The records of earlier runs that no script reads are gone.
+  They are `data/cc-solve.json`, `data/convergence.json`, `data/printed-numbers.json`, `data/table-strings.json`, `data/variants-v7.json`, `data/malo_coeff.npy` and `data/records/gfn2-runs.json`.
+  `data/records/newton-caps.json` went with the per-stage step caps, which the full-step test of the Newton driver replaces.
+  The 64-cosine orbits that the figures draw replace `data/orbit-cbe150-k48.npy` and `data/orbit-malo100-k40.npy`.
+  `data/csv/malonaldehyde-windows.csv` replaces `data/csv/malonaldehyde-hill.csv`.
+- `SiError` is now `#[non_exhaustive]`, and it gains the `TwoLoop` and `FdJet` refusals. A `match` on `SiError` outside the crate needs a wildcard arm; with that arm, later variants no longer break downstream code.
+
+### Documentation
+
+- CITATION.cff describes the software (type, version, licence, repository) and keeps the article as the preferred citation; .zenodo.json, both crate manifests and the Python package carry the licence, repository and description, and `crates/generic-pes-rate` has a README.
+- Measurement notes, logs and scripts no longer carry machine paths or the names of review files that are not in the repository; scripts take the checkout and the scratch directory from `REPO` and `TMPDIR`. VERIFY.md, VALIDATION.md, AXIOMS.md and PROOFS.md mark the recorded logs and hashes they cite as not deposited.
+- The docstring of code/si/src/pes_gfn2.py gives the measured agreement of GFN2-xTB values between a worker process and the parent process.
+- The manuscript now gives the kernel shift that `hill.py` uses, the square root of the machine epsilon times the mean absolute diagonal.
+  The Supporting Information lists the dxtb settings that the malonaldehyde rings and the spectral run share.
+- The measurement note docs/measurements/bead-multigrid.md records a negative result for a nested-iteration route in the cosine basis.
+  The route was not merged and is pinned to unmerged author commit 3f49adfd and tree 71b58104dfc60c63ec223d393e969758ddc987a6.
+  Its matched successes were independent fallbacks, it shifted existing BetaRecycled bits on Netlib and OpenBLAS, and for a fixed chirp map its prolongation equals the existing zero-padding to roundoff.
+- The sources main.tex and si.tex put each sentence on its own line, and snapper accepts both in its latex, org and markdown modes.
+- The sources main.tex and si.tex replace the verbs that the prose linter reports as vague, and they spell out the multiconfiguration time-dependent Hartree method and Coordinated Universal Time.
+  The first person appears in 3.4 % of the sentences of the manuscript and in 2.0 % of those of the Supporting Information.
+- The Supporting Information judges its matched timings against the same bracketed bead references as the main text and keeps the even-power extrapolation as a separate check, says that the bead methods ran on H + CH4 for the main comparison, drops the surrogate Hill-grid values that have no record, and CONSTANTS.tsv states which Boltzmann constant the records and the release use. SHA256SUMS covers every manuscript input.
+- `LICENSE-MIT` and `LICENSE-APACHE` hold the licence texts named by `MIT OR Apache-2.0` in both crate manifests, and the Python package declares the same licence.
+- The README describes the software, its prerequisites, installation and an analytic quickstart with the output of a real run; the manuscript build moved to docs/manuscript.md. QUICKSTART.md states the prerequisites, the working directory and the cargo features, and what each optional example needs. An mdBook under docs/src (`mdbook build`) covers installation, the configuration and output schemas, the Python interface, environment variables, the method and its limitations.

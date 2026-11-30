@@ -1,0 +1,892 @@
+warning: value assigned to `exit_beta` is never read
+    --> src/galerkin.rs:1823:17
+     |
+1823 |         let mut exit_beta = 0.0;
+     |                 ^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+     = note: `#[warn(unused_assignments)]` on by default
+
+warning: methods `ritz_inertia` and `linear_inf` are never used
+    --> src/climb.rs:1447:8
+     |
+696  | / impl<F> TemperatureClimb<F>
+697  | | where
+698  | |     F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send,
+     | |________________________________________________________________- methods in this implementation
+...
+1447 |       fn ritz_inertia(&self, y: &[f64], beta: f64) -> Result<(usize, f64, Vec<Vec<f64>>), SiError> {
+     |          ^^^^^^^^^^^^
+...
+1711 |       fn linear_inf(&self, y: &[f64], beta: f64, x: &[f64], rhs: &[f64]) -> f64 {
+     |          ^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` on by default
+
+warning: fields `fresh` and `anchor_y` are never read
+    --> src/climb.rs:2047:5
+     |
+2043 | struct ActionModel {
+     |        ----------- fields in this struct
+...
+2047 |     fresh: bool,
+     |     ^^^^^
+2048 |     /// Mass-weighted point the Hessian was last aligned to.
+2049 |     anchor_y: Vec<f64>,
+     |     ^^^^^^^^
+
+warning: associated function `from_point` is never used
+    --> src/climb.rs:2056:8
+     |
+2055 | impl ActionModel {
+     | ---------------- associated function in this implementation
+2056 |     fn from_point<F>(obj: &ActionObjective<'_, F>, x: ArrayView1<f64>, beta: f64, k: usize) -> Self
+     |        ^^^^^^^^^^
+
+warning: function `self_split_rebuild` is never used
+    --> src/climb.rs:2086:4
+     |
+2086 | fn self_split_rebuild(split: &mut OrbitSplit, forces: u64) {
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `linear_or_boundary` is never used
+    --> src/climb.rs:2123:4
+     |
+2123 | fn linear_or_boundary(
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `ritz_pair` is never used
+    --> src/climb.rs:2165:4
+     |
+2165 | fn ritz_pair(alpha: &[f64], beta: &[f64], built: usize) -> Result<(usize, f64, f64, f64), SiError> {
+     |    ^^^^^^^^^
+
+warning: function `cauchy_fraction` is never used
+    --> src/climb.rs:2343:4
+     |
+2343 | fn cauchy_fraction(gradient: &[f64], predicted: &[f64]) -> Option<f64> {
+     |    ^^^^^^^^^^^^^^^
+
+warning: method `apply` is never used
+    --> src/climb.rs:2587:8
+     |
+2545 | impl ActionPreconditioner {
+     | ------------------------- method in this implementation
+...
+2587 |     fn apply(&self, direction: &[f64]) -> Vec<f64> {
+     |        ^^^^^
+
+warning: constant `SOURCES_IN_THE_BOUND` is never used
+  --> src/kink_nufft.rs:18:7
+   |
+18 | const SOURCES_IN_THE_BOUND: f64 = 2.0;
+   |       ^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `GaussPlan` is never constructed
+  --> src/kink_nufft.rs:37:12
+   |
+37 | pub struct GaussPlan {
+   |            ^^^^^^^^^
+
+warning: multiple associated items are never used
+   --> src/kink_nufft.rs:52:12
+    |
+46  | impl GaussPlan {
+    | -------------- associated items in this implementation
+...
+52  |     pub fn fit(n_modes: usize, n_sources: usize, rel_tol: f64) -> Result<Self, SiError> {
+    |            ^^^
+...
+142 |     fn operations(&self, n_sources: usize) -> f64 {
+    |        ^^^^^^^^^^
+...
+149 |     pub fn type1(&self, x: &[f64], re: &[f64], im: &[f64]) -> Result<Vec<Complex<f64>>, SiError> {
+    |            ^^^^^
+...
+163 |     pub fn type2(&self, x: &[f64], modes: &[Complex<f64>]) -> Result<Vec<Complex<f64>>, SiError> {
+    |            ^^^^^
+...
+188 |     fn deposit(
+    |        ^^^^^^^
+...
+207 |     fn interpolate(&self, grid: &[Complex<f64>], x: f64) -> Result<Complex<f64>, SiError> {
+    |        ^^^^^^^^^^^
+...
+222 |     fn kernel_transform(&self) -> Result<Vec<Complex<f64>>, SiError> {
+    |        ^^^^^^^^^^^^^^^^
+...
+229 |     fn kernel_floor(&self, kernel: &[Complex<f64>]) -> f64 {
+    |        ^^^^^^^^^^^^
+...
+234 |     fn read_modes(
+    |        ^^^^^^^^^^
+
+warning: function `gaussian` is never used
+   --> src/kink_nufft.rs:255:4
+    |
+255 | fn gaussian(offset: f64, tau: f64) -> f64 {
+    |    ^^^^^^^^
+
+warning: function `inverse_unnormalized` is never used
+   --> src/kink_nufft.rs:259:4
+    |
+259 | fn inverse_unnormalized(buf: &mut [Complex<f64>]) -> Result<(), SiError> {
+    |    ^^^^^^^^^^^^^^^^^^^^
+
+warning: function `try_plan` is never used
+   --> src/kink_nufft.rs:270:4
+    |
+270 | fn try_plan(n_modes: usize, sigma: f64, share: f64) -> Option<GaussPlan> {
+    |    ^^^^^^^^
+
+warning: function `alias_sum` is never used
+   --> src/kink_nufft.rs:342:4
+    |
+342 | fn alias_sum(tau: f64, n_fine: f64, k_max: f64) -> Option<f64> {
+    |    ^^^^^^^^^
+
+warning: function `tail_bound` is never used
+   --> src/kink_nufft.rs:371:4
+    |
+371 | fn tail_bound(z: f64) -> Option<f64> {
+    |    ^^^^^^^^^^
+
+warning: function `solve_tail` is never used
+   --> src/kink_nufft.rs:383:4
+    |
+383 | fn solve_tail(share: f64) -> Option<f64> {
+    |    ^^^^^^^^^^
+
+warning: struct `OrbitMeasure` is never constructed
+   --> src/kink_nufft.rs:395:8
+    |
+395 | struct OrbitMeasure {
+    |        ^^^^^^^^^^^^
+
+warning: enum `TransitWay` is never used
+   --> src/kink_nufft.rs:405:6
+    |
+405 | enum TransitWay {
+    |      ^^^^^^^^^^
+
+warning: struct `Velocity` is never constructed
+   --> src/kink_nufft.rs:420:8
+    |
+420 | struct Velocity {
+    |        ^^^^^^^^
+
+warning: associated items `from_cosine`, `derivative`, and `speed` are never used
+   --> src/kink_nufft.rs:430:8
+    |
+429 | impl Velocity {
+    | ------------- associated items in this implementation
+430 |     fn from_cosine(
+    |        ^^^^^^^^^^^
+...
+469 |     fn derivative(&self, coordinate: usize, tau: f64) -> (f64, f64) {
+    |        ^^^^^^^^^^
+...
+488 |     fn speed(&self, tau: f64) -> Result<(f64, f64), SiError> {
+    |        ^^^^^
+
+warning: enum `SpeedLaw` is never used
+   --> src/kink_nufft.rs:518:6
+    |
+518 | enum SpeedLaw {
+    |      ^^^^^^^^
+
+warning: struct `TransitSpeed` is never constructed
+   --> src/kink_nufft.rs:526:8
+    |
+526 | struct TransitSpeed {
+    |        ^^^^^^^^^^^^
+
+warning: struct `AbsoluteSpeed` is never constructed
+   --> src/kink_nufft.rs:597:8
+    |
+597 | struct AbsoluteSpeed {
+    |        ^^^^^^^^^^^^^
+
+warning: function `absolute_coordinate` is never used
+   --> src/kink_nufft.rs:609:4
+    |
+609 | fn absolute_coordinate(
+    |    ^^^^^^^^^^^^^^^^^^^
+
+warning: function `colleague_roots` is never used
+   --> src/kink_nufft.rs:699:4
+    |
+699 | fn colleague_roots(poly: &[f64]) -> Result<Vec<f64>, SiError> {
+    |    ^^^^^^^^^^^^^^^
+
+warning: function `polish_root` is never used
+   --> src/kink_nufft.rs:779:4
+    |
+779 | fn polish_root(poly: &[f64], mut root: f64) -> Result<Option<f64>, SiError> {
+    |    ^^^^^^^^^^^
+
+warning: function `transits_from_absolute` is never used
+   --> src/kink_nufft.rs:819:4
+    |
+819 | fn transits_from_absolute(exact: AbsoluteSpeed, beta: f64) -> Result<[TransitSpeed; 2], SiError> {
+    |    ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `fit_transits` is never used
+   --> src/kink_nufft.rs:889:4
+    |
+889 | fn fit_transits(
+    |    ^^^^^^^^^^^^
+
+warning: struct `RadialPanel` is never constructed
+   --> src/kink_nufft.rs:943:8
+    |
+943 | struct RadialPanel {
+    |        ^^^^^^^^^^^
+
+warning: method `above` is never used
+   --> src/kink_nufft.rs:955:8
+    |
+954 | impl RadialPanel {
+    | ---------------- method in this implementation
+955 |     fn above(&self, u: f64) -> f64 {
+    |        ^^^^^
+
+warning: function `clenshaw_curtis` is never used
+   --> src/kink_nufft.rs:970:4
+    |
+970 | fn clenshaw_curtis(
+    |    ^^^^^^^^^^^^^^^
+
+warning: function `certify_panel` is never used
+   --> src/kink_nufft.rs:990:4
+    |
+990 | fn certify_panel(
+    |    ^^^^^^^^^^^^^
+
+warning: function `speed_panels` is never used
+    --> src/kink_nufft.rs:1056:4
+     |
+1056 | fn speed_panels(
+     |    ^^^^^^^^^^^^
+
+warning: function `integral_to` is never used
+    --> src/kink_nufft.rs:1125:4
+     |
+1125 | fn integral_to(panels: &[RadialPanel], half: f64, tau: f64) -> f64 {
+     |    ^^^^^^^^^^^
+
+warning: multiple methods are never used
+    --> src/kink_nufft.rs:1148:8
+     |
+1147 | impl TransitSpeed {
+     | ----------------- methods in this implementation
+1148 |     fn tau_of(&self, z: f64) -> f64 {
+     |        ^^^^^^
+...
+1152 |     fn z_of_u(&self, u: f64) -> Result<f64, SiError> {
+     |        ^^^^^^
+...
+1177 |     fn s_at_z(&self, z: f64) -> Result<f64, SiError> {
+     |        ^^^^^^
+...
+1183 |     fn u_of_tau(&self, tau: f64) -> f64 {
+     |        ^^^^^^^^
+...
+1187 |     fn speed_of_tau(&self, tau: f64) -> Result<(f64, f64), SiError> {
+     |        ^^^^^^^^^^^^
+...
+1197 |     fn outward_tau(&self, u: f64) -> Result<f64, SiError> {
+     |        ^^^^^^^^^^^
+...
+1207 |     fn arclength_at_u(&self, u: f64) -> Result<f64, SiError> {
+     |        ^^^^^^^^^^^^^^
+...
+1228 |     fn piece_masses(&self) -> Vec<f64> {
+     |        ^^^^^^^^^^^^
+...
+1238 |     fn variation(&self, u_lo: f64, u_hi: f64) -> f64 {
+     |        ^^^^^^^^^
+...
+1257 |     fn slop(&self) -> f64 {
+     |        ^^^^
+...
+1266 |     fn invert(&self, target: f64) -> Result<f64, SiError> {
+     |        ^^^^^^
+...
+1314 |     fn invert_newton(&self, target: f64) -> Result<f64, SiError> {
+     |        ^^^^^^^^^^^^^
+
+warning: method `invert` is never used
+    --> src/kink_nufft.rs:1415:8
+     |
+1414 | impl OrbitMeasure {
+     | ----------------- method in this implementation
+1415 |     fn invert(&self, target: f64) -> Result<f64, SiError> {
+     |        ^^^^^^
+
+warning: function `chebyshev_coefficients` is never used
+    --> src/kink_nufft.rs:1424:4
+     |
+1424 | fn chebyshev_coefficients(values: &[f64]) -> Vec<f64> {
+     |    ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `chebyshev_derivative` is never used
+    --> src/kink_nufft.rs:1441:4
+     |
+1441 | fn chebyshev_derivative(coeff: &[f64]) -> Vec<f64> {
+     |    ^^^^^^^^^^^^^^^^^^^^
+
+warning: function `chebyshev_product` is never used
+    --> src/kink_nufft.rs:1469:4
+     |
+1469 | fn chebyshev_product(left: &[f64], right: &[f64]) -> Vec<f64> {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: struct `Projection` is never constructed
+    --> src/kink_nufft.rs:1486:8
+     |
+1486 | struct Projection {
+     |        ^^^^^^^^^^
+
+warning: function `project_cosines` is never used
+    --> src/kink_nufft.rs:1492:4
+     |
+1492 | fn project_cosines(
+     |    ^^^^^^^^^^^^^^^
+
+warning: function `ndct` is never used
+    --> src/kink_nufft.rs:1556:4
+     |
+1556 | fn ndct(
+     |    ^^^^
+
+warning: function `nufft_cosines` is never used
+    --> src/kink_nufft.rs:1589:4
+     |
+1589 | fn nufft_cosines(
+     |    ^^^^^^^^^^^^^
+
+warning: function `evaluate_hill` is never used
+    --> src/kink_nufft.rs:1628:4
+     |
+1628 | fn evaluate_hill<P: Pes>(
+     |    ^^^^^^^^^^^^^
+
+warning: function `evaluate_hill_once` is never used
+    --> src/kink_nufft.rs:1665:4
+     |
+1665 | fn evaluate_hill_once<P: Pes>(
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `lanczos_spectrum` is never used
+    --> src/kink_nufft.rs:1768:4
+     |
+1768 | fn lanczos_spectrum(
+     |    ^^^^^^^^^^^^^^^^
+
+warning: struct `KrylovBlock` is never constructed
+    --> src/kink_nufft.rs:1805:8
+     |
+1805 | struct KrylovBlock {
+     |        ^^^^^^^^^^^
+
+warning: function `direction_outside` is never used
+    --> src/kink_nufft.rs:1811:4
+     |
+1811 | fn direction_outside(locked: &[Vec<f64>], n: usize) -> Result<Vec<f64>, SiError> {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: function `krylov` is never used
+    --> src/kink_nufft.rs:1834:4
+     |
+1834 | fn krylov(
+     |    ^^^^^^
+
+warning: function `ritz` is never used
+    --> src/kink_nufft.rs:1941:4
+     |
+1941 | fn ritz(alpha: &[f64], beta: &[f64]) -> Result<Vec<f64>, SiError> {
+     |    ^^^^
+
+warning: function `dot` is never used
+    --> src/kink_nufft.rs:1954:4
+     |
+1954 | fn dot(a: &[f64], b: &[f64]) -> f64 {
+     |    ^^^
+
+warning: function `saxpy` is never used
+    --> src/kink_nufft.rs:1958:4
+     |
+1958 | fn saxpy(y: &mut [f64], a: f64, x: &[f64]) {
+     |    ^^^^^
+
+warning: struct `Record` is never constructed
+    --> src/kink_nufft.rs:2548:8
+     |
+2548 | struct Record<P> {
+     |        ^^^^^^
+
+warning: struct `GaussianCurvature` is never constructed
+    --> src/kink_nufft.rs:2565:8
+     |
+2565 | struct GaussianCurvature;
+     |        ^^^^^^^^^^^^^^^^^
+
+warning: function `same_geometry` is never used
+    --> src/kink_nufft.rs:2692:4
+     |
+2692 | fn same_geometry(left: &[f64], right: &[f64], k_count: usize) -> bool {
+     |    ^^^^^^^^^^^^^
+
+warning: function `finite_slope` is never used
+    --> src/kink_nufft.rs:2705:4
+     |
+2705 | fn finite_slope(eigenvalues: &[f64], beta: f64, reported: f64) -> Result<f64, SiError> {
+     |    ^^^^^^^^^^^^
+
+warning: function `chebyshev_weights` is never used
+    --> src/kink_nufft.rs:2728:4
+     |
+2728 | fn chebyshev_weights(points: usize) -> Result<Vec<f64>, SiError> {
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: field `rung_lams` is never read
+    --> src/cold.rs:1701:5
+     |
+1684 | pub(crate) struct ColdOrbit {
+     |                   --------- field in this struct
+...
+1701 |     rung_lams: Vec<f64>,
+     |     ^^^^^^^^^
+
+warning: function `sector_ratio` is never used
+    --> src/sector_det.rs:1885:8
+     |
+1885 | pub fn sector_ratio<X, P>(
+     |        ^^^^^^^^^^^^
+
+warning: function `bordered_jacobian` is never used
+   --> src/galerkin.rs:283:8
+    |
+283 | pub fn bordered_jacobian(jac: &[f64], n: usize, q: &[f64], rank: usize) -> Vec<f64> {
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: function `product_bordered` is never used
+    --> src/galerkin.rs:1228:4
+     |
+1228 | fn product_bordered<P: Pes>(
+     |    ^^^^^^^^^^^^^^^^
+
+warning: struct `SoftScale` is never constructed
+    --> src/galerkin.rs:1268:8
+     |
+1268 | struct SoftScale {
+     |        ^^^^^^^^^
+
+warning: methods `apply` and `apply_bordered` are never used
+    --> src/galerkin.rs:1276:8
+     |
+1275 | impl SoftScale {
+     | -------------- methods in this implementation
+1276 |     fn apply(&self, z: &[f64]) -> Vec<f64> {
+     |        ^^^^^
+...
+1302 |     fn apply_bordered(&self, z: &[f64]) -> Vec<f64> {
+     |        ^^^^^^^^^^^^^^
+
+warning: function `soft_cosine_count` is never used
+    --> src/galerkin.rs:1310:4
+     |
+1310 | fn soft_cosine_count(
+     |    ^^^^^^^^^^^^^^^^^
+
+warning: function `build_soft_scale` is never used
+    --> src/galerkin.rs:1347:4
+     |
+1347 | fn build_soft_scale<P: Pes>(
+     |    ^^^^^^^^^^^^^^^^
+
+warning: function `solve_bordered_with` is never used
+    --> src/galerkin.rs:1603:4
+     |
+1603 | fn solve_bordered_with<P: Pes>(
+     |    ^^^^^^^^^^^^^^^^^^^
+
+warning: function `bordered_negatives` is never used
+    --> src/galerkin.rs:1766:8
+     |
+1766 | pub fn bordered_negatives<P: Pes>(
+     |        ^^^^^^^^^^^^^^^^^^
+
+warning: function `certified_observed_tail` is never used
+   --> src/gamma2.rs:624:15
+    |
+624 | pub(crate) fn certified_observed_tail(values: &[f64]) -> Result<f64, SiError> {
+    |               ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `eigvals` is never used
+   --> src/linalg.rs:200:8
+    |
+200 | pub fn eigvals(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    |        ^^^^^^^
+
+warning: function `continuation_seed_beta` is never used
+   --> src/orbit.rs:534:4
+    |
+534 | fn continuation_seed_beta<P: Pes>(
+    |    ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: fields `matrix` and `width` are never read
+  --> src/shooting.rs:41:9
+   |
+40 | pub struct JacobiMonodromy {
+   |            --------------- fields in this struct
+41 |     pub matrix: Vec<f64>,
+   |         ^^^^^^
+42 |     pub width: usize,
+   |         ^^^^^
+   |
+   = note: `JacobiMonodromy` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: function `jacobi_curvature_samples` is never used
+   --> src/shooting.rs:254:8
+    |
+254 | pub fn jacobi_curvature_samples<P: Pes>(
+    |        ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `scalar_transfer` is never used
+    --> src/shooting.rs:1286:4
+     |
+1286 | fn scalar_transfer(lambda: f64, y: f64, yp: f64, h: f64) -> (f64, f64) {
+     |    ^^^^^^^^^^^^^^^
+
+warning: `spectral-instanton` (lib) generated 75 warnings
+warning: function `eq6_ring_product` is never used
+   --> src/bin/si_lineb_2018.rs:932:4
+    |
+932 | fn eq6_ring_product(eigenvalues: &[f64], replicas: usize, zero: usize) -> f64 {
+    |    ^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` on by default
+
+warning: `spectral-instanton` (bin "si_lineb_2018") generated 1 warning
+warning: unused import: `cbe_masses`
+  --> src/bin/si_h2h_host.rs:10:19
+   |
+10 |     cbe_ln_kappa, cbe_masses, cold_ln_kappa, coupled_masses, CbePes, ColdSystem, CoupledWell, Pes,
+   |                   ^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` on by default
+
+warning: `spectral-instanton` (bin "si_h2h_host") generated 1 warning (run `cargo fix --bin "si_h2h_host"` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running tests/zz_review_rows_scratch_with_hvp_split.rs (<scratch>/bead-multigrid-replay/target-scratch/release/deps/zz_review_rows_scratch_with_hvp_split-435854447737e686)
+
+running 2 tests
+test review_rows_hch4 ... hvp roundoff 17172 * eps * 1.170896e-3 = 4.464566e-15
+sector determinant level 2: 42 panels, extrapolant 2.598464219825e2, gap 2.974e0
+sector determinant level 3: 63 panels, extrapolant 2.598969473185e2, gap 5.053e-2
+sector determinant level 4: 84 panels, extrapolant 2.598974864922e2, gap 5.392e-4
+sector determinant level 5: 105 panels, extrapolant 2.598974924111e2, gap 5.919e-6
+ROW,hch4-default,150,ok,lnk=4026e6840bf8e21a,11.4502261868775,bar=3f0bc419d807773b,5.295948e-5,action=c021a487c946254a,logdet=c05637100828320f,kc=48,rungs=6,rej=0,dbl=4,tr=false,newton=24,forces=2065,hvps=21458,idx=1,orbit_hvps=10076,det_hvps=11370,saddle_hvps=12,theta=3fef31ac7a70823c,sigma=3fea5d578ea157d0,wall=1.9426
+sector determinant level 2: 64 panels, extrapolant 3.506475215122e2, gap 4.592e0
+sector determinant level 3: 96 panels, extrapolant 3.507304242746e2, gap 8.290e-2
+sector determinant level 4: 128 panels, extrapolant 3.507312217337e2, gap 7.975e-4
+sector determinant level 5: 160 panels, extrapolant 3.507312384033e2, gap 1.667e-5
+ROW,hch4-default,100,ok,lnk=403c8b3d46fe9dc4,28.5439037677404,bar=3f0e959096cff245,5.833480e-5,action=c037aec8f2fcdf74,logdet=c0606e0c0c6112b3,kc=96,rungs=7,rej=1,dbl=5,tr=false,newton=34,forces=3947,hvps=51467,idx=1,orbit_hvps=33407,det_hvps=18048,saddle_hvps=12,theta=3fec2bfdcf4a0ef9,sigma=3fe7baf37fcde123,wall=5.3164
+sector determinant level 2: 16 panels, extrapolant 1.594058750377e2, gap 1.904e0
+sector determinant level 3: 24 panels, extrapolant 1.594463824541e2, gap 4.051e-2
+sector determinant level 4: 32 panels, extrapolant 1.594469405236e2, gap 5.581e-4
+sector determinant level 5: 40 panels, extrapolant 1.594469454608e2, gap 4.937e-6
+sector determinant level 2: 42 panels, extrapolant 2.598464219825e2, gap 2.974e0
+sector determinant level 3: 63 panels, extrapolant 2.598969473185e2, gap 5.053e-2
+sector determinant level 4: 84 panels, extrapolant 2.598974864922e2, gap 5.392e-4
+sector determinant level 5: 105 panels, extrapolant 2.598974924111e2, gap 5.919e-6
+sector determinant level 2: 64 panels, extrapolant 3.506475215122e2, gap 4.592e0
+sector determinant level 3: 96 panels, extrapolant 3.507304242746e2, gap 8.290e-2
+sector determinant level 4: 128 panels, extrapolant 3.507312217337e2, gap 7.975e-4
+sector determinant level 5: 160 panels, extrapolant 3.507312384033e2, gap 1.667e-5
+ROW,hch4-ladder-indep,300,ok,lnk=40022feeee87589d,2.2734049449019,bar=3f0b8236f39fa36e,5.246859e-5,action=bfc1e5ed4efc39cb,logdet=c045be59a1537f34,kc=12,rungs=6,rej=0,dbl=2,tr=false,newton=14,forces=827,hvps=6272,idx=1,orbit_hvps=2036,det_hvps=4224,saddle_hvps=12,theta=3ff5ad2b8db1a172,sigma=3fec7cf3cb8c2ed7,wall=7.7796
+ROW,hch4-ladder-indep,150,ok,lnk=4026e6840bf8e21a,11.4502261868775,bar=3f0bc419d807773b,5.295948e-5,action=c021a487c946254a,logdet=c05637100828320f,kc=48,rungs=6,rej=0,dbl=4,tr=false,newton=24,forces=2065,hvps=21458,idx=1,orbit_hvps=10076,det_hvps=11370,saddle_hvps=12,theta=3fef31ac7a70823c,sigma=3fea5d578ea157d0,wall=7.7796
+ROW,hch4-ladder-indep,100,ok,lnk=403c8b3d46fe9dc4,28.5439037677404,bar=3f0e959096cff245,5.833480e-5,action=c037aec8f2fcdf74,logdet=c0606e0c0c6112b3,kc=96,rungs=7,rej=1,dbl=5,tr=false,newton=34,forces=3947,hvps=51467,idx=1,orbit_hvps=33407,det_hvps=18048,saddle_hvps=12,theta=3fec2bfdcf4a0ef9,sigma=3fe7baf37fcde123,wall=7.7796
+sector determinant level 2: 16 panels, extrapolant 1.594058750377e2, gap 1.904e0
+sector determinant level 3: 24 panels, extrapolant 1.594463824541e2, gap 4.051e-2
+sector determinant level 4: 32 panels, extrapolant 1.594469405236e2, gap 5.581e-4
+sector determinant level 5: 40 panels, extrapolant 1.594469454608e2, gap 4.937e-6
+sector determinant level 2: 64 panels, extrapolant 3.506475215122e2, gap 4.592e0
+sector determinant level 3: 96 panels, extrapolant 3.507304242746e2, gap 8.290e-2
+sector determinant level 4: 128 panels, extrapolant 3.507312217337e2, gap 7.975e-4
+sector determinant level 5: 160 panels, extrapolant 3.507312384033e2, gap 1.667e-5
+ROW,hch4-ladder-recycled,300,ok,lnk=40022feeee87589d,2.2734049449019,bar=3f0b8236f39fa36e,5.246859e-5,action=bfc1e5ed4efc39cb,logdet=c045be59a1537f34,kc=12,rungs=6,rej=0,dbl=2,tr=false,newton=14,forces=827,hvps=6272,idx=1,orbit_hvps=2036,det_hvps=4224,saddle_hvps=12,theta=3ff5ad2b8db1a172,sigma=3fec7cf3cb8c2ed7,wall=6.0108
+ROW,hch4-ladder-recycled,150,err,Runtime("the seeded fixed-beta corrector rejected its step"),wall=6.0108
+ROW,hch4-ladder-recycled,100,ok,lnk=403c8b3d46fe9dc4,28.5439037677404,bar=3f0e959096cff245,5.833480e-5,action=c037aec8f2fcdf74,logdet=c0606e0c0c6112b3,kc=96,rungs=7,rej=1,dbl=5,tr=false,newton=34,forces=3947,hvps=51467,idx=1,orbit_hvps=33407,det_hvps=18048,saddle_hvps=12,theta=3fec2bfdcf4a0ef9,sigma=3fe7baf37fcde123,wall=6.0108
+sector determinant level 2: 16 panels, extrapolant 1.594058750377e2, gap 1.904e0
+sector determinant level 3: 24 panels, extrapolant 1.594463824541e2, gap 4.051e-2
+sector determinant level 4: 32 panels, extrapolant 1.594469405236e2, gap 5.581e-4
+sector determinant level 5: 40 panels, extrapolant 1.594469454608e2, gap 4.937e-6
+sector determinant level 2: 42 panels, extrapolant 2.598468692119e2, gap 2.980e0
+sector determinant level 3: 63 panels, extrapolant 2.598969416581e2, gap 5.007e-2
+sector determinant level 4: 84 panels, extrapolant 2.598974870194e2, gap 5.454e-4
+sector determinant level 5: 105 panels, extrapolant 2.598974926308e2, gap 5.611e-6
+sector determinant level 2: 64 panels, extrapolant 3.506475215118e2, gap 4.592e0
+sector determinant level 3: 96 panels, extrapolant 3.507304242743e2, gap 8.290e-2
+sector determinant level 4: 128 panels, extrapolant 3.507312217333e2, gap 7.975e-4
+sector determinant level 5: 160 panels, extrapolant 3.507312384029e2, gap 1.667e-5
+ROW,hch4-ladder-tangent,300,ok,lnk=40022feeee87589d,2.2734049449019,bar=3f0b8236f39fa36e,5.246859e-5,action=bfc1e5ed4efc39cb,logdet=c045be59a1537f34,kc=12,rungs=6,rej=0,dbl=2,tr=false,newton=14,forces=827,hvps=6272,idx=1,orbit_hvps=2036,det_hvps=4224,saddle_hvps=12,theta=3ff5ad2b8db1a172,sigma=3fec7cf3cb8c2ed7,wall=7.7845
+ROW,hch4-ladder-tangent,150,ok,lnk=4026e684083a16df,11.4502260752592,bar=3f0baf76217f3641,5.280570e-5,action=c021a487c946219f,logdet=c0563710089e2653,kc=48,rungs=4,rej=1,dbl=2,tr=true,newton=19,forces=1836,hvps=21732,idx=1,orbit_hvps=10350,det_hvps=11370,saddle_hvps=12,theta=3feef6023e64ed0e,sigma=3fea32b94053bdc1,wall=7.7845
+ROW,hch4-ladder-tangent,100,ok,lnk=403c8b3d46fee5a6,28.5439037678058,bar=3f0e9590ba1368a4,5.833481e-5,action=c037aec8f2fcdf76,logdet=c0606e0c0c60f999,kc=96,rungs=1,rej=0,dbl=1,tr=false,newton=6,forces=1739,hvps=51449,idx=1,orbit_hvps=33389,det_hvps=18048,saddle_hvps=12,theta=3feb2141192f092f,sigma=3fe657c84cc37136,wall=7.7845
+sector determinant level 2: 16 panels, extrapolant 1.594058750377e2, gap 1.904e0
+sector determinant level 3: 24 panels, extrapolant 1.594463824541e2, gap 4.051e-2
+sector determinant level 4: 32 panels, extrapolant 1.594469405236e2, gap 5.581e-4
+sector determinant level 5: 40 panels, extrapolant 1.594469454608e2, gap 4.937e-6
+sector determinant level 2: 64 panels, extrapolant 3.506475215122e2, gap 4.592e0
+sector determinant level 3: 96 panels, extrapolant 3.507304242746e2, gap 8.290e-2
+sector determinant level 4: 128 panels, extrapolant 3.507312217337e2, gap 7.975e-4
+sector determinant level 5: 160 panels, extrapolant 3.507312384033e2, gap 1.667e-5
+ROW,hch4-ladder-multigrid,300,ok,lnk=40022feeee87589d,2.2734049449019,bar=3f0b8236f39fa36e,5.246859e-5,action=bfc1e5ed4efc39cb,logdet=c045be59a1537f34,kc=12,rungs=6,rej=0,dbl=2,tr=false,newton=14,forces=827,hvps=6272,idx=1,orbit_hvps=2036,det_hvps=4224,saddle_hvps=12,theta=3ff5ad2b8db1a172,sigma=3fec7cf3cb8c2ed7,wall=5.8692
+ROW,hch4-ladder-multigrid,150,err,Runtime("the seeded fixed-beta corrector rejected its step"),wall=5.8692
+ROW,hch4-ladder-multigrid,100,ok,lnk=403c8b3d46fe9dc4,28.5439037677404,bar=3f0e959096cff245,5.833480e-5,action=c037aec8f2fcdf74,logdet=c0606e0c0c6112b3,kc=96,rungs=7,rej=1,dbl=5,tr=false,newton=34,forces=3947,hvps=51467,idx=1,orbit_hvps=33407,det_hvps=18048,saddle_hvps=12,theta=3fec2bfdcf4a0ef9,sigma=3fe7baf37fcde123,wall=5.8692
+ok
+test review_rows_proton ... sector determinant level 2: 64 panels, extrapolant 6.553494475119e1, gap 1.575e0
+sector determinant level 3: 96 panels, extrapolant 6.557097072731e1, gap 3.603e-2
+sector determinant level 4: 128 panels, extrapolant 6.557147157664e1, gap 5.008e-4
+sector determinant level 5: 160 panels, extrapolant 6.557147634966e1, gap 4.773e-6
+ROW,proton-default,150,ok,lnk=409169969fec5971,1114.3970944337455,bar=3f0b7732bcb99e95,5.238651e-5,action=c0918ab6e018844e,logdet=c03a851718e5e064,kc=48,rungs=8,rej=0,dbl=4,tr=false,newton=27,forces=2122,hvps=9341,idx=1,orbit_hvps=7201,det_hvps=2138,saddle_hvps=2,theta=3ff921fb1ac60450,sigma=3fee2765b0b2b217,wall=0.0135
+sector determinant level 2: 202 panels, extrapolant 2.109003184354e2, gap 4.023e0
+sector determinant level 3: 303 panels, extrapolant 2.111405375132e2, gap 2.402e-1
+sector determinant level 4: 404 panels, extrapolant 2.112703801708e2, gap 1.298e-1
+sector determinant level 5: 505 panels, extrapolant 2.112759213404e2, gap 5.541e-3
+sector determinant level 6: 606 panels, extrapolant 2.112748646619e2, gap 1.057e-3
+sector determinant level 7: 707 panels, extrapolant 2.112748243921e2, gap 4.027e-5
+ROW,proton-default,50,ok,lnk=40b49af2cb717a95,5274.9484167980454,bar=3f1262acbf53e472,7.013492e-5,action=c0b4cf2dd5551228,logdet=c0589177f00fbf06,kc=192,rungs=8,rej=1,dbl=6,tr=false,newton=39,forces=5847,hvps=55466,idx=1,orbit_hvps=43350,det_hvps=12114,saddle_hvps=2,theta=3ff921fb5476ed9b,sigma=3fe6668d537ba6e2,wall=0.4444
+sector determinant level 2: 64 panels, extrapolant 6.553494475119e1, gap 1.575e0
+sector determinant level 3: 96 panels, extrapolant 6.557097072731e1, gap 3.603e-2
+sector determinant level 4: 128 panels, extrapolant 6.557147157664e1, gap 5.008e-4
+sector determinant level 5: 160 panels, extrapolant 6.557147634966e1, gap 4.773e-6
+sector determinant level 2: 100 panels, extrapolant 1.019604357852e2, gap 2.702e0
+sector determinant level 3: 150 panels, extrapolant 1.020241605137e2, gap 6.372e-2
+sector determinant level 4: 200 panels, extrapolant 1.020250774881e2, gap 9.170e-4
+sector determinant level 5: 250 panels, extrapolant 1.020250863230e2, gap 8.835e-6
+sector determinant level 2: 202 panels, extrapolant 2.109003184354e2, gap 4.023e0
+sector determinant level 3: 303 panels, extrapolant 2.111405375132e2, gap 2.402e-1
+sector determinant level 4: 404 panels, extrapolant 2.112703801708e2, gap 1.298e-1
+sector determinant level 5: 505 panels, extrapolant 2.112759213404e2, gap 5.541e-3
+sector determinant level 6: 606 panels, extrapolant 2.112748646619e2, gap 1.057e-3
+sector determinant level 7: 707 panels, extrapolant 2.112748243921e2, gap 4.027e-5
+sector determinant level 2: 1008 panels, extrapolant 1.140245194125e3, gap 3.208e1
+sector determinant level 3: 1512 panels, extrapolant 1.138935944763e3, gap 1.309e0
+sector determinant level 4: 2016 panels, extrapolant 1.137343210453e3, gap 1.593e0
+ROW,proton-ladder-indep,150,ok,lnk=409169969fec5971,1114.3970944337455,bar=3f0b7732bcb99e95,5.238651e-5,action=c0918ab6e018844e,logdet=c03a851718e5e064,kc=48,rungs=8,rej=0,dbl=4,tr=false,newton=27,forces=2122,hvps=9341,idx=1,orbit_hvps=7201,det_hvps=2138,saddle_hvps=2,theta=3ff921fb1ac60450,sigma=3fee2765b0b2b217,wall=4.8039
+ROW,proton-ladder-indep,100,ok,lnk=40a0cd3e6247ed68,2150.6218435742667,bar=3f0c87c944d794fe,5.441745e-5,action=c0a0f38523292617,logdet=c0462bad36b991a0,kc=96,rungs=7,rej=1,dbl=5,tr=false,newton=36,forces=3007,hvps=26193,idx=1,orbit_hvps=22781,det_hvps=3410,saddle_hvps=2,theta=3ff921fb54db477b,sigma=3feffa5c50d70b2c,wall=4.8039
+ROW,proton-ladder-indep,50,ok,lnk=40b49af2cb717a95,5274.9484167980454,bar=3f1262acbf53e472,7.013492e-5,action=c0b4cf2dd5551228,logdet=c0589177f00fbf06,kc=192,rungs=8,rej=1,dbl=6,tr=false,newton=39,forces=5847,hvps=55466,idx=1,orbit_hvps=43350,det_hvps=12114,saddle_hvps=2,theta=3ff921fb5476ed9b,sigma=3fe6668d537ba6e2,wall=4.8039
+ROW,proton-ladder-indep,20,err,Index { expected: 1, found: 0 },wall=4.8039
+ROW,proton-ladder-indep,10,err,Runtime("the sector extrapolation stopped converging at level 4: gap 1.593e0 after 1.309e0"),wall=4.8039
+sector determinant level 2: 64 panels, extrapolant 6.553494475119e1, gap 1.575e0
+sector determinant level 3: 96 panels, extrapolant 6.557097072731e1, gap 3.603e-2
+sector determinant level 4: 128 panels, extrapolant 6.557147157664e1, gap 5.008e-4
+sector determinant level 5: 160 panels, extrapolant 6.557147634966e1, gap 4.773e-6
+sector determinant level 2: 100 panels, extrapolant 1.019604357871e2, gap 2.702e0
+sector determinant level 3: 150 panels, extrapolant 1.020241605155e2, gap 6.372e-2
+sector determinant level 4: 200 panels, extrapolant 1.020250774899e2, gap 9.170e-4
+sector determinant level 5: 250 panels, extrapolant 1.020250863248e2, gap 8.835e-6
+sector determinant level 2: 202 panels, extrapolant 2.109003191944e2, gap 4.023e0
+sector determinant level 3: 303 panels, extrapolant 2.111405379855e2, gap 2.402e-1
+sector determinant level 4: 404 panels, extrapolant 2.112703804160e2, gap 1.298e-1
+sector determinant level 5: 505 panels, extrapolant 2.112759215663e2, gap 5.541e-3
+sector determinant level 6: 606 panels, extrapolant 2.112748649231e2, gap 1.057e-3
+sector determinant level 7: 707 panels, extrapolant 2.112748246465e2, gap 4.028e-5
+sector determinant level 2: 504 panels, extrapolant 5.513600319985e2, gap 1.363e1
+sector determinant level 3: 756 panels, extrapolant 5.495673726177e2, gap 1.793e0
+sector determinant level 4: 1008 panels, extrapolant 5.479490449058e2, gap 1.618e0
+sector determinant level 5: 1260 panels, extrapolant 5.466792416893e2, gap 1.270e0
+sector determinant level 6: 1512 panels, extrapolant 5.457853498066e2, gap 8.939e-1
+sector determinant level 7: 1764 panels, extrapolant 5.442065534658e2, gap 1.579e0
+sector determinant level 2: 1008 panels, extrapolant 1.140245194125e3, gap 3.208e1
+sector determinant level 3: 1512 panels, extrapolant 1.138935944763e3, gap 1.309e0
+sector determinant level 4: 2016 panels, extrapolant 1.137343210453e3, gap 1.593e0
+ROW,proton-ladder-recycled,150,ok,lnk=409169969fec5971,1114.3970944337455,bar=3f0b7732bcb99e95,5.238651e-5,action=c0918ab6e018844e,logdet=c03a851718e5e064,kc=48,rungs=8,rej=0,dbl=4,tr=false,newton=27,forces=2122,hvps=9341,idx=1,orbit_hvps=7201,det_hvps=2138,saddle_hvps=2,theta=3ff921fb1ac60450,sigma=3fee2765b0b2b217,wall=7.5963
+ROW,proton-ladder-recycled,100,ok,lnk=40a0cd3e6247e55b,2150.6218435733294,bar=3f0c87c93b57f21e,5.441745e-5,action=c0a0f38523292613,logdet=c0462bad36bb8272,kc=96,rungs=1,rej=0,dbl=0,tr=false,newton=4,forces=1449,hvps=17473,idx=1,orbit_hvps=14061,det_hvps=3410,saddle_hvps=2,theta=3ff921fb1ac60450,sigma=3fee2765b0b2b217,wall=7.5963
+ROW,proton-ladder-recycled,50,ok,lnk=40b49af2cb6f580b,5274.9484166707944,bar=3f1262e6bd45dc04,7.013830e-5,action=c0b4cf2dd5551228,logdet=c0589177f0985dd3,kc=192,rungs=1,rej=0,dbl=0,tr=false,newton=4,forces=2889,hvps=53783,idx=1,orbit_hvps=41667,det_hvps=12114,saddle_hvps=2,theta=3ff921fb1ac60450,sigma=3fee2765b0b2b217,wall=7.5963
+ROW,proton-ladder-recycled,20,err,Runtime("the sector extrapolation stopped converging at level 7: gap 1.579e0 after 8.939e-1"),wall=7.5963
+ROW,proton-ladder-recycled,10,err,Runtime("the sector extrapolation stopped converging at level 4: gap 1.593e0 after 1.309e0"),wall=7.5963
+sector determinant level 2: 64 panels, extrapolant 6.553494475119e1, gap 1.575e0
+sector determinant level 3: 96 panels, extrapolant 6.557097072731e1, gap 3.603e-2
+sector determinant level 4: 128 panels, extrapolant 6.557147157664e1, gap 5.008e-4
+sector determinant level 5: 160 panels, extrapolant 6.557147634966e1, gap 4.773e-6
+sector determinant level 2: 100 panels, extrapolant 1.019604357710e2, gap 2.702e0
+sector determinant level 3: 150 panels, extrapolant 1.020241604995e2, gap 6.372e-2
+sector determinant level 4: 200 panels, extrapolant 1.020250774738e2, gap 9.170e-4
+sector determinant level 5: 250 panels, extrapolant 1.020250863087e2, gap 8.835e-6
+sector determinant level 2: 202 panels, extrapolant 2.109003021646e2, gap 4.023e0
+sector determinant level 3: 303 panels, extrapolant 2.111405372059e2, gap 2.402e-1
+sector determinant level 4: 404 panels, extrapolant 2.112703829183e2, gap 1.298e-1
+sector determinant level 5: 505 panels, extrapolant 2.112759234545e2, gap 5.541e-3
+sector determinant level 6: 606 panels, extrapolant 2.112748667230e2, gap 1.057e-3
+sector determinant level 7: 707 panels, extrapolant 2.112748264722e2, gap 4.025e-5
+sector determinant level 2: 504 panels, extrapolant 5.513602230342e2, gap 1.363e1
+sector determinant level 3: 756 panels, extrapolant 5.495681960981e2, gap 1.792e0
+sector determinant level 4: 1008 panels, extrapolant 5.479284647758e2, gap 1.640e0
+sector determinant level 5: 1260 panels, extrapolant 5.466663428961e2, gap 1.262e0
+sector determinant level 6: 1512 panels, extrapolant 5.455269319055e2, gap 1.139e0
+sector determinant level 7: 1764 panels, extrapolant 5.447039443994e2, gap 8.230e-1
+sector determinant level 8: 2016 panels, extrapolant 5.442076332549e2, gap 4.963e-1
+sector determinant level 9: 2268 panels, extrapolant 5.437965605170e2, gap 4.111e-1
+sector determinant level 10: 2520 panels, extrapolant 5.287199628597e2, gap 1.508e1
+sector determinant level 2: 1008 panels, extrapolant 1.140245194125e3, gap 3.208e1
+sector determinant level 3: 1512 panels, extrapolant 1.138935944763e3, gap 1.309e0
+sector determinant level 4: 2016 panels, extrapolant 1.137343210453e3, gap 1.593e0
+ROW,proton-ladder-tangent,150,ok,lnk=409169969fec5971,1114.3970944337455,bar=3f0b7732bcb99e95,5.238651e-5,action=c0918ab6e018844e,logdet=c03a851718e5e064,kc=48,rungs=8,rej=0,dbl=4,tr=false,newton=27,forces=2122,hvps=9341,idx=1,orbit_hvps=7201,det_hvps=2138,saddle_hvps=2,theta=3ff921fb1ac60450,sigma=3fee2765b0b2b217,wall=4.2872
+ROW,proton-ladder-tangent,100,ok,lnk=40a0cd3e62482a51,2150.6218435813576,bar=3f0c87c93729be54,5.441745e-5,action=c0a0f38523292616,logdet=c0462bad36aa472f,kc=96,rungs=1,rej=0,dbl=1,tr=false,newton=4,forces=1449,hvps=17280,idx=1,orbit_hvps=13868,det_hvps=3410,saddle_hvps=2,theta=3ff921fb5467e91a,sigma=3fe6a1fde90c988e,wall=4.2872
+ROW,proton-ladder-tangent,50,ok,lnk=40b49af2cb609264,5274.9484157903098,bar=3f1262097e798449,7.012542e-5,action=c0b4cf2dd555121c,logdet=c0589177f46c7de8,kc=96,rungs=1,rej=0,dbl=0,tr=false,newton=3,forces=1350,hvps=45121,idx=1,orbit_hvps=33389,det_hvps=11730,saddle_hvps=2,theta=3ff921fb545d3185,sigma=3fdd042d5af464e2,wall=4.2872
+ROW,proton-ladder-tangent,20,err,Runtime("the sector extrapolation stopped converging at level 10: gap 1.508e1 after 4.111e-1"),wall=4.2872
+ROW,proton-ladder-tangent,10,err,Runtime("the sector extrapolation stopped converging at level 4: gap 1.593e0 after 1.309e0"),wall=4.2872
+sector determinant level 2: 64 panels, extrapolant 6.553494475119e1, gap 1.575e0
+sector determinant level 3: 96 panels, extrapolant 6.557097072731e1, gap 3.603e-2
+sector determinant level 4: 128 panels, extrapolant 6.557147157664e1, gap 5.008e-4
+sector determinant level 5: 160 panels, extrapolant 6.557147634966e1, gap 4.773e-6
+sector determinant level 2: 100 panels, extrapolant 1.019604357852e2, gap 2.702e0
+sector determinant level 3: 150 panels, extrapolant 1.020241605137e2, gap 6.372e-2
+sector determinant level 4: 200 panels, extrapolant 1.020250774881e2, gap 9.170e-4
+sector determinant level 5: 250 panels, extrapolant 1.020250863230e2, gap 8.835e-6
+sector determinant level 2: 202 panels, extrapolant 2.109003168073e2, gap 4.023e0
+sector determinant level 3: 303 panels, extrapolant 2.111405375937e2, gap 2.402e-1
+sector determinant level 4: 404 panels, extrapolant 2.112703802235e2, gap 1.298e-1
+sector determinant level 5: 505 panels, extrapolant 2.112759212992e2, gap 5.541e-3
+sector determinant level 6: 606 panels, extrapolant 2.112748646312e2, gap 1.057e-3
+sector determinant level 7: 707 panels, extrapolant 2.112748243485e2, gap 4.028e-5
+sector determinant level 2: 504 panels, extrapolant 5.513598262981e2, gap 1.363e1
+sector determinant level 3: 756 panels, extrapolant 5.495653325978e2, gap 1.794e0
+sector determinant level 4: 1008 panels, extrapolant 5.479412134840e2, gap 1.624e0
+sector determinant level 5: 1260 panels, extrapolant 5.466931908959e2, gap 1.248e0
+sector determinant level 6: 1512 panels, extrapolant 5.457935434067e2, gap 8.996e-1
+sector determinant level 7: 1764 panels, extrapolant 5.437823572099e2, gap 2.011e0
+sector determinant level 2: 1008 panels, extrapolant 1.140245194125e3, gap 3.208e1
+sector determinant level 3: 1512 panels, extrapolant 1.138935944763e3, gap 1.309e0
+sector determinant level 4: 2016 panels, extrapolant 1.137343210453e3, gap 1.593e0
+ROW,proton-ladder-multigrid,150,ok,lnk=409169969fec5971,1114.3970944337455,bar=3f0b7732bcb99e95,5.238651e-5,action=c0918ab6e018844e,logdet=c03a851718e5e064,kc=48,rungs=8,rej=0,dbl=4,tr=false,newton=27,forces=2122,hvps=9341,idx=1,orbit_hvps=7201,det_hvps=2138,saddle_hvps=2,theta=3ff921fb1ac60450,sigma=3fee2765b0b2b217,wall=7.4166
+ROW,proton-ladder-multigrid,100,ok,lnk=40a0cd3e6247ed77,2150.6218435742735,bar=3f0c87c9407a77d8,5.441745e-5,action=c0a0f38523292614,logdet=c0462bad36b98d51,kc=96,rungs=1,rej=0,dbl=0,tr=false,newton=6,forces=1596,hvps=25775,idx=1,orbit_hvps=22363,det_hvps=3410,saddle_hvps=2,theta=3ff921fb1ac60450,sigma=3fee2765b0b2b217,wall=7.4166
+ROW,proton-ladder-multigrid,50,ok,lnk=40b49af2cb71e946,5274.9484168238178,bar=3f12631b6c151b06,7.014136e-5,action=c0b4cf2dd555122d,logdet=c0589177eff85803,kc=192,rungs=1,rej=0,dbl=0,tr=false,newton=7,forces=2846,hvps=50316,idx=1,orbit_hvps=38200,det_hvps=12114,saddle_hvps=2,theta=3ff921fb1ac60450,sigma=3fee2765b0b2b217,wall=7.4166
+ROW,proton-ladder-multigrid,20,err,Runtime("the sector extrapolation stopped converging at level 7: gap 2.011e0 after 8.996e-1"),wall=7.4166
+ROW,proton-ladder-multigrid,10,err,Runtime("the sector extrapolation stopped converging at level 4: gap 1.593e0 after 1.309e0"),wall=7.4166
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 59.27s
+
+
+
+  J. Espinosa-Garcia and J. C. Corchado                                      
+  Unpublished results, 1999.                                                 
+                                                                             
+                                                                             
+                                                                             
+
+
+   MAX. AND ACTUAL NO. OF EXCITED SURFACES:   0       0
+   MAX. AND ACTUAL ORDER OF DERIVATIVES:      1       1
+
+  The potential routine in POTLIB assumes a
+  default labeling of the atoms.  The user has
+  made the following selection of atomic labels:
+
+               DEFAULT                         USER-SELECTED
+
+  Atom  1 is       H                                   H 
+  Atom  2 is       C                                   C 
+  Atom  3 is       H                                   H 
+  Atom  4 is       H                                   H 
+  Atom  5 is       H                                   H 
+  Atom  6 is       H                                   H 
+
+
+  Atom  1  H  is a member of Reactant #1
+  Atom  2  C  is a member of Reactant #1
+  Atom  3  H  is a member of Reactant #1
+  Atom  4  H  is a member of Reactant #1
+  Atom  5  H  is a member of Reactant #1
+  Atom  6  H  is a member of Reactant #2
+
+  The Potential Energy is Zero for the following
+  geometric arrangement:  The reactants are at
+  their equilibrium geometries, widely separated.
+
+
+  Reactant #1
+  H C H H H 
+
+  Reactant #2
+  H 
+
+  The default units are:
+     BOHR FOR DISTANCE
+     HARTREE FOR ENERGY
+
+
+  The user has chosen units :
+     BOHR                 FOR DISTANCE
+     HARTREE              FOR ENERGY
+
+
+  To reset the zero-of-energy, assign a
+  non-zero value to the variable ANUZERO.
+  The value of ANUZERO will be SUBTRACTED from
+  the energy calculated by this routine.
+
+
+
+  J. Espinosa-Garcia and J. C. Corchado                                      
+  Unpublished results, 1999.                                                 
+                                                                             
+                                                                             
+                                                                             
+
+
+   MAX. AND ACTUAL NO. OF EXCITED SURFACES:   0       0
+   MAX. AND ACTUAL ORDER OF DERIVATIVES:      1       1
+
+  The potential routine in POTLIB assumes a
+  default labeling of the atoms.  The user has
+  made the following selection of atomic labels:
+
+               DEFAULT                         USER-SELECTED
+
+  Atom  1 is       H                                   H 
+  Atom  2 is       C                                   C 
+  Atom  3 is       H                                   H 
+  Atom  4 is       H                                   H 
+  Atom  5 is       H                                   H 
+  Atom  6 is       H                                   H 
+
+
+  Atom  1  H  is a member of Reactant #1
+  Atom  2  C  is a member of Reactant #1
+  Atom  3  H  is a member of Reactant #1
+  Atom  4  H  is a member of Reactant #1
+  Atom  5  H  is a member of Reactant #1
+  Atom  6  H  is a member of Reactant #2
+
+  The Potential Energy is Zero for the following
+  geometric arrangement:  The reactants are at
+  their equilibrium geometries, widely separated.
+
+
+  Reactant #1
+  H C H H H 
+
+  Reactant #2
+  H 
+
+  The default units are:
+     BOHR FOR DISTANCE
+     HARTREE FOR ENERGY
+
+
+  The user has chosen units :
+     BOHR                 FOR DISTANCE
+     HARTREE              FOR ENERGY
+
+
+  To reset the zero-of-energy, assign a
+  non-zero value to the variable ANUZERO.
+  The value of ANUZERO will be SUBTRACTED from
+  the energy calculated by this routine.
+

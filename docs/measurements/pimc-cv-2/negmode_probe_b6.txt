@@ -1,0 +1,13 @@
+<repo>/certify/pimc_negmode_probe.py:110: RuntimeWarning: overflow encountered in exp
+  vals[j] = np.exp(-dpot_) * jac * np.exp(-0.5 * abs(lam[k]) * sj**2)
+<repo>/certify/pimc_negmode_probe.py:110: RuntimeWarning: invalid value encountered in scalar multiply
+  vals[j] = np.exp(-dpot_) * jac * np.exp(-0.5 * abs(lam[k]) * sj**2)
+b 6.0 N 64 samples 300 lam_neg -1.299613e-02 sigma 8.7719 first pole at s = 4.6718 = 0.5326 sigma
+cut(sigma)  Re mean   se        gaussian mass erf(cut/sqrt2)  max|I|
+  0.20     0.19470    0.01589     0.15852      3.1919
+  0.30     0.27409    0.01994     0.23582      4.1407
+  0.40     0.15299    0.11619     0.31084     22.8235
+  0.50  -32368776006390.14844  32016202218964.93359     0.38292  9609004885784700.0000
+  0.60         nan        nan     0.45149         nan
+  0.70         nan        nan     0.51607         nan
+  0.80         nan        nan     0.57629         nan

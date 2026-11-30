@@ -1,0 +1,4 @@
+== quarter samples :: --log2 8,5,3,2 --refine 4 --inflate-modes 4 --inflate 1.5
+kink v0 1 omega_t 10 T 17.677670 end 4.933071491 ln_k_stay -5.7123470314 ln_k_cross -12.1553551430 bar_kink 7.328e-3 (stat 5.705e-3 bead 4.002e-5 lambda 1.581e-3 quad 2.925e-6) bar_vac 9.651e-4 (stat 9.408e-4 bead 7.773e-6 lambda 1.654e-5)
+ln_k_cross_leading -12.2012093839
+cost kink forces 152130 hvps 152130 mc 3399360 total 3703620 | vacuum forces 4780 hvps 4780 mc 14503936

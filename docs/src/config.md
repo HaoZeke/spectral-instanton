@@ -1,0 +1,157 @@
+# Configuration reference
+
+One TOML file describes one system. The command line names the file and
+the command (`rate`, `orbit` or `scan`); everything else is in the file.
+The schema is defined by the `WorkflowConfig` type in
+`crates/spectral-instanton/src/workflow.rs`.
+
+Unknown keys are an error at every level. Relative paths are resolved from
+the directory of the configuration file, not from the working directory.
+
+## Top level
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `schema_version` | integer | `1` | Must be `1`. |
+| `temperatures` | array of numbers | required | Temperatures in kelvin. Must be non-empty; every value positive and finite. |
+| `strictness` | `"production"` or `"certified"` | `"production"` | `"certified"` tightens the orbit and determinant checks. |
+| `kb_convention` | `"codata2018"` or `"pre_codata"` | `"codata2018"` | Which Boltzmann constant turns a temperature into `β`. See below. |
+| `[system]` | table | required | What is being computed. |
+| `[pes]` | table | required | The potential energy surface. |
+| `[output]` | table | none | Default output format and path. |
+
+`rate` and `scan` evaluate every temperature in the list. `orbit`
+evaluates the first one only.
+
+### `kb_convention`
+
+`"codata2018"` uses `k_B = 3.1668115634556e-6` Hartree per kelvin.
+`"pre_codata"` uses `3.1668152e-6`, the constant behind the published
+proton and H + CH4 reference values. With `"pre_codata"` the orbit is
+solved at the `β` the older constant gives, and the row still reports the
+nominal temperature you wrote.
+
+## `[system]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `name` | string | required | A label copied into the report. |
+| `geometry` | path | none | The saddle-point geometry, `.con` or `.xyz`. Coordinates are in ångström. |
+| `masses_amu` | array of numbers | none | One mass per atom in daltons. Required with `.xyz`; refused with `.con`, which carries its own masses. |
+| `molecule` | boolean | `false` | `true` removes the three translations and three rotations of a free molecule. |
+
+The analytic surfaces (`eckart`, `proton`) take no geometry: `geometry` and
+`masses_amu` must be absent and `molecule` must be `false`, or the
+configuration is refused.
+
+An `.xyz` file is an atom count, a comment line, then one
+`symbol x y z` line per atom. For a `.con` file only the box lengths of
+the cell are read; the cell angles are not (see
+[limitations](limitations.md)).
+
+## `[pes]`
+
+`kind` selects the surface. The other keys depend on it.
+
+### `kind = "eckart"`
+
+A one-dimensional symmetric Eckart barrier of unit mass.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `opacity` | number | Barrier height times the crossover `β`. Must exceed `π/2`. |
+| `crossover_temperature` | number | Crossover temperature in kelvin. Must be positive. |
+
+### `kind = "proton"`
+
+A built-in two-coordinate proton-transfer model. No other keys.
+
+### `kind = "cbe"`
+
+H + CH4 on the Corchado–Bravo–Espinosa-García surface.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `library` | path | The `libcbe.so` built from the vendored Fortran. See [installation](install.md). |
+
+Needs `system.geometry` with six atoms.
+
+### `kind = "rgpot"`
+
+Any potential served by an rgpot engine shared library.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `engine` | path | The engine shared library. |
+| `config` | path | The engine's configuration message. |
+
+Needs `system.geometry`.
+
+### `kind = "gpridge"`
+
+Gaussian-process curvature over a true energy and force surface. Needs
+the crate built with `--features gpridge`; otherwise the run is refused
+with `route-unavailable`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `capi` | path | required | The gpridge C API shared library. |
+| `saddle_hessian` | path | required | The saddle-point Hessian as raw little-endian 64-bit floats. |
+| `hill_true` | boolean | `false` | Ask for true-surface curvature in the fluctuation determinant. Read [limitations](limitations.md) first. |
+| `[pes.oracle]` | table | required | The true surface: `kind = "cbe"` with `library`, or `kind = "rgpot"` with `engine` and `config`. |
+
+Needs `system.geometry`.
+
+## `[output]`
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `format` | `"json"` or `"csv"` | `"json"` | Report format. |
+| `path` | path | none | Where to write the report. `"-"` or absent means standard output. |
+
+`--format` and `--output` on the command line override this table.
+
+## Examples
+
+The symmetric Eckart barrier, as shipped in
+`crates/spectral-instanton/examples/config/eckart.toml`:
+
+```toml
+schema_version = 1
+temperatures = [150.0, 100.0]
+strictness = "certified"
+
+[system]
+name = "symmetric Eckart toy"
+molecule = false
+
+[pes]
+kind = "eckart"
+opacity = 12.0
+crossover_temperature = 300.0
+
+[output]
+format = "json"
+```
+
+H + CH4, as shipped in `examples/config/h-ch4-cbe.toml`:
+
+```toml
+schema_version = 1
+temperatures = [300.0]
+strictness = "certified"
+kb_convention = "pre_codata"
+
+[system]
+name = "H + CH4 CBE"
+geometry = "../geometries/h-ch4-cbe.xyz"
+masses_amu = [1.00794, 12.0107, 1.00794, 1.00794, 1.00794, 1.00794]
+molecule = true
+
+[pes]
+kind = "cbe"
+library = "../../../../build/libcbe.so"
+
+[output]
+format = "json"
+```
