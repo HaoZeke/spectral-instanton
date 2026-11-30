@@ -109,13 +109,15 @@ pub fn rate<P: Pes>(
     for &temperature in temperatures {
         if temperature >= t_c * (1.0 - 1.0e-9) {
             let beta = beta_from_kelvin(temperature);
-            match uniform_kappa(omega, barrier, beta) {
-                Ok((kappa, unc)) => points.push(RatePoint {
+            match uniform_kappa(omega, barrier, beta)
+                .and_then(|(kappa, unc)| publish_log(kappa.ln(), unc))
+            {
+                Ok((log_kappa, uncertainty)) => points.push(RatePoint {
                     temperature_k: temperature,
                     beta,
                     regime: "above",
-                    log_kappa: Some(kappa.ln()),
-                    uncertainty: Some(unc),
+                    log_kappa: Some(log_kappa),
+                    uncertainty: Some(uncertainty),
                     cosines: 0,
                     certified: true,
                     error: None,
@@ -182,6 +184,22 @@ pub fn rate<P: Pes>(
     Ok(points)
 }
 
+fn finite_value(value: f64, what: &str) -> Result<f64, RateError> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(GenericPesError::Numerical(format!("{what} is not finite")))
+    }
+}
+
+/// A published log rate and its uncertainty, both finite.
+fn publish_log(log_kappa: f64, uncertainty: f64) -> Result<(f64, f64), RateError> {
+    Ok((
+        finite_value(log_kappa, "the instanton log rate")?,
+        finite_value(uncertainty, "the instanton log-rate uncertainty")?,
+    ))
+}
+
 fn fail_point(temperature: f64, beta: f64, err: RateError) -> RatePoint {
     RatePoint {
         temperature_k: temperature,
@@ -224,15 +242,18 @@ fn certify<P: Pes>(
     }
     let e_s = energy_one(pes, &saddle.x)?;
     let omega = unstable_omega(&hs, &saddle.masses)?;
-    Ok((omega, e_s - reactant_energy))
+    let barrier = finite_value(e_s - reactant_energy, "the barrier")?;
+    Ok((omega, barrier))
 }
 
 fn energy_one<P: Pes>(pes: &mut P, x: &[f64]) -> Result<f64, RateError> {
     let out = pes.evaluate(x, 1, x.len(), 0);
-    out.energy
-        .first()
-        .copied()
-        .ok_or_else(|| GenericPesError::InvalidInput("the potential returned no energy".into()))
+    match out.energy.first().copied() {
+        Some(energy) => finite_value(energy, "the potential energy"),
+        None => Err(GenericPesError::InvalidInput(
+            "the potential returned no energy".into(),
+        )),
+    }
 }
 
 fn hessian_one<P: Pes>(pes: &mut P, x: &[f64]) -> Result<Vec<f64>, RateError> {
@@ -1217,6 +1238,14 @@ fn score<P: Pes>(
     let mut pot = 0.0;
     let x = gauss_jacobi_quad::direct_cosine_synthesize(&orbit.coeff, k, d, m)?;
     let out = pes.evaluate(&x, m + 1, d, 0);
+    if out.energy.len() != m + 1 {
+        return Err(GenericPesError::InvalidInput(
+            "the potential did not return an energy".into(),
+        ));
+    }
+    for energy in &out.energy {
+        finite_value(*energy, "the potential energy")?;
+    }
     for j in 0..=m {
         pot += weight[j] * (out.energy[j] - v_barrier);
     }
@@ -1241,6 +1270,7 @@ fn score<P: Pes>(
     } else {
         TAIL_TOL
     };
+    let (log_kappa, unc) = publish_log(log_kappa, unc)?;
     Ok((log_kappa, unc, orbit.certified && bound.stable))
 }
 
@@ -1311,6 +1341,81 @@ mod tests {
                 }
                 other => panic!("temperature {bad}: {other:?}"),
             }
+        }
+    }
+
+    /// Energy is the Eckart value at one geometry and NaN on a path sample.
+    struct PathNan;
+
+    impl Pes for PathNan {
+        fn evaluate(&mut self, x: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesOut {
+            let mut out = Eckart.evaluate(x, n_geom, n_dof, deriv);
+            if n_geom > 1 {
+                for value in &mut out.energy {
+                    *value = f64::NAN;
+                }
+            }
+            out
+        }
+    }
+
+    struct NanEnergy;
+
+    impl Pes for NanEnergy {
+        fn evaluate(&mut self, x: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesOut {
+            let mut out = Eckart.evaluate(x, n_geom, n_dof, deriv);
+            for value in &mut out.energy {
+                *value = f64::NAN;
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn a_non_finite_potential_is_not_a_certified_rate() {
+        let omega = 2.0_f64.sqrt();
+        let t_c = omega / (2.0 * std::f64::consts::PI * KB_HARTREE);
+        let saddle = Station {
+            x: vec![0.0],
+            masses: vec![1.0],
+        };
+        let minima = [Station {
+            x: vec![-12.0],
+            masses: vec![1.0],
+        }];
+        for (label, temperature) in [("above", t_c * 1.5), ("below", t_c * 0.5)] {
+            let err = rate(
+                &mut NanEnergy,
+                &saddle,
+                &minima,
+                &[temperature],
+                RigidFrame::Internal,
+            )
+            .expect_err(label);
+            match err {
+                GenericPesError::Numerical(message) => {
+                    assert!(message.contains("not finite"), "{label}: {message}")
+                }
+                other => panic!("{label}: {other:?}"),
+            }
+        }
+        let points = rate(
+            &mut PathNan,
+            &saddle,
+            &minima,
+            &[t_c * 0.5],
+            RigidFrame::Internal,
+        )
+        .expect("path");
+        assert_eq!(points.len(), 1);
+        let point = &points[0];
+        assert!(point.log_kappa.is_none(), "{point:?}");
+        assert!(!point.certified);
+        match &point.error {
+            Some(GenericPesError::Numerical(message)) => {
+                assert!(message.contains("not finite"), "{message}")
+            }
+            other => panic!("{other:?}"),
         }
     }
 
