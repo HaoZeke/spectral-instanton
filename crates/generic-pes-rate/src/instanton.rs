@@ -1394,7 +1394,7 @@ mod tests {
             .expect_err(label);
             match err {
                 GenericPesError::Numerical(message) => {
-                    assert!(message.contains("not finite"), "{label}: {message}")
+                    assert_eq!(message, "the potential energy is not finite", "{label}")
                 }
                 other => panic!("{label}: {other:?}"),
             }
@@ -1413,7 +1413,7 @@ mod tests {
         assert!(!point.certified);
         match &point.error {
             Some(GenericPesError::Numerical(message)) => {
-                assert!(message.contains("not finite"), "{message}")
+                assert_eq!(message, "the potential energy is not finite")
             }
             other => panic!("{other:?}"),
         }

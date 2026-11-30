@@ -43,7 +43,8 @@ pub enum FactorizationRefusal {
     MissingGradient,
     MissingThirdDerivative,
     Surface(SiError),
-    /// Richardson extrapolation needs a positive even leading error order.
+    /// Richardson extrapolation needs a positive even leading error order
+    /// that fits in `i32`.
     InvalidRichardsonOrder {
         order: u32,
     },
@@ -74,10 +75,16 @@ impl fmt::Display for FactorizationRefusal {
                 f.write_str("the surface returned no cubic directional product")
             }
             Self::Surface(error) => write!(f, "surface directional product: {error}"),
-            Self::InvalidRichardsonOrder { order } => write!(
-                f,
-                "Richardson order {order} is not a positive even leading error order"
-            ),
+            Self::InvalidRichardsonOrder { order } => {
+                if *order > i32::MAX as u32 {
+                    write!(f, "Richardson order {order} is too large")
+                } else {
+                    write!(
+                        f,
+                        "Richardson order {order} is not a positive even leading error order"
+                    )
+                }
+            }
             Self::NegativeTimeStep { scheme } => {
                 write!(
                     f,
@@ -380,7 +387,11 @@ pub fn richardson_in_beads(
             order: leading_order,
         });
     }
-    let ratio = 2.0_f64.powi(leading_order as i32);
+    let order =
+        i32::try_from(leading_order).map_err(|_| FactorizationRefusal::InvalidRichardsonOrder {
+            order: leading_order,
+        })?;
+    let ratio = 2.0_f64.powi(order);
     finite_scalar((ratio * fine - coarse) / (ratio - 1.0))
 }
 
@@ -645,6 +656,20 @@ mod tests {
                 Err(FactorizationRefusal::InvalidRichardsonOrder { order: got }) if got == order
             ));
         }
+    }
+
+    #[test]
+    fn richardson_refuses_an_order_that_does_not_fit_in_i32() {
+        let order = 2_147_483_648_u32;
+        let refusal = richardson_in_beads(1.0, 3.0, order).expect_err("oversized order");
+        assert!(matches!(
+            &refusal,
+            FactorizationRefusal::InvalidRichardsonOrder { order: got } if *got == order
+        ));
+        assert_eq!(
+            refusal.to_string(),
+            "Richardson order 2147483648 is too large"
+        );
     }
 
     #[test]

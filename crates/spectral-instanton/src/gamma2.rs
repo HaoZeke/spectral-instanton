@@ -50,13 +50,216 @@ pub fn quartic_relative_second(coupling: f64) -> f64 {
     -6299.0 / 288.0 * coupling * coupling
 }
 
+/// `2 m a² V` when that group is a positive normal `f64`.
+///
+/// The five factors split into integer significands. Those significands
+/// multiply exactly, the exponents add, and the product rounds once to
+/// nearest-even. A kept group is a positive normal, from `f64::MIN_POSITIVE`
+/// through `f64::MAX`. Overflow, a subnormal group, and a zero group are
+/// typed refusals. `+width` and `-width` share one group because the product
+/// squares the width.
+fn eckart_barrier_group(mass: f64, width: f64, height: f64) -> Result<f64, SiError> {
+    if !(mass.is_finite() && width.is_finite() && height.is_finite()) {
+        return Err(SiError::runtime("the Eckart parameter is not finite"));
+    }
+    if !(mass > 0.0 && height > 0.0 && width != 0.0) {
+        return Err(SiError::runtime("the Eckart parameter is not positive"));
+    }
+    match exact_normal_group(mass, width.abs(), height) {
+        EckartRound::Normal(group) if group.is_normal() && group > 0.0 => Ok(group),
+        EckartRound::Overflow => Err(SiError::runtime("the Eckart parameter is not finite")),
+        EckartRound::Subnormal => Err(SiError::runtime("the Eckart parameter is not normal")),
+        EckartRound::Zero => Err(SiError::runtime("the Eckart parameter is not positive")),
+        EckartRound::Normal(_) => Err(SiError::runtime("the Eckart parameter is not positive")),
+    }
+}
+
+enum EckartRound {
+    Normal(f64),
+    Overflow,
+    Subnormal,
+    Zero,
+}
+
+/// Exact integer magnitude, five little-endian limbs, enough for five 53-bit
+/// significands.
+#[derive(Clone, Copy)]
+struct EckartMagnitude {
+    limb: [u64; 5],
+}
+
+impl EckartMagnitude {
+    fn one() -> Self {
+        Self {
+            limb: [1, 0, 0, 0, 0],
+        }
+    }
+
+    fn mul_u64(&mut self, factor: u64) -> bool {
+        let mut carry = 0u128;
+        for limb in &mut self.limb {
+            let product = u128::from(*limb) * u128::from(factor) + carry;
+            *limb = product as u64;
+            carry = product >> 64;
+        }
+        carry == 0
+    }
+
+    fn highest_bit(&self) -> Option<i32> {
+        for index in (0..5).rev() {
+            if self.limb[index] != 0 {
+                return Some(index as i32 * 64 + 63 - self.limb[index].leading_zeros() as i32);
+            }
+        }
+        None
+    }
+
+    fn bit(&self, index: i32) -> bool {
+        if !(0..320).contains(&index) {
+            return false;
+        }
+        let limb = self.limb[(index / 64) as usize];
+        ((limb >> (index % 64)) & 1) == 1
+    }
+
+    fn sticky_below(&self, end: i32) -> bool {
+        if end <= 0 {
+            return false;
+        }
+        let full = (end / 64) as usize;
+        for limb in &self.limb[..full.min(5)] {
+            if *limb != 0 {
+                return true;
+            }
+        }
+        if full >= 5 {
+            return false;
+        }
+        let rem = (end % 64) as u32;
+        if rem == 0 {
+            return false;
+        }
+        self.limb[full] & ((1u64 << rem) - 1) != 0
+    }
+}
+
+fn positive_power(value: f64) -> Option<(u64, i32)> {
+    if !(value.is_finite() && value > 0.0) {
+        return None;
+    }
+    let bits = value.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    if raw_exp == 0 {
+        Some((frac, -1074))
+    } else {
+        Some(((1u64 << 52) | frac, raw_exp - 1023 - 52))
+    }
+}
+
+fn reaches_min_normal(magnitude: &EckartMagnitude, exp: i32) -> bool {
+    let shift = exp + 1075;
+    let Some(top) = magnitude.highest_bit() else {
+        return false;
+    };
+    if shift >= 0 {
+        let placed = top + shift;
+        if placed > 52 {
+            return true;
+        }
+        if placed < 52 {
+            return false;
+        }
+        (0..=52).all(|bit| magnitude.bit(bit - shift))
+    } else {
+        let start = -shift;
+        if top > start + 52 {
+            return true;
+        }
+        if top < start + 52 {
+            return false;
+        }
+        (0..=52).all(|bit| magnitude.bit(start + bit))
+    }
+}
+
+fn rounds_through_zero(magnitude: &EckartMagnitude, exp: i32) -> bool {
+    let shift = exp + 1075;
+    let Some(top) = magnitude.highest_bit() else {
+        return true;
+    };
+    if shift > 0 {
+        return false;
+    }
+    if shift == 0 {
+        return top == 0;
+    }
+    let limit = -shift;
+    top < limit || (top == limit && !magnitude.sticky_below(limit))
+}
+
+fn round_exact_group(magnitude: &EckartMagnitude, exp: i32) -> EckartRound {
+    let Some(top) = magnitude.highest_bit() else {
+        return EckartRound::Zero;
+    };
+    let mut sig = 0u64;
+    for offset in 0..53 {
+        if magnitude.bit(top - 52 + offset) {
+            sig |= 1u64 << offset;
+        }
+    }
+    let round_bit = top >= 53 && magnitude.bit(top - 53);
+    let sticky = top >= 53 && magnitude.sticky_below(top - 53);
+    if round_bit && (sticky || sig & 1 == 1) {
+        sig += 1;
+    }
+    let mut unbiased = exp + top;
+    if sig == 1 << 53 {
+        sig >>= 1;
+        unbiased += 1;
+    }
+    if unbiased > 1023 {
+        return EckartRound::Overflow;
+    }
+    if unbiased >= -1022 {
+        let frac = sig & ((1u64 << 52) - 1);
+        let biased = (unbiased + 1023) as u64;
+        return EckartRound::Normal(f64::from_bits((biased << 52) | frac));
+    }
+    if reaches_min_normal(magnitude, exp) {
+        EckartRound::Normal(f64::MIN_POSITIVE)
+    } else if rounds_through_zero(magnitude, exp) {
+        EckartRound::Zero
+    } else {
+        EckartRound::Subnormal
+    }
+}
+
+fn exact_normal_group(mass: f64, width: f64, height: f64) -> EckartRound {
+    let mut magnitude = EckartMagnitude::one();
+    let mut exp = 0i32;
+    for value in [2.0, mass, width, width, height] {
+        let Some((sig, power)) = positive_power(value) else {
+            return EckartRound::Overflow;
+        };
+        if !magnitude.mul_u64(sig) {
+            return EckartRound::Overflow;
+        }
+        exp = match exp.checked_add(power) {
+            Some(sum) => sum,
+            None => return EckartRound::Overflow,
+        };
+    }
+    round_exact_group(&magnitude, exp)
+}
+
 /// First correction to the periodic-orbit Eckart rate.
 ///
 /// With `γ = π √(2 m a² V0)` and inverse temperature
 /// `β = 2π b/ω`, Laplace expansion of the exact transmission integral gives
 /// `−½ ln(b−1) + π²/(4γ) + O(γ⁻³)`.
 pub fn eckart_penetration(mass: f64, width: f64, height: f64, b: f64) -> Result<f64, SiError> {
-    let gamma = PI * (2.0 * mass * width * width * height).sqrt();
+    let gamma = PI * eckart_barrier_group(mass, width, height)?.sqrt();
     if !strictly_positive(gamma) || !strictly_greater(b, 1.0) {
         return Err(SiError::runtime("the Eckart parameter is not positive"));
     }
@@ -402,7 +605,7 @@ pub fn eckart_quadrature_estimate_ln_kappa(
     {
         return Err(SiError::value("eckart integral"));
     }
-    let gamma = PI * (2.0 * mass * width * width * height).sqrt();
+    let gamma = PI * eckart_barrier_group(mass, width, height)?.sqrt();
     let thermal_b = beta * height / gamma;
     if !strictly_greater(thermal_b, 1.0) {
         return Err(SiError::value("eckart integral below crossover"));
@@ -505,7 +708,7 @@ fn log_cosh(z: f64) -> f64 {
 /// Subtracting the barrier action `β V0`, the exact orbit integrals are
 /// `S = −γ(b−1)²/b` and `K = 2γ(b−1)/b`.
 pub fn eckart_orbit(mass: f64, width: f64, height: f64, b: f64) -> Result<(f64, f64), SiError> {
-    let gamma = PI * (2.0 * mass * width * width * height).sqrt();
+    let gamma = PI * eckart_barrier_group(mass, width, height)?.sqrt();
     if !strictly_positive(gamma) || !strictly_greater(b, 1.0) {
         return Err(SiError::runtime(
             "the periodic instanton is below the crossover",
@@ -6734,5 +6937,435 @@ mod tests {
             refusal,
             SiError::Gamma2(Gamma2Refusal::ReactantNotMinimum { .. })
         ));
+    }
+
+    #[test]
+    fn an_exact_group_matches_the_rounded_witnesses() {
+        let witnesses = [
+            (
+                f64::from_bits(0x3a02_b745_1772_19d3),
+                f64::from_bits(0x43c5_6922_d5e3_4124),
+                f64::from_bits(0x4215_1178_ae66_2675),
+                0x43e6_10b9_4f06_8535,
+                Some(0x3dee_442d_ba84_93f3),
+            ),
+            (
+                f64::from_bits(0x7428_37ff_e561_219a),
+                f64::from_bits(0x3739_4ee8_e1af_2730),
+                f64::from_bits(0x3479_0886_28cf_bcc7),
+                0x5757_b38d_fedf_0445,
+                None,
+            ),
+            (
+                f64::from_bits(0x7f89_3eb7_18c8_8c81),
+                f64::from_bits(0x3ff9_c12e_9d50_60ad),
+                f64::from_bits(0x3ffa_dc5c_0877_de21),
+                0x7fbb_73df_75f5_e298,
+                None,
+            ),
+            (
+                f64::from_bits(0x5ccd_ddd3_572e_2b21),
+                f64::from_bits(0x2dfd_8194_5385_94ab),
+                f64::from_bits(0x4920_b44e_3efc_a43a),
+                0x422a_82b4_226c_b731,
+                None,
+            ),
+            (
+                f64::from_bits(0x1bb9_f214_e580_56c1),
+                f64::from_bits(0x62d9_4503_a323_3a20),
+                f64::from_bits(0x418e_4459_a6d5_cc3e),
+                0x633e_9b31_fd41_d6bf,
+                None,
+            ),
+            (
+                f64::from_bits(0x3ff4_30e1_c4ff_64de),
+                f64::from_bits(0x5273_ba6e_623d_8eb7),
+                f64::from_bits(0x35e6_cfcb_fd74_1069),
+                0x5b05_e1fa_74b3_25ab,
+                None,
+            ),
+            (
+                f64::from_bits(0x7fef_ffff_ffff_ffff),
+                f64::from_bits(0x0010_0000_0000_0000),
+                f64::from_bits(0x3fc0_0000_0000_0000),
+                0x0010_0000_0000_0000,
+                Some(0x5fd9_21fb_5444_2d18),
+            ),
+            (
+                1.0,
+                2.0_f64.powi(-600),
+                f64::from_bits(0x4aff_ffff_ffff_ffff),
+                0x0010_0000_0000_0000,
+                Some(0x5fd9_21fb_5444_2d18),
+            ),
+        ];
+        for (mass, width, height, group_bits, penetration_bits) in witnesses {
+            assert_rounded_group(mass, width, height, group_bits, penetration_bits);
+            assert_rounded_group(mass, -width, height, group_bits, penetration_bits);
+        }
+        let floor = 0x0010_0000_0000_0000;
+        let floor_penetration = 0x5fd9_21fb_5444_2d18;
+        let floors = [
+            (
+                1.0,
+                2.0_f64.powi(-800),
+                f64::from_bits(0x63ff_ffff_ffff_ffff),
+            ),
+            (f64::MAX, 2.0_f64.powi(-600), 2.0_f64.powi(-847)),
+            (1.0, 2.0_f64.powi(-512), 2.0 - 2.0_f64.powi(-52)),
+        ];
+        for (mass, width, height) in floors {
+            assert_rounded_group(mass, width, height, floor, Some(floor_penetration));
+        }
+    }
+
+    #[test]
+    fn a_min_normal_tie_keeps_the_public_callers() {
+        let gamma_bits = 0x2019_21fb_5444_2d18;
+        let action_bits = 0xa009_21fb_5444_2d18;
+        let ties = [
+            (
+                f64::from_bits(0x7fef_ffff_ffff_ffff),
+                f64::from_bits(0x0010_0000_0000_0000),
+                f64::from_bits(0x3fc0_0000_0000_0000),
+                "the Eckart barrier transmission vanished",
+            ),
+            (
+                1.0,
+                2.0_f64.powi(-600),
+                f64::from_bits(0x4aff_ffff_ffff_ffff),
+                "the Eckart barrier is below the reflectionless point",
+            ),
+        ];
+        for (mass, width, height, quadrature_refusal) in ties {
+            let group = eckart_barrier_group(mass, width, height).expect("group");
+            assert_eq!(group.to_bits(), f64::MIN_POSITIVE.to_bits());
+            let (action, kinetic) = eckart_orbit(mass, width, height, 2.0).expect("orbit");
+            assert_eq!(kinetic.to_bits(), gamma_bits);
+            assert_eq!(action.to_bits(), action_bits);
+            assert_eq!(kinetic.to_bits(), (PI * group.sqrt()).to_bits());
+            assert_eq!(action.to_bits(), (-0.5 * kinetic).to_bits());
+            let (neg_action, neg_kinetic) =
+                eckart_orbit(mass, -width, height, 2.0).expect("negative width");
+            assert_eq!(neg_action.to_bits(), action_bits);
+            assert_eq!(neg_kinetic.to_bits(), gamma_bits);
+            match eckart_quadrature_estimate_ln_kappa(1.0, mass, width, height, 1.0) {
+                Err(SiError::Runtime(message)) => assert_eq!(message, quadrature_refusal),
+                other => panic!("quadrature at beta 1: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn random_exponent_spread_groups_match_an_integer_oracle() {
+        let mut state = 0xC8E7_EB95_D240_EA76_u64;
+        let mut mismatches = 0u32;
+        let mut checked = 0u32;
+        let mut first = String::new();
+        let mut note = |mass: f64, width: f64, height: f64| {
+            checked += 1;
+            if let Some(detail) = group_oracle_disagreement(mass, width, height) {
+                mismatches += 1;
+                if first.is_empty() {
+                    first = detail;
+                }
+            }
+        };
+        for _ in 0..79_685 {
+            let mass = spread_positive(&mut state);
+            let mut width = spread_positive(&mut state);
+            if spread_bits(&mut state) & 1 == 1 {
+                width = -width;
+            }
+            let height = spread_positive(&mut state);
+            note(mass, width, height);
+        }
+        for _ in 0..8_192 {
+            note_near_min_normal(&mut state, &mut note);
+        }
+        for _ in 0..512 {
+            note(
+                f64::from_bits(spread_bits(&mut state)),
+                f64::from_bits(spread_bits(&mut state)),
+                f64::from_bits(spread_bits(&mut state)),
+            );
+        }
+        assert_eq!(
+            mismatches, 0,
+            "{mismatches} mismatches in {checked} samples; first {first}"
+        );
+    }
+
+    fn note_near_min_normal(state: &mut u64, note: &mut impl FnMut(f64, f64, f64)) {
+        let mass = spread_positive(state);
+        let mut width = spread_positive(state);
+        if spread_bits(state) & 1 == 1 {
+            width = -width;
+        }
+        let jitter = (spread_bits(state) % 21) as i32 - 10;
+        let height_exp = -1023 - binade(mass) - 2 * binade(width.abs()) + jitter;
+        let height = value_at_binade(spread_bits(state), height_exp);
+        note(mass, width, height);
+    }
+
+    fn binade(value: f64) -> i32 {
+        let raw = ((value.to_bits() >> 52) & 0x7ff) as i32;
+        if raw == 0 {
+            -1074
+        } else {
+            raw - 1023
+        }
+    }
+
+    fn value_at_binade(bits: u64, exp: i32) -> f64 {
+        let frac = bits & ((1u64 << 52) - 1);
+        if exp > 1023 {
+            return f64::from_bits((2046u64 << 52) | frac);
+        }
+        if exp < -1074 {
+            return f64::from_bits(1 + (frac & 0x7));
+        }
+        if exp < -1022 {
+            let shift = (exp + 1074) as u32;
+            let mut sig = frac | (1u64 << 51);
+            sig >>= 52u32.saturating_sub(shift);
+            if sig == 0 {
+                sig = 1;
+            }
+            return f64::from_bits(sig);
+        }
+        let biased = (exp + 1023) as u64;
+        f64::from_bits((biased << 52) | frac)
+    }
+
+    fn assert_rounded_group(
+        mass: f64,
+        width: f64,
+        height: f64,
+        group_bits: u64,
+        penetration_bits: Option<u64>,
+    ) {
+        let group = eckart_barrier_group(mass, width, height).expect("group");
+        assert!(group.is_normal() && group > 0.0, "{group:e}");
+        assert_eq!(group.to_bits(), group_bits);
+        assert_eq!(
+            integer_group(mass, width, height).expect("oracle"),
+            group_bits
+        );
+        let b = 2.0_f64;
+        let gamma = PI * group.sqrt();
+        let correction = -0.5 * (b - 1.0).ln() + PI * PI / (4.0 * gamma);
+        let penetration = eckart_penetration(mass, width, height, b).expect("penetration");
+        assert_eq!(penetration.to_bits(), correction.to_bits());
+        if let Some(bits) = penetration_bits {
+            assert_eq!(penetration.to_bits(), bits);
+        }
+    }
+
+    fn group_oracle_disagreement(mass: f64, width: f64, height: f64) -> Option<String> {
+        match (
+            eckart_barrier_group(mass, width, height),
+            integer_group(mass, width, height),
+        ) {
+            (Ok(group), Ok(bits))
+                if group.is_normal() && group > 0.0 && group.to_bits() == bits =>
+            {
+                None
+            }
+            (Err(SiError::Runtime(message)), Err(expected)) if message == expected => None,
+            (got, expected) => Some(format!(
+                "mass {:x} width {:x} height {:x}: {got:?} vs {expected:?}",
+                mass.to_bits(),
+                width.to_bits(),
+                height.to_bits()
+            )),
+        }
+    }
+
+    fn spread_bits(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    fn spread_positive(state: &mut u64) -> f64 {
+        let exp = (spread_bits(state) % 2401) as i32 - 1200;
+        let frac = spread_bits(state) & ((1u64 << 52) - 1);
+        if exp > 1023 {
+            return f64::from_bits((2046u64 << 52) | frac);
+        }
+        if exp < -1074 {
+            return f64::from_bits(1 + (frac & 0x7));
+        }
+        if exp < -1022 {
+            let shift = (exp + 1074) as u32;
+            let mut sig = frac | (1u64 << 51);
+            sig >>= 52u32.saturating_sub(shift);
+            if sig == 0 {
+                sig = 1;
+            }
+            return f64::from_bits(sig);
+        }
+        let biased = (exp + 1023) as u64;
+        f64::from_bits((biased << 52) | frac)
+    }
+
+    fn integer_group(mass: f64, width: f64, height: f64) -> Result<u64, &'static str> {
+        if !(mass.is_finite() && width.is_finite() && height.is_finite()) {
+            return Err("the Eckart parameter is not finite");
+        }
+        if !(mass > 0.0 && height > 0.0 && width != 0.0) {
+            return Err("the Eckart parameter is not positive");
+        }
+        let mut magnitude = vec![1u64];
+        let mut exp = 0i32;
+        for value in [2.0, mass, width.abs(), width.abs(), height] {
+            let (sig, power) = significand_power(value);
+            integer_mul(&mut magnitude, sig);
+            exp = exp.checked_add(power).expect("exponent");
+        }
+        integer_round(&magnitude, exp)
+    }
+
+    fn significand_power(value: f64) -> (u64, i32) {
+        let bits = value.to_bits();
+        let raw = ((bits >> 52) & 0x7ff) as i32;
+        let frac = bits & 0x000f_ffff_ffff_ffff;
+        if raw == 0 {
+            (frac, -1074)
+        } else {
+            ((1u64 << 52) | frac, raw - 1023 - 52)
+        }
+    }
+
+    fn integer_mul(magnitude: &mut Vec<u64>, factor: u64) {
+        let mut carry = 0u128;
+        for limb in magnitude.iter_mut() {
+            let product = u128::from(*limb) * u128::from(factor) + carry;
+            *limb = product as u64;
+            carry = product >> 64;
+        }
+        if carry != 0 {
+            magnitude.push(carry as u64);
+        }
+    }
+
+    fn integer_top(magnitude: &[u64]) -> Option<i32> {
+        for (index, limb) in magnitude.iter().enumerate().rev() {
+            if *limb != 0 {
+                return Some(index as i32 * 64 + 63 - limb.leading_zeros() as i32);
+            }
+        }
+        None
+    }
+
+    fn integer_bit(magnitude: &[u64], index: i32) -> bool {
+        if index < 0 {
+            return false;
+        }
+        let place = (index / 64) as usize;
+        if place >= magnitude.len() {
+            return false;
+        }
+        ((magnitude[place] >> (index % 64)) & 1) == 1
+    }
+
+    fn integer_sticky(magnitude: &[u64], end: i32) -> bool {
+        if end <= 0 {
+            return false;
+        }
+        let full = (end / 64) as usize;
+        if magnitude.iter().take(full).any(|limb| *limb != 0) {
+            return true;
+        }
+        if full >= magnitude.len() {
+            return false;
+        }
+        let rem = (end % 64) as u32;
+        if rem == 0 {
+            return false;
+        }
+        magnitude[full] & ((1u64 << rem) - 1) != 0
+    }
+
+    fn integer_at_least_min_normal(magnitude: &[u64], exp: i32) -> bool {
+        let shift = exp + 1075;
+        let Some(top) = integer_top(magnitude) else {
+            return false;
+        };
+        if shift >= 0 {
+            let placed = top + shift;
+            if placed > 52 {
+                return true;
+            }
+            if placed < 52 {
+                return false;
+            }
+            (0..=52).all(|bit| integer_bit(magnitude, bit - shift))
+        } else {
+            let start = -shift;
+            if top > start + 52 {
+                return true;
+            }
+            if top < start + 52 {
+                return false;
+            }
+            (0..=52).all(|bit| integer_bit(magnitude, start + bit))
+        }
+    }
+
+    fn integer_rounds_to_zero(magnitude: &[u64], exp: i32) -> bool {
+        let shift = exp + 1075;
+        let Some(top) = integer_top(magnitude) else {
+            return true;
+        };
+        if shift > 0 {
+            return false;
+        }
+        if shift == 0 {
+            return top == 0;
+        }
+        let limit = -shift;
+        top < limit || (top == limit && !integer_sticky(magnitude, limit))
+    }
+
+    fn integer_round(magnitude: &[u64], exp: i32) -> Result<u64, &'static str> {
+        let Some(top) = integer_top(magnitude) else {
+            return Err("the Eckart parameter is not positive");
+        };
+        let mut sig = 0u64;
+        for offset in 0..53 {
+            if integer_bit(magnitude, top - 52 + offset) {
+                sig |= 1u64 << offset;
+            }
+        }
+        let round_bit = top >= 53 && integer_bit(magnitude, top - 53);
+        let sticky = top >= 53 && integer_sticky(magnitude, top - 53);
+        if round_bit && (sticky || sig & 1 == 1) {
+            sig += 1;
+        }
+        let mut unbiased = exp + top;
+        if sig == 1 << 53 {
+            sig >>= 1;
+            unbiased += 1;
+        }
+        if unbiased > 1023 {
+            return Err("the Eckart parameter is not finite");
+        }
+        if unbiased >= -1022 {
+            let frac = sig & ((1u64 << 52) - 1);
+            let biased = (unbiased + 1023) as u64;
+            return Ok((biased << 52) | frac);
+        }
+        if integer_at_least_min_normal(magnitude, exp) {
+            Ok(f64::MIN_POSITIVE.to_bits())
+        } else if integer_rounds_to_zero(magnitude, exp) {
+            Err("the Eckart parameter is not positive")
+        } else {
+            Err("the Eckart parameter is not normal")
+        }
     }
 }
