@@ -60,7 +60,13 @@ pub fn eckart_penetration(mass: f64, width: f64, height: f64, b: f64) -> Result<
     if !strictly_positive(gamma) || !strictly_greater(b, 1.0) {
         return Err(SiError::runtime("the Eckart parameter is not positive"));
     }
-    Ok(-0.5 * (b - 1.0).ln() + PI * PI / (4.0 * gamma))
+    let correction = -0.5 * (b - 1.0).ln() + PI * PI / (4.0 * gamma);
+    if !correction.is_finite() {
+        return Err(SiError::runtime(
+            "the Eckart penetration correction was not finite",
+        ));
+    }
+    Ok(correction)
 }
 
 /// Two-loop coefficient of `V = ½ x² (1 − x)²`, checked by doubling.
@@ -505,8 +511,22 @@ pub fn eckart_orbit(mass: f64, width: f64, height: f64, b: f64) -> Result<(f64, 
             "the periodic instanton is below the crossover",
         ));
     }
-    let action = -gamma * (b - 1.0) * (b - 1.0) / b;
-    let kinetic = 2.0 * gamma * (b - 1.0) / b;
+    let gap = b - 1.0;
+    // The direct products are kept whenever they are finite, so a moderate
+    // `b` is unchanged. `(b-1)^2 / b = b - 2 + 1/b` and
+    // `(b-1)/b = 1 - 1/b` are the same values once `b^2` or `b * gamma`
+    // leaves the finite range.
+    let mut action = -gamma * gap * gap / b;
+    let mut kinetic = 2.0 * gamma * gap / b;
+    if !action.is_finite() {
+        action = -gamma * ((b - 2.0) + (1.0 / b));
+    }
+    if !kinetic.is_finite() {
+        kinetic = 2.0 * gamma * (1.0 - 1.0 / b);
+    }
+    if !action.is_finite() || !kinetic.is_finite() {
+        return Err(SiError::runtime("the Eckart orbit action was not finite"));
+    }
     Ok((action, kinetic))
 }
 
@@ -4453,7 +4473,13 @@ pub fn eckart_semiclassical(mass: f64, width: f64, height: f64, b: f64) -> Resul
         return Err(SiError::runtime("the Eckart orbit has no kinetic weight"));
     }
     let phase = 0.5 * (2.0 * PI * kinetic).ln();
-    Ok(phase - action)
+    let rate = phase - action;
+    if !rate.is_finite() {
+        return Err(SiError::runtime(
+            "the Eckart semiclassical rate was not finite",
+        ));
+    }
+    Ok(rate)
 }
 
 #[cfg(test)]

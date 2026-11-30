@@ -127,6 +127,9 @@ pub fn matsubara_raw(
     beta: f64,
     n_remove: usize,
 ) -> Result<(f64, f64), SiError> {
+    if !(beta.is_finite() && beta > 0.0) {
+        return Err(SiError::value("the Matsubara period is not positive"));
+    }
     let mut order: Vec<usize> = (0..eigenvalues.len()).collect();
     order.sort_by(|&i, &j| eigenvalues[i].abs().total_cmp(&eigenvalues[j].abs()));
     if n_remove > order.len() {
@@ -148,7 +151,7 @@ pub fn matsubara_raw(
         kept += 1.0;
     }
     let raw = -0.5 * log_ratio - kept * beta.ln();
-    Ok((raw, slope))
+    finite_pair(raw, slope)
 }
 
 fn oscillator_ratio(omega2: f64, beta: f64) -> Result<(f64, f64), SiError> {
@@ -189,7 +192,7 @@ fn ln_sinh_over(a: f64) -> Result<(f64, f64), SiError> {
         let u_bar = f64::EPSILON * (1.0 + u.abs());
         let du_bar = f64::EPSILON * (1.0 + du.abs());
         if term.abs() <= u_bar && dterm.abs() <= du_bar {
-            return Ok((u.ln_1p(), du / (1.0 + u)));
+            return finite_pair(u.ln_1p(), du / (1.0 + u));
         }
         let next = term * (a * a) / ((2.0 * m + 2.0) * (2.0 * m + 3.0));
         if next.abs() >= term.abs() {
@@ -203,8 +206,25 @@ fn ln_sinh_over(a: f64) -> Result<(f64, f64), SiError> {
     }
     let hidden = (-2.0 * a).exp();
     let phi = a - 2.0f64.ln() - a.ln() + (-hidden).ln_1p();
-    let dphi = a.cosh() / a.sinh() - 1.0 / a;
-    Ok((phi, dphi))
+    // `cosh/sinh` is the derivative while both are finite. Past the overflow
+    // they are `coth(a) = (1 + e^{-2a}) / (1 - e^{-2a})`, the derivative of
+    // the closed form above.
+    let sinh = a.sinh();
+    let cosh = a.cosh();
+    let dphi = if sinh.is_finite() && cosh.is_finite() {
+        cosh / sinh - 1.0 / a
+    } else {
+        (1.0 + hidden) / (1.0 - hidden) - 1.0 / a
+    };
+    finite_pair(phi, dphi)
+}
+
+fn finite_pair(phi: f64, dphi: f64) -> Result<(f64, f64), SiError> {
+    if phi.is_finite() && dphi.is_finite() {
+        Ok((phi, dphi))
+    } else {
+        Err(SiError::runtime("the Matsubara ratio was not finite"))
+    }
 }
 
 /// `ln|sin(a)/a|` and its derivative. A root of `sin` is a Matsubara node.
@@ -227,7 +247,7 @@ fn ln_sin_over(a: f64) -> Result<(f64, f64), SiError> {
                     "a negative curvature sat on a Matsubara node",
                 ));
             }
-            return Ok((base.ln(), du / base));
+            return finite_pair(base.ln(), du / base);
         }
         let next = -term * (a * a) / ((2.0 * m + 2.0) * (2.0 * m + 3.0));
         if next.abs() >= term.abs() {
@@ -251,7 +271,7 @@ fn ln_sin_over(a: f64) -> Result<(f64, f64), SiError> {
             "a negative curvature sat on a Matsubara node",
         ));
     }
-    Ok((ratio.abs().ln(), a.cos() / sine - 1.0 / a))
+    finite_pair(ratio.abs().ln(), a.cos() / sine - 1.0 / a)
 }
 
 fn bead_primed<P: Pes>(

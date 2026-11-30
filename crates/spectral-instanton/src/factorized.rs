@@ -38,6 +38,8 @@ pub enum FactorizationRefusal {
     NonPositiveMass {
         coordinate: usize,
     },
+    /// An input or a returned action, product, or trace is not finite.
+    NonFinite,
     MissingGradient,
     MissingThirdDerivative,
     Surface(SiError),
@@ -66,6 +68,7 @@ impl fmt::Display for FactorizationRefusal {
             Self::NonPositiveMass { coordinate } => {
                 write!(f, "mass at coordinate {coordinate} is not positive")
             }
+            Self::NonFinite => f.write_str("a factorized value is not finite"),
             Self::MissingGradient => f.write_str("the surface returned no gradient"),
             Self::MissingThirdDerivative => {
                 f.write_str("the surface returned no cubic directional product")
@@ -92,6 +95,22 @@ impl fmt::Display for FactorizationRefusal {
 }
 
 impl std::error::Error for FactorizationRefusal {}
+
+fn finite_scalar(value: f64) -> Result<f64, FactorizationRefusal> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(FactorizationRefusal::NonFinite)
+    }
+}
+
+fn finite_slice(values: &[f64]) -> Result<(), FactorizationRefusal> {
+    if values.iter().all(|value| value.is_finite()) {
+        Ok(())
+    } else {
+        Err(FactorizationRefusal::NonFinite)
+    }
+}
 
 /// A periodic finite-bead path. Coordinates are bead-major.
 #[derive(Clone, Debug)]
@@ -124,6 +143,7 @@ impl FactorizedRing {
                 return Err(FactorizationRefusal::NonPositiveMass { coordinate });
             }
         }
+        finite_slice(&self.positions)?;
         match self.factorization {
             Factorization::Primitive | Factorization::TakahashiImada => Ok(()),
             Factorization::SuzukiFractalFourth => Err(FactorizationRefusal::NegativeTimeStep {
@@ -185,7 +205,7 @@ impl FactorizedRing {
                 }
             }
         }
-        Ok(action)
+        finite_scalar(action)
     }
 
     /// Cartesian stationarity residual `dS/dx`.
@@ -233,6 +253,7 @@ impl FactorizedRing {
                 }
             }
         }
+        finite_slice(&residual)?;
         Ok(residual)
     }
 
@@ -317,6 +338,7 @@ impl FactorizedRing {
                 }
             }
         }
+        finite_slice(&image)?;
         Ok(image)
     }
 
@@ -340,6 +362,7 @@ impl FactorizedRing {
         for (index, value) in acted.iter().enumerate() {
             weighted[index] = value / (eps * self.masses[index % self.dof].sqrt());
         }
+        finite_slice(&weighted)?;
         Ok(weighted)
     }
 }
@@ -358,7 +381,7 @@ pub fn richardson_in_beads(
         });
     }
     let ratio = 2.0_f64.powi(leading_order as i32);
-    Ok((ratio * fine - coarse) / (ratio - 1.0))
+    finite_scalar((ratio * fine - coarse) / (ratio - 1.0))
 }
 
 /// One-dimensional harmonic trace for the selected finite-bead action.
@@ -400,7 +423,7 @@ pub fn harmonic_factorized_log_q(
         let angle = std::f64::consts::PI * mode as f64 / beads as f64;
         log_determinant += (effective + spring * angle.sin().powi(2)).ln();
     }
-    Ok(-(beads as f64) * eps.ln() - 0.5 * log_determinant)
+    finite_scalar(-(beads as f64) * eps.ln() - 0.5 * log_determinant)
 }
 
 #[cfg(test)]

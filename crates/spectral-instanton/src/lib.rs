@@ -308,3 +308,6 @@ pub use galerkin::{
     quadrature_self_check, reorthogonalize, rigid_generators, rigid_generators_enabled,
     set_rigid_generators, KrylovSolve,
 };
+
+#[cfg(test)]
+mod failopen_probe;
