@@ -23,7 +23,423 @@ use crate::error::SiError;
 use crate::pes::Pes;
 use crate::spectral::PI;
 
-pub use gauss_jacobi_quad::{ChirpGrid, ChirpMap};
+pub use gauss_jacobi_quad::MapPoint;
+
+/// How an orbit-derived amplitude profile enters the cold basis.
+///
+/// The profile is `A(phi) = 1 + a cos(2 phi)` with `|a| <= 1/2`, the
+/// amplitude-shaped construction in B. M. Goodson, D. Goswami, H. Rabitz,
+/// and W. S. Warren, J. Chem. Phys. 112, 5081 (2000), and D. Goswami,
+/// Phys. Rep. 374, 385 (2003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AmplitudeMode {
+    /// Ordinary cosine trial and test functions.
+    #[default]
+    None,
+    /// `b_0 = 1` and `b_k = A(phi) cos(k phi)` for `k > 0`.
+    Envelope,
+    /// Ordinary cosines. `A^2` scales the coefficient Gram only.
+    ///
+    /// The certified fluctuation determinant samples that cosine orbit.
+    /// The squared profile stays off the orbit and off the prefactor.
+    WeightedGram,
+}
+
+/// `A(phi) = 1 + a cos(2 phi)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmplitudeProfile {
+    mode: AmplitudeMode,
+    coefficient: f64,
+}
+
+impl AmplitudeProfile {
+    pub fn none() -> Self {
+        Self {
+            mode: AmplitudeMode::None,
+            coefficient: 0.0,
+        }
+    }
+
+    pub fn new(mode: AmplitudeMode, coefficient: f64) -> Result<Self, SiError> {
+        if !coefficient.is_finite() || coefficient.abs() > 0.5 {
+            return Err(SiError::value(
+                "the amplitude coefficient is outside [-1/2, 1/2]",
+            ));
+        }
+        if mode == AmplitudeMode::None {
+            return Ok(Self::none());
+        }
+        Ok(Self { mode, coefficient })
+    }
+
+    pub fn mode(self) -> AmplitudeMode {
+        self.mode
+    }
+
+    pub fn coefficient(self) -> f64 {
+        self.coefficient
+    }
+
+    fn value(self, phi: f64) -> f64 {
+        1.0 + self.coefficient * (2.0 * phi).cos()
+    }
+
+    fn measure(self, phi: f64) -> f64 {
+        if self.mode == AmplitudeMode::WeightedGram {
+            let value = self.value(phi);
+            value * value
+        } else {
+            1.0
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MapKind {
+    Identity,
+    Analytic(gauss_jacobi_quad::ChirpMap),
+}
+
+/// Physical-time identity or an analytic arcsinh chirp.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChirpMap {
+    /// Kink centre in `(0, pi)`.
+    pub theta_star: f64,
+    /// Kink half-width in `u = cos theta`. An identity map stores `1`.
+    pub sigma: f64,
+    kind: MapKind,
+    amplitude: AmplitudeProfile,
+}
+
+impl ChirpMap {
+    /// Analytic map. A call with no amplitude argument stores [`AmplitudeMode::None`].
+    pub fn new(theta_star: f64, sigma: f64) -> Result<Self, SiError> {
+        Ok(Self {
+            theta_star,
+            sigma,
+            kind: MapKind::Analytic(gauss_jacobi_quad::ChirpMap::new(theta_star, sigma)?),
+            amplitude: AmplitudeProfile::none(),
+        })
+    }
+
+    /// Identity in `phi = theta`. The stored centre is the kinetic centre, not a
+    /// stand-in of `pi/2` after the orbit has moved.
+    pub fn plain(theta_star: f64) -> Result<Self, SiError> {
+        if !(theta_star > 0.0 && theta_star < PI && theta_star.is_finite()) {
+            return Err(SiError::value("the plain chirp centre is outside (0, pi)"));
+        }
+        Ok(Self {
+            theta_star,
+            sigma: 1.0,
+            kind: MapKind::Identity,
+            amplitude: AmplitudeProfile::none(),
+        })
+    }
+
+    pub fn from_parts(
+        plain: bool,
+        theta_star: f64,
+        sigma: f64,
+        mode: AmplitudeMode,
+        coefficient: f64,
+    ) -> Result<Self, SiError> {
+        let map = if plain {
+            Self::plain(theta_star)?
+        } else {
+            Self::new(theta_star, sigma)?
+        };
+        map.with_amplitude(mode, coefficient)
+    }
+
+    pub fn is_plain(self) -> bool {
+        matches!(self.kind, MapKind::Identity)
+    }
+
+    pub fn amplitude_mode(self) -> AmplitudeMode {
+        self.amplitude.mode()
+    }
+
+    pub fn amplitude_coefficient(self) -> f64 {
+        self.amplitude.coefficient()
+    }
+
+    /// `A(phi)` in envelope mode, and `1` for every other mode.
+    pub fn profile(self, phi: f64) -> f64 {
+        if self.amplitude.mode() == AmplitudeMode::Envelope {
+            self.amplitude.value(phi)
+        } else {
+            1.0
+        }
+    }
+
+    /// Basis value or `phi` derivative shared by the action, the Gram, the
+    /// Morse block, and the prefactor.
+    ///
+    /// Envelope mode uses `A(phi) cos(k phi)` for `k > 0`. Every other mode
+    /// uses the ordinary cosine, so a zero amplitude matches the unmodulated
+    /// basis.
+    pub fn basis(self, k: usize, phi: f64, order: u32) -> f64 {
+        if k == 0 {
+            return if order == 0 { 1.0 } else { 0.0 };
+        }
+        let wave = k as f64;
+        let angle = wave * phi;
+        let cosine = angle.cos();
+        let sine = angle.sin();
+        if self.amplitude.mode() != AmplitudeMode::Envelope {
+            return match order {
+                0 => cosine,
+                1 => -wave * sine,
+                _ => -wave * wave * cosine,
+            };
+        }
+        let amplitude = self.amplitude.value(phi);
+        let twice = 2.0 * phi;
+        let slope = -2.0 * self.amplitude.coefficient() * twice.sin();
+        let curvature = -4.0 * self.amplitude.coefficient() * twice.cos();
+        match order {
+            0 => amplitude * cosine,
+            1 => slope * cosine - amplitude * wave * sine,
+            _ => curvature * cosine - 2.0 * slope * wave * sine - amplitude * wave * wave * cosine,
+        }
+    }
+
+    pub fn with_amplitude(
+        mut self,
+        mode: AmplitudeMode,
+        coefficient: f64,
+    ) -> Result<Self, SiError> {
+        self.amplitude = AmplitudeProfile::new(mode, coefficient)?;
+        Ok(self)
+    }
+
+    pub fn with_width(self, sigma: f64) -> Result<Self, SiError> {
+        if self.is_plain() {
+            return Ok(self);
+        }
+        let mut map = Self::new(self.theta_star, sigma)?;
+        map.amplitude = self.amplitude;
+        Ok(map)
+    }
+
+    pub fn with_centre(self, theta_star: f64) -> Result<Self, SiError> {
+        let mut map = if self.is_plain() {
+            Self::plain(theta_star)?
+        } else {
+            Self::new(theta_star, self.sigma)?
+        };
+        map.amplitude = self.amplitude;
+        Ok(map)
+    }
+
+    pub fn span(self) -> f64 {
+        match self.kind {
+            MapKind::Identity => 0.0,
+            MapKind::Analytic(map) => map.span(),
+        }
+    }
+
+    pub fn inverse(&self, phi: f64) -> Result<MapPoint, SiError> {
+        match self.kind {
+            MapKind::Identity => {
+                if !(phi.is_finite() && (0.0..=PI).contains(&phi)) {
+                    return Err(SiError::value("the map coordinate is outside [0, pi]"));
+                }
+                Ok(MapPoint {
+                    theta: phi,
+                    g: 1.0,
+                    g_phi: 0.0,
+                })
+            }
+            MapKind::Analytic(map) => Ok(map.inverse(phi)?),
+        }
+    }
+
+    pub fn forward(&self, theta: f64) -> Result<f64, SiError> {
+        match self.kind {
+            MapKind::Identity => {
+                let endpoint_roundoff = 2.0 * f64::EPSILON * PI;
+                let theta = if (-endpoint_roundoff..0.0).contains(&theta) {
+                    0.0
+                } else if (PI..=PI + endpoint_roundoff).contains(&theta) {
+                    PI
+                } else {
+                    theta
+                };
+                if !(theta.is_finite() && (0.0..=PI).contains(&theta)) {
+                    return Err(SiError::value("the map coordinate is outside [0, pi]"));
+                }
+                Ok(theta)
+            }
+            MapKind::Analytic(map) => Ok(map.forward(theta)?),
+        }
+    }
+}
+
+/// Uniform phase nodes with physical times and map rates.
+#[derive(Debug, Clone)]
+pub struct ChirpGrid {
+    pub m: usize,
+    pub beta: f64,
+    pub map: ChirpMap,
+    pub phi: Vec<f64>,
+    pub tau: Vec<f64>,
+    pub rate: Vec<f64>,
+    pub weights: Vec<f64>,
+}
+
+impl ChirpGrid {
+    pub fn new(map: ChirpMap, beta: f64, m: usize) -> Result<Self, SiError> {
+        match map.kind {
+            MapKind::Analytic(analytic) => {
+                let grid = gauss_jacobi_quad::ChirpGrid::new(analytic, beta, m)?;
+                Ok(Self {
+                    m: grid.m,
+                    beta: grid.beta,
+                    map,
+                    phi: grid.phi,
+                    tau: grid.tau,
+                    rate: grid.rate,
+                    weights: grid.weights,
+                })
+            }
+            MapKind::Identity => identity_grid(map, beta, m),
+        }
+    }
+
+    /// Identity grid on `m` panels of period `beta`.
+    pub fn identity(m: usize, beta: f64) -> Result<Self, SiError> {
+        Self::new(ChirpMap::plain(0.5 * PI)?, beta, m)
+    }
+
+    pub fn nodes(&self) -> usize {
+        self.m + 1
+    }
+}
+
+fn identity_grid(map: ChirpMap, beta: f64, m: usize) -> Result<ChirpGrid, SiError> {
+    if !(beta > 0.0 && beta.is_finite()) {
+        return Err(SiError::value(
+            "the chirp period must be positive and finite",
+        ));
+    }
+    if m < 2 {
+        return Err(SiError::value("the chirp grid needs two panels"));
+    }
+    // Indices above 2^53 collide in f64, so `phi = pi * t / m` repeats.
+    // The analytic arm returns SizeOverflow before allocation. This arm matches.
+    if m as u128 > (1_u128 << f64::MANTISSA_DIGITS) {
+        return Err(gauss_jacobi_quad::SpectralError::SizeOverflow { name: "chirp grid" }.into());
+    }
+    let nodes = m
+        .checked_add(1)
+        .ok_or(gauss_jacobi_quad::SpectralError::SizeOverflow { name: "chirp grid" })?;
+    let rate_value = 2.0 * PI / beta;
+    let mut weights = reserve_grid(nodes)?;
+    weights.resize(nodes, PI / m as f64);
+    weights[0] *= 0.5;
+    weights[m] *= 0.5;
+    let mut phi = reserve_grid(nodes)?;
+    let mut tau = reserve_grid(nodes)?;
+    for t in 0..=m {
+        let point = PI * t as f64 / m as f64;
+        phi.push(point);
+        tau.push(point / rate_value);
+    }
+    let mut rate = reserve_grid(nodes)?;
+    rate.resize(nodes, rate_value);
+    Ok(ChirpGrid {
+        m,
+        beta,
+        map,
+        phi,
+        tau,
+        rate,
+        weights,
+    })
+}
+
+/// Node buffer for [`identity_grid`].
+///
+/// `try_reserve_exact` returns [`gauss_jacobi_quad::SpectralError::Allocation`]
+/// when the buffer exceeds the process, including `m = 1 << 40`.
+fn reserve_grid(nodes: usize) -> Result<Vec<f64>, SiError> {
+    let mut output = Vec::new();
+    output.try_reserve_exact(nodes).map_err(|_| {
+        SiError::from(gauss_jacobi_quad::SpectralError::Allocation {
+            name: "chirp grid",
+            size: nodes,
+        })
+    })?;
+    Ok(output)
+}
+
+/// A basis value or a `phi` derivative. This is [`ChirpMap::basis`].
+/// Order 0 of mode 0 is the constant 1. For `k > 0`, envelope mode is the
+/// product rule on `A(phi) cos(k phi)`, and every other mode is the ordinary cosine.
+pub fn basis_value(grid: &ChirpGrid, k: usize, phi: f64, order: u32) -> f64 {
+    grid.map.basis(k, phi, order)
+}
+
+/// Node samples of [`ChirpMap::basis`]. A plain cosine mode keeps the DCT.
+pub(crate) fn grid_series(
+    coeff: &[f64],
+    k_count: usize,
+    d: usize,
+    grid: &ChirpGrid,
+    order: u32,
+) -> Result<Vec<f64>, SiError> {
+    on_grid(coeff, k_count, d, grid, order)
+}
+
+fn synthesize_direct(
+    coeff: &[f64],
+    k_count: usize,
+    d: usize,
+    grid: &ChirpGrid,
+    order: u32,
+) -> Result<Vec<f64>, SiError> {
+    if d == 0 || coeff.len() != k_count.saturating_mul(d) {
+        return Err(SiError::value(
+            "amplitude coefficient count differs from the basis dimensions",
+        ));
+    }
+    let mut out = vec![0.0; grid.nodes().saturating_mul(d)];
+    for t in 0..grid.nodes() {
+        for k in 0..k_count {
+            let basis = basis_value(grid, k, grid.phi[t], order);
+            for a in 0..d {
+                out[t * d + a] += coeff[k * d + a] * basis;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn on_grid(
+    coeff: &[f64],
+    k_count: usize,
+    d: usize,
+    grid: &ChirpGrid,
+    order: u32,
+) -> Result<Vec<f64>, SiError> {
+    if grid.map.amplitude.mode() != AmplitudeMode::Envelope {
+        return match order {
+            0 => dct::cc_synthesize(coeff, k_count, d, grid.m),
+            1 => phi_derivative(coeff, k_count, d, grid.m),
+            _ => {
+                let mut curvature = vec![0.0; k_count * d];
+                for k in 1..k_count {
+                    for a in 0..d {
+                        curvature[k * d + a] = -((k * k) as f64) * coeff[k * d + a];
+                    }
+                }
+                dct::cc_synthesize(&curvature, k_count, d, grid.m)
+            }
+        };
+    }
+    synthesize_direct(coeff, k_count, d, grid, order)
+}
 
 /// `x_φ` at the nodes.
 pub fn phi_derivative(
@@ -49,7 +465,20 @@ pub fn kinetic_gradient(
     grid: &ChirpGrid,
 ) -> Result<Vec<f64>, SiError> {
     let d = masses.len();
-    let xphi = phi_derivative(coeff, k_count, d, grid.m)?;
+    let xphi = on_grid(coeff, k_count, d, grid, 1)?;
+    if grid.map.amplitude.mode() == AmplitudeMode::Envelope {
+        let mut out = vec![0.0; k_count * d];
+        for t in 0..grid.nodes() {
+            let weight = 2.0 * grid.weights[t] * grid.rate[t];
+            for k in 0..k_count {
+                let derivative = basis_value(grid, k, grid.phi[t], 1);
+                for a in 0..d {
+                    out[k * d + a] += weight * masses[a] * derivative * xphi[t * d + a];
+                }
+            }
+        }
+        return Ok(out);
+    }
     let mut samples = vec![0.0; grid.nodes() * d];
     for t in 0..grid.nodes() {
         for a in 0..d {
@@ -72,6 +501,19 @@ fn potential_projection(
     d: usize,
     grid: &ChirpGrid,
 ) -> Result<Vec<f64>, SiError> {
+    if grid.map.amplitude.mode() == AmplitudeMode::Envelope {
+        let mut out = vec![0.0; k_count * d];
+        for t in 0..grid.nodes() {
+            let weight = 2.0 * grid.weights[t] / grid.rate[t];
+            for k in 0..k_count {
+                let basis = basis_value(grid, k, grid.phi[t], 0);
+                for a in 0..d {
+                    out[k * d + a] += weight * basis * samples[t * d + a];
+                }
+            }
+        }
+        return Ok(out);
+    }
     let mut scaled = samples.to_vec();
     for t in 0..grid.nodes() {
         for a in 0..d {
@@ -94,6 +536,8 @@ pub struct ChirpEval {
     pub path: Vec<f64>,
     /// `∇V` at every node of `path`, `nodes × d`.
     pub gradient: Vec<f64>,
+    /// Absolute error of reporting `action`, from the one chirp boundary.
+    pub action_width: f64,
 }
 
 /// `S = 2 Σ_t w_t [½ m φ̇ x_φ² + (V − V‡)/φ̇]` and `R = ∂S/∂c`.
@@ -111,7 +555,7 @@ pub fn evaluate<P: Pes>(
 ) -> Result<ChirpEval, SiError> {
     let d = masses.len();
     let nodes = grid.nodes();
-    let path = dct::cc_synthesize(coeff, k_count, d, grid.m)?;
+    let path = on_grid(coeff, k_count, d, grid, 0)?;
     let got = pes.evaluate(&path, nodes, d, 1);
     counter.add(nodes, 1);
     let gradient = got
@@ -124,21 +568,27 @@ pub fn evaluate<P: Pes>(
     }
     let pot = potential_projection(&gradient, k_count, d, grid)?;
     let kin = kinetic_gradient(coeff, k_count, masses, grid)?;
-    let xphi = phi_derivative(coeff, k_count, d, grid.m)?;
+    let xphi = on_grid(coeff, k_count, d, grid, 1)?;
     let mut action = 0.0;
     let mut b_int = 0.0;
+    let mut priced = crate::bound::ActionBound::new();
     for t in 0..nodes {
         let mut density = 0.0;
+        let mut wide_density = crate::bound::Density::zero();
         for a in 0..d {
-            density += masses[a] * xphi[t * d + a] * xphi[t * d + a];
+            let sample = xphi[t * d + a];
+            density += masses[a] * sample * sample;
+            let _ = wide_density.include(masses[a], sample);
         }
         let w = 2.0 * grid.weights[t];
         b_int += w * density * grid.rate[t];
         action += w * (0.5 * density * grid.rate[t] + (got.energy[t] - e_ts) / grid.rate[t]);
+        let _ = priced.include_node(&wide_density, got.energy[t], e_ts, w, grid.rate[t]);
     }
-    if !action.is_finite() {
+    if !action.is_finite() || !b_int.is_finite() {
         return Err(SiError::runtime("the chirped action is not finite"));
     }
+    let action_width = priced.error(action)?;
     let mut residual = pot.clone();
     let mut residual_log_beta = pot;
     for i in 0..residual.len() {
@@ -152,6 +602,7 @@ pub fn evaluate<P: Pes>(
         b_int,
         path,
         gradient,
+        action_width,
     })
 }
 
@@ -167,7 +618,7 @@ pub fn jacobian_matvec<P: Pes>(
 ) -> Result<Vec<f64>, SiError> {
     let d = masses.len();
     let nodes = grid.nodes();
-    let dx = dct::cc_synthesize(v, k_count, d, grid.m)?;
+    let dx = on_grid(v, k_count, d, grid, 0)?;
     let mut hv = vec![0.0; nodes * d];
     for t in 0..nodes {
         let product = pes.product(&path[t * d..(t + 1) * d], &dx[t * d..(t + 1) * d])?;
@@ -198,7 +649,7 @@ where
 {
     let d = masses.len();
     let nodes = grid.nodes();
-    let dx = dct::cc_synthesize(v, k_count, d, grid.m)?;
+    let dx = on_grid(v, k_count, d, grid, 0)?;
     let mut hv = vec![0.0; nodes * d];
     for t in 0..nodes {
         let image = product(t, &dx[t * d..(t + 1) * d])?;
@@ -215,29 +666,49 @@ where
     Ok(out)
 }
 
-/// Kinetic and potential Gram matrices of the basis, `K × K` row-major:
-/// `K_kl = 2 Σ w kl sin kφ sin lφ φ̇` and `M_kl = 2 Σ w cos kφ cos lφ / φ̇`.
+/// Kinetic and potential Gram matrices of the basis, `K` by `K`, row-major.
 ///
-/// `K ⊗ I + M ⊗ W` is the Jacobian for a constant mass-weighted curvature
-/// `W`; these are integrals of the basis only, not of the surface.
-pub fn gram_matrices(k_count: usize, grid: &ChirpGrid) -> (Vec<f64>, Vec<f64>) {
-    let mut kin = vec![0.0; k_count * k_count];
-    let mut pot = vec![0.0; k_count * k_count];
+/// None mode sums `k sin(k phi)` in the kinetic block and `cos(k phi)` in the
+/// potential block. Envelope mode sums
+/// [`basis_value`]. WeightedGram sums those cosine values and multiplies
+/// the integrand by `A^2`.
+///
+/// `K` tensor `I` plus `M` tensor `W` is the Jacobian for a constant
+/// mass-weighted curvature `W`. The integrals cover the basis alone.
+pub fn gram_matrices(k_count: usize, grid: &ChirpGrid) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    crate::bound::admit_basis(k_count)?;
+    let n = k_count
+        .checked_mul(k_count)
+        .ok_or_else(|| SiError::value("the Gram dimension overflowed"))?;
+    let mut kin = vec![0.0; n];
+    let mut pot = vec![0.0; n];
     for t in 0..grid.nodes() {
         let w = 2.0 * grid.weights[t];
         let p = grid.phi[t];
+        let measure = grid.map.amplitude.measure(p);
         for k in 0..k_count {
-            let sk = k as f64 * (k as f64 * p).sin();
-            let ck = (k as f64 * p).cos();
+            let (sk, ck) = if grid.map.amplitude.mode() == AmplitudeMode::None {
+                (k as f64 * (k as f64 * p).sin(), (k as f64 * p).cos())
+            } else {
+                (-basis_value(grid, k, p, 1), basis_value(grid, k, p, 0))
+            };
             for l in 0..k_count {
-                let sl = l as f64 * (l as f64 * p).sin();
-                let cl = (l as f64 * p).cos();
-                kin[k * k_count + l] += w * sk * sl * grid.rate[t];
-                pot[k * k_count + l] += w * ck * cl / grid.rate[t];
+                let (sl, cl) = if grid.map.amplitude.mode() == AmplitudeMode::None {
+                    (l as f64 * (l as f64 * p).sin(), (l as f64 * p).cos())
+                } else {
+                    (-basis_value(grid, l, p, 1), basis_value(grid, l, p, 0))
+                };
+                if grid.map.amplitude.mode() == AmplitudeMode::None {
+                    kin[k * k_count + l] += w * sk * sl * grid.rate[t];
+                    pot[k * k_count + l] += w * ck * cl / grid.rate[t];
+                } else {
+                    kin[k * k_count + l] += w * measure * sk * sl * grid.rate[t];
+                    pot[k * k_count + l] += w * measure * ck * cl / grid.rate[t];
+                }
             }
         }
     }
-    (kin, pot)
+    Ok((kin, pot))
 }
 
 /// `(∫ρ τ dτ / ∫ρ dτ, (∫ρ dτ)² / ∫ρ² dτ)` for the kinetic density
@@ -250,7 +721,7 @@ pub fn kink_moments(
     grid: &ChirpGrid,
 ) -> Result<(f64, f64), SiError> {
     let d = masses.len();
-    let xphi = phi_derivative(coeff, k_count, d, grid.m)?;
+    let xphi = on_grid(coeff, k_count, d, grid, 1)?;
     let mut zeroth = 0.0;
     let mut first = 0.0;
     let mut second = 0.0;
@@ -286,8 +757,13 @@ pub fn fitted_map(
     let (centre, width) = kink_moments(coeff, k_count, masses, grid)?;
     let omega = 2.0 * PI / grid.beta;
     let theta_star = omega * centre;
+    if grid.map.is_plain() {
+        return grid.map.with_centre(theta_star);
+    }
     let sigma = theta_star.sin() * (omega * width).sin();
-    Ok(ChirpMap::new(theta_star, sigma)?)
+    let mut fitted = ChirpMap::new(theta_star, sigma)?;
+    fitted.amplitude = grid.map.amplitude;
+    Ok(fitted)
 }
 
 /// Refit the kink centre by its kinetic moments, then choose the width whose
@@ -303,12 +779,16 @@ pub fn decay_fitted_map(
     grid: &ChirpGrid,
 ) -> Result<ChirpMap, SiError> {
     let moment = fitted_map(coeff, k_count, masses, grid)?;
+    if moment.is_plain() {
+        return Ok(moment);
+    }
     let moment_grid = ChirpGrid::new(moment, grid.beta, grid.m)?;
     let moment_coeff = reproject(coeff, k_count, masses.len(), &grid.map, &moment_grid)?;
     let mut best_score = cosine_tail_objective(&moment_coeff, k_count, masses)?;
     let mut best = moment;
     for factor in [0.5, 0.75, 1.5, 2.0] {
-        let candidate = ChirpMap::new(moment.theta_star, factor * moment.sigma)?;
+        let mut candidate = ChirpMap::new(moment.theta_star, factor * moment.sigma)?;
+        candidate.amplitude = moment.amplitude;
         let candidate_grid = ChirpGrid::new(candidate, grid.beta, grid.m)?;
         let projected = reproject(coeff, k_count, masses.len(), &grid.map, &candidate_grid)?;
         let score = cosine_tail_objective(&projected, k_count, masses)?;
@@ -372,8 +852,88 @@ pub fn reproject(
             from.forward(point.theta)
         })
         .collect::<Result<_, _>>()?;
-    let samples = crate::spectral::cosine_at(coeff, k_count, d, &old_phi);
-    cosine_coefficients(&samples, k_count, d, to.m)
+    let samples = series_at(coeff, k_count, d, *from, &old_phi);
+    coefficients_on_grid(&samples, k_count, d, to)
+}
+
+/// Pointwise values of [`ChirpMap::basis`] on `phi`.
+fn series_at(coeff: &[f64], k_count: usize, d: usize, map: ChirpMap, phi: &[f64]) -> Vec<f64> {
+    let n = phi.len();
+    let mut samples = vec![0.0; n.saturating_mul(d)];
+    for t in 0..n {
+        for k in 0..k_count {
+            let value = map.basis(k, phi[t], 0);
+            for coordinate in 0..d {
+                samples[t * d + coordinate] += value * coeff[k * d + coordinate];
+            }
+        }
+    }
+    samples
+}
+
+/// Coefficients of `samples` in the grid's basis.
+///
+/// Mode 0 is unmodulated. Envelope mode recovers that constant as the ratio
+/// of the constant cosine coefficient of `samples / A(phi)` to the constant
+/// cosine coefficient of `1 / A(phi)`. Higher modes are the cosine
+/// coefficients of `(sample - constant) / A(phi)`. Every other mode keeps
+/// the cosine coefficients.
+pub(crate) fn coefficients_on_grid(
+    samples: &[f64],
+    k_count: usize,
+    d: usize,
+    grid: &ChirpGrid,
+) -> Result<Vec<f64>, SiError> {
+    if grid.map.amplitude_mode() != AmplitudeMode::Envelope {
+        return cosine_coefficients(samples, k_count, d, grid.m);
+    }
+    let nodes = grid.nodes();
+    if d == 0 || k_count == 0 || samples.len() != nodes.saturating_mul(d) {
+        return Err(SiError::value(
+            "the envelope projection length differs from the chirp grid",
+        ));
+    }
+    let mut over = vec![0.0; samples.len()];
+    let mut inverse = vec![0.0; samples.len()];
+    for t in 0..nodes {
+        let scale = grid.map.profile(grid.phi[t]);
+        if !(scale.is_finite() && scale != 0.0) {
+            return Err(SiError::value(
+                "the envelope profile is zero or non-finite on the chirp grid",
+            ));
+        }
+        let recip = scale.recip();
+        for coordinate in 0..d {
+            let index = t * d + coordinate;
+            over[index] = samples[index] * recip;
+            inverse[index] = recip;
+        }
+    }
+    let over_coeff = cosine_coefficients(&over, 1, d, grid.m)?;
+    let inverse_coeff = cosine_coefficients(&inverse, 1, d, grid.m)?;
+    let mut constant = vec![0.0; d];
+    for coordinate in 0..d {
+        let denom = inverse_coeff[coordinate];
+        if !(denom.is_finite() && denom != 0.0) {
+            return Err(SiError::value(
+                "the envelope profile has no finite constant cosine coefficient",
+            ));
+        }
+        constant[coordinate] = over_coeff[coordinate] / denom;
+    }
+    let mut shifted = vec![0.0; samples.len()];
+    for t in 0..nodes {
+        let scale = grid.map.profile(grid.phi[t]);
+        for coordinate in 0..d {
+            let index = t * d + coordinate;
+            shifted[index] = (samples[index] - constant[coordinate]) / scale;
+        }
+    }
+    let mut coeff = cosine_coefficients(&shifted, k_count, d, grid.m)?;
+    for coordinate in 0..d {
+        coeff[coordinate] = constant[coordinate];
+    }
+    Ok(coeff)
 }
 
 /// Cosine coefficients from node samples: `c_0 = (1/π)∫x dφ`,
@@ -613,9 +1173,15 @@ pub fn pole_width(
         let Some(sigma) = trusted_sigma(&trusted, u_star, moment.theta_star) else {
             continue;
         };
-        let candidate = ChirpMap::new(moment.theta_star, sigma).map_err(|_| {
+        if moment.is_plain() {
+            return Err(SiError::value(
+                "the orbit coordinate has no refinement-checked pole width",
+            ));
+        }
+        let mut candidate = ChirpMap::new(moment.theta_star, sigma).map_err(|_| {
             SiError::value("the orbit coordinate has no refinement-checked pole width")
         })?;
+        candidate.amplitude = moment.amplitude;
         let replace = best
             .as_ref()
             .is_none_or(|kept| candidate.sigma < kept.map.sigma);
@@ -738,7 +1304,7 @@ fn sample_on_chebyshev(
         nodes.push(u);
         phase.push(phi);
     }
-    let samples = crate::spectral::cosine_at(series.coeff, series.k_count, series.d, &phase);
+    let samples = series_at(series.coeff, series.k_count, series.d, *series.map, &phase);
     Ok((nodes, samples))
 }
 
@@ -840,6 +1406,233 @@ mod tests {
     const PIN_ULPS: u64 = 1 << 12;
 
     use super::*;
+
+    /// Two finite kinetic nodes sum `b_int` past the overflow line while the
+    /// action, half of each node, stays finite. The refusal is the b_int arm.
+    #[test]
+    fn a_non_finite_chirp_b_int_is_refused() {
+        struct Flat;
+        impl Pes for Flat {
+            fn evaluate(
+                &mut self,
+                _xs: &[f64],
+                n_geom: usize,
+                n_dof: usize,
+                _deriv: u8,
+            ) -> crate::pes::PesDeriv {
+                crate::pes::PesDeriv {
+                    energy: vec![0.0; n_geom],
+                    gradient: Some(vec![0.0; n_geom * n_dof]),
+                    hessian: None,
+                }
+            }
+        }
+        let map = ChirpMap::new(0.5 * PI, 0.5).expect("analytic map");
+        let mut grid = ChirpGrid::new(map, 1.0, 8).expect("grid");
+        let coeff = [0.0, 1.0];
+        let k_count = 2;
+        let xphi = phi_derivative(&coeff, k_count, 1, grid.m).expect("slope");
+        let piece = 1.1e308_f64;
+        let mut used = 0;
+        for t in 0..grid.nodes() {
+            let density = xphi[t] * xphi[t];
+            let rate = grid.rate[t];
+            if used >= 2 || !(density > 0.0 && rate.is_finite() && rate > 0.0) {
+                grid.weights[t] = 0.0;
+                continue;
+            }
+            let weight = piece / (2.0 * density * rate);
+            let b_node = 2.0 * weight * density * rate;
+            let a_node = 0.5 * b_node;
+            if weight.is_finite() && b_node.is_finite() && b_node > 0.9e308 && a_node.is_finite() {
+                grid.weights[t] = weight;
+                used += 1;
+            } else {
+                grid.weights[t] = 0.0;
+            }
+        }
+        assert_eq!(used, 2, "two finite kinetic nodes");
+        let mut summed_b = 0.0;
+        let mut summed_action = 0.0;
+        for t in 0..grid.nodes() {
+            let density = xphi[t] * xphi[t];
+            let w = 2.0 * grid.weights[t];
+            let b_node = w * density * grid.rate[t];
+            summed_b += b_node;
+            summed_action += 0.5 * b_node;
+        }
+        assert!(!summed_b.is_finite(), "b_int {summed_b}");
+        assert!(summed_action.is_finite(), "action {summed_action}");
+        let mut counter = CallCounter::default();
+        match evaluate(&coeff, k_count, &[1.0], &grid, 0.0, &mut Flat, &mut counter) {
+            Err(SiError::Runtime(text)) if text == "the chirped action is not finite" => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Energies `2^45`, `-2^45`, and `0`, barrier `1e-4`, unit rates, and
+    /// unit loop weights. The f64 action is `-1e-4`. The enclosure of each
+    /// `energy - barrier` covers the two lost copies of the barrier.
+    #[test]
+    fn a_lost_barrier_subtraction_is_covered_by_the_action_width() {
+        struct Steps;
+        impl Pes for Steps {
+            fn evaluate(
+                &mut self,
+                _xs: &[f64],
+                n_geom: usize,
+                n_dof: usize,
+                _deriv: u8,
+            ) -> crate::pes::PesDeriv {
+                crate::pes::PesDeriv {
+                    energy: vec![2f64.powi(45), -2f64.powi(45), 0.0],
+                    gradient: Some(vec![0.0; n_geom * n_dof]),
+                    hessian: None,
+                }
+            }
+        }
+        let mut grid = ChirpGrid::identity(2, 2.0 * PI).expect("identity grid");
+        assert_eq!(grid.nodes(), 3);
+        for rate in &mut grid.rate {
+            *rate = 1.0;
+        }
+        for weight in &mut grid.weights {
+            *weight = 0.5;
+        }
+        let unit = phi_derivative(&[0.0, 1.0], 2, 1, grid.m).expect("unit slope");
+        assert_eq!(unit[0].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(unit[2].to_bits(), 0.0_f64.to_bits());
+        assert!(unit[1].is_finite() && unit[1] != 0.0);
+        let coeff = [0.0, 2f64.powi(-20) / unit[1]];
+        let xphi = phi_derivative(&coeff, 2, 1, grid.m).expect("slope");
+        assert_eq!(xphi[0].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(xphi[2].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(xphi[1].to_bits(), 2f64.powi(-20).to_bits());
+        let mut counter = CallCounter::default();
+        let got = evaluate(&coeff, 2, &[1.0], &grid, 1.0e-4, &mut Steps, &mut counter)
+            .expect("enclosed action");
+        assert_eq!(got.action.to_bits(), (-1.0e-4_f64).to_bits());
+        let covered = 2.0e-4 - 2f64.powi(-41);
+        assert!(
+            got.action_width >= covered,
+            "action_width {} bits {:x}",
+            got.action_width,
+            got.action_width.to_bits()
+        );
+    }
+
+    #[test]
+    fn amplitude_edges_match_the_plain_cosine_or_the_value_error() {
+        let message = "the amplitude coefficient is outside [-1/2, 1/2]";
+        for mode in [AmplitudeMode::Envelope, AmplitudeMode::WeightedGram] {
+            for coefficient in [0.5_f64, -0.5] {
+                let profile = AmplitudeProfile::new(mode, coefficient).expect("half amplitude");
+                assert_eq!(profile.mode(), mode);
+                assert_eq!(profile.coefficient().to_bits(), coefficient.to_bits());
+            }
+        }
+        for coefficient in [
+            0.5 + f64::EPSILON,
+            -0.5 - f64::EPSILON,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            match AmplitudeProfile::new(AmplitudeMode::Envelope, coefficient) {
+                Err(SiError::Value(text)) if text == message => {}
+                other => panic!("amplitude {coefficient:?} returned {other:?}"),
+            }
+        }
+        let dropped = AmplitudeProfile::new(AmplitudeMode::None, 0.25).expect("none");
+        assert_eq!(dropped.mode(), AmplitudeMode::None);
+        assert_eq!(dropped.coefficient().to_bits(), 0.0_f64.to_bits());
+
+        let plain = ChirpMap::from_parts(
+            false,
+            0.5 * PI,
+            (2.0 * PI / 3.0).sin(),
+            AmplitudeMode::None,
+            0.0,
+        )
+        .expect("plain");
+        let zero = ChirpMap::from_parts(
+            false,
+            0.5 * PI,
+            (2.0 * PI / 3.0).sin(),
+            AmplitudeMode::Envelope,
+            0.0,
+        )
+        .expect("zero envelope");
+        for k in [0_usize, 1, 3] {
+            for step in 0..8 {
+                let phi = PI * step as f64 / 8.0;
+                for order in 0..3 {
+                    assert_eq!(
+                        plain.basis(k, phi, order).to_bits(),
+                        zero.basis(k, phi, order).to_bits(),
+                        "k {k} phi {phi} order {order}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_identity_grid_past_the_exact_index_is_size_overflow() {
+        let panels = (1_usize << 53) + 1;
+        match ChirpGrid::identity(panels, 1.0) {
+            Err(SiError::Spectral(gauss_jacobi_quad::SpectralError::SizeOverflow {
+                name: "chirp grid",
+            })) => {}
+            other => panic!("identity grid of {panels} panels returned {other:?}"),
+        }
+        let analytic = ChirpMap::new(0.5 * PI, 0.5).expect("analytic map");
+        match ChirpGrid::new(analytic, 1.0, panels) {
+            Err(SiError::Spectral(gauss_jacobi_quad::SpectralError::SizeOverflow {
+                name: "chirp grid",
+            })) => {}
+            other => panic!("analytic grid of {panels} panels returned {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_identity_grid_at_two_to_the_forty_returns_allocation() {
+        let panels = 1_usize << 40;
+        match ChirpGrid::identity(panels, 1.0) {
+            Err(SiError::Spectral(gauss_jacobi_quad::SpectralError::Allocation {
+                name: "chirp grid",
+                size,
+            })) => {
+                assert_eq!(size, panels + 1);
+            }
+            other => panic!("identity grid of {panels} panels returned {other:?}"),
+        }
+    }
+
+    #[test]
+    fn envelope_projection_keeps_the_unmodulated_constant() {
+        let map = ChirpMap::plain(0.5 * PI)
+            .expect("plain")
+            .with_amplitude(AmplitudeMode::Envelope, 0.5)
+            .expect("envelope");
+        let grid = ChirpGrid::new(map, 2.0 * PI, 32).expect("grid");
+        let cases = [
+            vec![0.2, 1.0, 0.0, 0.0],
+            vec![0.2, 0.0, 0.0, 0.0, 1.0],
+            vec![1.0, 1.0],
+            vec![0.2],
+        ];
+        for coeff in cases {
+            let samples = series_at(&coeff, coeff.len(), 1, map, &grid.phi);
+            let got = coefficients_on_grid(&samples, coeff.len(), 1, &grid).expect("project");
+            for (got, want) in got.iter().zip(&coeff) {
+                assert!(
+                    (got - want).abs() <= 1.0e-12,
+                    "projected {got} missed {want} in {coeff:?}"
+                );
+            }
+        }
+    }
 
     fn maps() -> Vec<ChirpMap> {
         vec![
@@ -963,7 +1756,7 @@ mod tests {
         let v: Vec<f64> = (0..k_count * d)
             .map(|i| ((i * 5 + 1) % 13) as f64 / 13.0 - 0.5)
             .collect();
-        let (kin, pot) = gram_matrices(k_count, &grid);
+        let (kin, pot) = gram_matrices(k_count, &grid).expect("gram");
         let apply_l = |c: &[f64]| {
             let mut out = vec![0.0; k_count * d];
             for k in 0..k_count {

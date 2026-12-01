@@ -163,6 +163,9 @@ fn controls(options: &ColdOptions<'_>) -> ColdOptions<'static> {
         principal_axes: options.principal_axes,
         curvature: options.curvature,
         trace: None,
+        map: options.map,
+        amplitude: options.amplitude,
+        amplitude_coefficient: options.amplitude_coefficient,
     }
 }
 

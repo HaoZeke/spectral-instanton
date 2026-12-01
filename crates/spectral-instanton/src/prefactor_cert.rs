@@ -987,7 +987,7 @@ pub fn build_clustered_half_period_edges(
         }
         GaussJacobiMeshKind::ChirpClustered(map) => {
             let beta = 2.0 * half;
-            let grid = gauss_jacobi_quad::ChirpGrid::new(map, beta, panels)?;
+            let grid = crate::chirp::ChirpGrid::new(map, beta, panels)?;
             let mut left = Vec::new();
             let mut right = Vec::new();
             left.push(0.0);

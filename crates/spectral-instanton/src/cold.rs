@@ -299,6 +299,18 @@ pub enum ColdPreconditioner {
     NodalHessian,
 }
 
+/// Time map of the cold orbit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColdMap {
+    /// Physical time. The stored centre is the kinetic centre.
+    Plain,
+    /// Analytic arcsinh chirp.
+    #[default]
+    Chirp,
+}
+
+pub use crate::chirp::AmplitudeMode;
+
 /// Controls for the cold instanton solve.
 pub struct ColdOptions<'trace> {
     /// Smallest requested chirped-cosine basis.
@@ -348,6 +360,15 @@ pub struct ColdOptions<'trace> {
     /// solvers passed to [`cold_ln_kappa_with_solver`] omit
     /// [`SolverEvent::GmresSweep`].
     pub trace: Option<&'trace mut dyn SolverTraceSink>,
+    /// Physical-time identity or the analytic chirp. The default is the chirp.
+    pub map: ColdMap,
+    /// Amplitude profile `1 + a cos(2 phi)`. The default leaves the basis unchanged.
+    pub amplitude: AmplitudeMode,
+    /// Coefficient `a` of the amplitude profile.
+    ///
+    /// None mode leaves `a` unread in the basis. A nonzero `a` still selects
+    /// ladder version 10.
+    pub amplitude_coefficient: f64,
 }
 
 /// How the fluctuation step reads the second variation of the orbit.
@@ -489,6 +510,9 @@ impl Default for ColdOptions<'_> {
             principal_axes: false,
             curvature: ColdCurvature::Surface,
             trace: None,
+            map: ColdMap::Chirp,
+            amplitude: AmplitudeMode::None,
+            amplitude_coefficient: 0.0,
         }
     }
 }
@@ -510,6 +534,9 @@ impl std::fmt::Debug for ColdOptions<'_> {
                 "trace",
                 &self.trace.as_ref().map(|_| "<sink>").unwrap_or("absent"),
             )
+            .field("map", &self.map)
+            .field("amplitude", &self.amplitude)
+            .field("amplitude_coefficient", &self.amplitude_coefficient)
             .finish()
     }
 }
@@ -525,6 +552,9 @@ impl<'trace> ColdOptions<'trace> {
             && self.estimate == other.estimate
             && self.principal_axes == other.principal_axes
             && self.curvature == other.curvature
+            && self.map == other.map
+            && self.amplitude == other.amplitude
+            && self.amplitude_coefficient.to_bits() == other.amplitude_coefficient.to_bits()
     }
 
     pub(crate) fn reborrow<'a>(&'a mut self, forward_trace: bool) -> ColdOptions<'a> {
@@ -549,6 +579,9 @@ impl<'trace> ColdOptions<'trace> {
             } else {
                 None
             },
+            map: self.map,
+            amplitude: self.amplitude,
+            amplitude_coefficient: self.amplitude_coefficient,
         }
     }
 }
@@ -720,6 +753,14 @@ pub struct ColdRate {
     ///
     /// `None` on the chirp log-domain determinant.
     pub sector_kink_schur_abs: Option<f64>,
+    /// Time map the rate was solved on.
+    pub map: ColdMap,
+    /// Amplitude mode the rate was solved on.
+    pub amplitude_mode: AmplitudeMode,
+    /// Amplitude coefficient. The profile constructor stores zero in None mode.
+    /// A hand-built rate can carry another value, and a nonzero coefficient
+    /// selects ladder version 10.
+    pub amplitude: f64,
 }
 
 impl ColdRate {
@@ -981,7 +1022,7 @@ impl SaddleBlocks {
         d: usize,
         motion: spectral::ExternalMotion,
     ) -> Result<Self, SiError> {
-        let (kin, pot) = chirp::gram_matrices(k_count, grid);
+        let (kin, pot) = chirp::gram_matrices(k_count, grid)?;
         let mut roots = Vec::with_capacity(saddle.values.len());
         for value in &saddle.values {
             let curvature = value.abs();
@@ -1026,7 +1067,7 @@ impl SaddleBlocks {
                 "a translation root needs a cosine above the constant mode",
             ));
         }
-        let (kin, _) = chirp::gram_matrices(k_count, grid);
+        let (kin, _) = chirp::gram_matrices(k_count, grid)?;
         let n = k_count - 1;
         let mut block = vec![0.0; n * n];
         for r in 0..n {
@@ -2051,7 +2092,7 @@ fn assemble_scaled_jacobian<P: Pes>(
         hessians[t * d * d..(t + 1) * d * d].copy_from_slice(&h);
         counter.hessian += asked;
     }
-    let (kin, _) = chirp::gram_matrices(k_count, grid);
+    let (kin, _) = chirp::gram_matrices(k_count, grid)?;
     let mut a = vec![0.0; n * n];
     for k in 0..k_count {
         for l in 0..k_count {
@@ -2064,7 +2105,7 @@ fn assemble_scaled_jacobian<P: Pes>(
     for t in 0..nodes {
         let w = 2.0 * grid.weights[t] / grid.rate[t];
         for (k, slot) in cosines.iter_mut().enumerate() {
-            *slot = (k as f64 * grid.phi[t]).cos();
+            *slot = grid.map.basis(k, grid.phi[t], 0);
         }
         for i in 0..d {
             for j in 0..d {
@@ -2485,18 +2526,21 @@ fn y_precondition(
 /// The kinetic Gram matrix, node weights `2 w_t / φ̇_t` and node cosines
 /// `cos kφ_t` of a [`BorderedOperator`], the factors of
 /// [`chirp::jacobian_matvec`] and [`action_jacobian_with_curvatures`].
-fn operator_nodes(grid: &ChirpGrid, k_count: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let (kinetic, _) = chirp::gram_matrices(k_count, grid);
+fn operator_nodes(
+    grid: &ChirpGrid,
+    k_count: usize,
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), SiError> {
+    let (kinetic, _) = chirp::gram_matrices(k_count, grid)?;
     let nodes = grid.nodes();
     let mut node_weights = Vec::with_capacity(nodes);
     let mut node_cosines = Vec::with_capacity(nodes * k_count);
     for t in 0..nodes {
         node_weights.push(2.0 * grid.weights[t] / grid.rate[t]);
         for k in 0..k_count {
-            node_cosines.push((k as f64 * grid.phi[t]).cos());
+            node_cosines.push(grid.map.basis(k, grid.phi[t], 0));
         }
     }
-    (kinetic, node_weights, node_cosines)
+    Ok((kinetic, node_weights, node_cosines))
 }
 
 /// `P^{-1/2} J P^{-1/2} z`, the preconditioned Jacobian, rigid part removed.
@@ -3126,7 +3170,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 let inverse = match self.linear.solver.preconditioner.as_mut() {
                     Some(preconditioner) => {
                         let (kinetic, node_weights, node_cosines) =
-                            operator_nodes(&local.grid, k_count);
+                            operator_nodes(&local.grid, k_count)?;
                         preconditioner.prepare(&BorderedOperator {
                             run: self.linear.run,
                             corrector: self.linear.corrector,
@@ -3195,7 +3239,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             };
             #[cfg(test)]
             if !self.linear.shadows.is_empty() {
-                let (kinetic, node_weights, node_cosines) = operator_nodes(&local.grid, k_count);
+                let (kinetic, node_weights, node_cosines) = operator_nodes(&local.grid, k_count)?;
                 let replay = Replay {
                     operator: BorderedOperator {
                         run,
@@ -4156,9 +4200,9 @@ fn action_jacobian_with_curvatures<P: Pes>(
         }
         let phi = grid.phi[t];
         for k in 0..k_count {
-            let ck = (k as f64 * phi).cos();
+            let ck = grid.map.basis(k, phi, 0);
             for l in 0..k_count {
-                let factor = weight * ck * (l as f64 * phi).cos();
+                let factor = weight * ck * grid.map.basis(l, phi, 0);
                 for a in 0..d {
                     let row = k * d + a;
                     for b in 0..d {
@@ -4670,7 +4714,12 @@ fn projected_morse_index<P: Pes>(
     };
     if matches!(resolution, MorseResolution::FairgrieveJepson) {
         let raw = enclosed_inertia(&raw_values, tolerance)?;
-        let xphi = chirp::phi_derivative(&point.coeff, k_count, d, local.grid.m)?;
+        if local.grid.map.amplitude_mode() == AmplitudeMode::Envelope
+            && local.grid.map.amplitude_coefficient() != 0.0
+        {
+            return Err(SiError::numeric(NumericRefusal::UncertifiedRate));
+        }
+        let xphi = chirp::grid_series(&point.coeff, k_count, d, &local.grid, 1)?;
         let nodes = local.grid.nodes();
         let mut xdot = vec![0.0; nodes * d];
         let mut durations = Vec::with_capacity(nodes);
@@ -5030,7 +5079,7 @@ fn enclosed_morse_index(
             return Err(SiError::runtime("a chirp quadrature weight is negative"));
         }
         let phi = grid.phi[t];
-        let c: Vec<f64> = (0..k_count).map(|k| (k as f64 * phi).cos()).collect();
+        let c: Vec<f64> = (0..k_count).map(|k| grid.map.basis(k, phi, 0)).collect();
         for k in 0..k_count {
             for l in 0..k_count {
                 let factor = weight * c[k] * c[l];
@@ -5199,7 +5248,29 @@ fn null_direction(map: ChirpMap, k_count: usize, mode: &[f64]) -> Result<Vec<f64
             samples[t * d + a] = c * mode[a];
         }
     }
-    chirp::cosine_coefficients(&samples, k_count, d, m)
+    chirp::coefficients_on_grid(&samples, k_count, d, &grid)
+}
+
+/// Coefficients the determinant samples.
+///
+/// Envelope mode keeps the series that produced `eval`, so the stored
+/// action and the prefactor read one coefficient vector. Every other mode
+/// keeps the cosine projection of the path.
+fn stored_orbit_coefficients(
+    solved: &[f64],
+    solved_count: usize,
+    eval: &ChirpEval,
+    grid: &ChirpGrid,
+    d: usize,
+) -> Result<(Vec<f64>, usize), SiError> {
+    if grid.map.amplitude_mode() == AmplitudeMode::Envelope {
+        return Ok((solved.to_vec(), solved_count));
+    }
+    let k_count = eval.residual.len() / d;
+    Ok((
+        chirp::coefficients_on_grid(&eval.path, k_count, d, grid)?,
+        k_count,
+    ))
 }
 
 /// Half of [`crate::hill::LN_KAPPA_CERTIFICATION_BAR`], used only to audit
@@ -5782,10 +5853,10 @@ pub struct StepPairRate {
     /// `ln κ` from the same orbit with every Hessian at step `2h`: the saddle
     /// modes, the turning points, the Morse index and the determinant.
     pub log_kappa_doubled_step: f64,
-    /// `|ln κ(h) − ln κ(2h)|`. For an error of order `h^p` with `p ≥ 1` this
-    /// is at least `(2^p − 1)` times the error at `h`, so it covers the
-    /// error of the step-`h` rate without assuming `p = 2`. It is an
-    /// estimate from two steps, not an enclosure.
+    /// `|ln κ(h) − ln κ(2h)|`. An exact difference keeps its bits. An inexact
+    /// difference rounds outward. For an error of order `h^p` with `p ≥ 1`
+    /// this is at least `(2^p − 1)` times the error at `h`, so it covers the
+    /// error of the step-`h` rate without assuming `p = 2`.
     pub step_bar: f64,
 }
 
@@ -5843,12 +5914,22 @@ pub fn cold_ln_kappa_step_pair<P: HessianStepPair>(
     step_pair_rate(fine, doubled?.log_kappa)
 }
 
-/// The step-`h` rate `fine` with `|ln κ(h) − ln κ(2h)|` added to its bar. A
-/// summed bar equal to [`crate::hill::LN_KAPPA_CERTIFICATION_BAR`] is
-/// certified; one above it, or NaN, is [`FdJetRefusal::HessianStepBar`].
+/// The step-`h` rate `fine` with `|ln κ(h) − ln κ(2h)|` added to its bar.
+///
+/// An exact gap keeps its bits. An inexact gap rounds outward before the
+/// sum. An exact sum keeps its bits, so a sum equal to
+/// [`crate::hill::LN_KAPPA_CERTIFICATION_BAR`] is certified. An inexact sum
+/// rounds outward. A total above the certification bar is
+/// [`FdJetRefusal::HessianStepBar`]. A non-finite input keeps the nearest
+/// magnitude, and a NaN bar is that same refusal. Two finite values whose
+/// gap overflows return [`NumericRefusal::UncertifiedRate`].
 fn step_pair_rate(fine: ColdRate, log_kappa_doubled: f64) -> Result<StepPairRate, SiError> {
-    let step_bar = (fine.log_kappa - log_kappa_doubled).abs();
-    let bar = fine.bar + step_bar;
+    let step_bar = if fine.log_kappa.is_finite() && log_kappa_doubled.is_finite() {
+        crate::bound::abs_diff(fine.log_kappa, log_kappa_doubled)?
+    } else {
+        (fine.log_kappa - log_kappa_doubled).abs()
+    };
+    let bar = crate::bound::add_bar(fine.bar, step_bar);
     let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
     if bar.is_nan() || bar > limit {
         return Err(SiError::fd_jet(FdJetRefusal::HessianStepBar {
@@ -6007,7 +6088,13 @@ fn cold_ln_kappa_seeded<P: Pes>(
     seed_beta: f64,
     options: ColdOptions<'_>,
 ) -> Result<ColdRate, SiError> {
-    let map = ChirpMap::new(seed.theta_star, seed.sigma)?;
+    let map = ChirpMap::from_parts(
+        seed.map == ColdMap::Plain,
+        seed.theta_star,
+        seed.sigma,
+        seed.amplitude_mode,
+        seed.amplitude,
+    )?;
     correct_seeded_rate(
         pes,
         system,
@@ -6093,7 +6180,7 @@ pub fn cold_ln_kappa_from_uniform_on_map<P: Pes>(
     if k > crate::orbit::COSINE_LIMIT {
         return Err(SiError::value("requested orbit exceeds the cosine limit"));
     }
-    let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+    let map = opening_map(&options)?;
     let grid = ChirpGrid::new(map, beta, dealias_m(k))?;
     let theta: Result<Vec<_>, _> = grid
         .phi
@@ -6101,7 +6188,7 @@ pub fn cold_ln_kappa_from_uniform_on_map<P: Pes>(
         .map(|&phi| map.inverse(phi).map(|p| p.theta))
         .collect();
     let samples = crate::spectral::cosine_at(uniform, seed_k, d, &theta?);
-    let coeff = chirp::cosine_coefficients(&samples, k, d, grid.m)?;
+    let coeff = chirp::coefficients_on_grid(&samples, k, d, &grid)?;
     let fitted = match (prescribed, options.grid_map) {
         (Some(map), _) => map,
         (None, ColdGridMap::KineticMoments) => chirp::fitted_map(&coeff, k, system.masses, &grid)?,
@@ -6182,7 +6269,7 @@ pub fn cold_ln_kappa_from_uniform_with_seed_beta<P: Pes>(
     if k > crate::orbit::COSINE_LIMIT {
         return Err(SiError::value("requested orbit exceeds the cosine limit"));
     }
-    let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+    let map = opening_map(&options)?;
     let grid = ChirpGrid::new(map, beta, dealias_m(k))?;
     let theta: Result<Vec<_>, _> = grid
         .phi
@@ -6190,7 +6277,7 @@ pub fn cold_ln_kappa_from_uniform_with_seed_beta<P: Pes>(
         .map(|&phi| map.inverse(phi).map(|p| p.theta))
         .collect();
     let samples = crate::spectral::cosine_at(seed.coeff, seed.k_count, d, &theta?);
-    let coeff = chirp::cosine_coefficients(&samples, k, d, grid.m)?;
+    let coeff = chirp::coefficients_on_grid(&samples, k, d, &grid)?;
     let fitted = match options.grid_map {
         ColdGridMap::KineticMoments => chirp::fitted_map(&coeff, k, system.masses, &grid)?,
         ColdGridMap::CosineDecay => chirp::decay_fitted_map(&coeff, k, system.masses, &grid)?,
@@ -6322,7 +6409,7 @@ pub fn cold_orbit_from_uniform<P: Pes>(
             "the seed inverse temperature must be positive",
         ));
     }
-    let map = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
+    let map = opening_map(&options)?;
     let grid = ChirpGrid::new(map, seed_beta, dealias_m(k))?;
     let theta: Result<Vec<_>, _> = grid
         .phi
@@ -6330,7 +6417,7 @@ pub fn cold_orbit_from_uniform<P: Pes>(
         .map(|&phi| map.inverse(phi).map(|p| p.theta))
         .collect();
     let samples = crate::spectral::cosine_at(uniform, seed_k, d, &theta?);
-    let coeff = chirp::cosine_coefficients(&samples, k, d, grid.m)?;
+    let coeff = chirp::coefficients_on_grid(&samples, k, d, &grid)?;
     let fitted = match options.grid_map {
         ColdGridMap::KineticMoments => chirp::fitted_map(&coeff, k, system.masses, &grid)?,
         ColdGridMap::CosineDecay => chirp::decay_fitted_map(&coeff, k, system.masses, &grid)?,
@@ -6574,14 +6661,16 @@ fn correct_seeded_orbit<P: Pes>(
     let contraction_diagnostic = corrected.contraction_diagnostic.ok_or_else(|| {
         SiError::runtime("the seeded cold orbit ended without a contraction diagnostic")
     })?;
+    let (coeff, k_count) = stored_orbit_coefficients(
+        &corrected.point.coeff,
+        corrected.point.k_count,
+        &corrected.local.eval,
+        &corrected.local.grid,
+        d,
+    )?;
     let final_point = Point {
-        coeff: chirp::cosine_coefficients(
-            &corrected.local.eval.path,
-            corrected.local.eval.residual.len() / d,
-            d,
-            corrected.local.grid.m,
-        )?,
-        k_count: corrected.local.eval.residual.len() / d,
+        coeff,
+        k_count,
         lam: beta.ln(),
         map: corrected.local.grid.map,
         beta_exact: None,
@@ -6668,10 +6757,7 @@ fn asymptotic_cosine_gate(
 /// The check is before the allocation. A shift that never meets its target
 /// stops here instead of growing until `usize` overflows.
 fn refuse_cosine_past_limit(k_new: usize) -> Result<(), SiError> {
-    if k_new > crate::orbit::COSINE_LIMIT {
-        return Err(SiError::cosine_limit(k_new));
-    }
-    Ok(())
+    crate::bound::admit_basis(k_new)
 }
 
 /// The fine-basis contraction, or nothing when it misses the tightened target.
@@ -7915,7 +8001,13 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         coeff: seed.coeff.clone(),
         k_count: seed.k_count,
         lam: lam_seed,
-        map: ChirpMap::new(seed.theta_star, seed.sigma)?,
+        map: ChirpMap::from_parts(
+            seed.map == ColdMap::Plain,
+            seed.theta_star,
+            seed.sigma,
+            seed.amplitude_mode,
+            seed.amplitude,
+        )?,
         beta_exact: None,
     };
     let stages = if bootstrap { 2 } else { 1 };
@@ -7960,7 +8052,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         )?;
         let old_map = point.map;
         let new_sigma = old_map.sigma * beta_from / beta_to;
-        let new_map = ChirpMap::new(old_map.theta_star, new_sigma)?;
+        let new_map = old_map.with_width(new_sigma)?;
         if new_sigma.to_bits() != old_map.sigma.to_bits() {
             let grid = ChirpGrid::new(new_map, beta_to, dealias_m(point.k_count))?;
             point.coeff = chirp::reproject(&point.coeff, point.k_count, d, &old_map, &grid)?;
@@ -8069,14 +8161,16 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
     let contraction_diagnostic = corrected.contraction_diagnostic.ok_or_else(|| {
         SiError::runtime("the asymptotic cold orbit has no contraction diagnostic")
     })?;
+    let (coeff, k_count) = stored_orbit_coefficients(
+        &corrected.point.coeff,
+        corrected.point.k_count,
+        &corrected.local.eval,
+        &corrected.local.grid,
+        d,
+    )?;
     let final_point = Point {
-        coeff: chirp::cosine_coefficients(
-            &corrected.local.eval.path,
-            corrected.local.eval.residual.len() / d,
-            d,
-            corrected.local.grid.m,
-        )?,
-        k_count: corrected.local.eval.residual.len() / d,
+        coeff,
+        k_count,
         lam: lam_target,
         map: corrected.local.grid.map,
         beta_exact: corrected.point.beta_exact,
@@ -8238,7 +8332,13 @@ fn cold_ln_kappa_tangent<P: Pes>(
             shorten_overshoot: false,
             trace: None,
         };
-        let map = ChirpMap::new(seed.theta_star, seed.sigma)?;
+        let map = ChirpMap::from_parts(
+            seed.map == ColdMap::Plain,
+            seed.theta_star,
+            seed.sigma,
+            seed.amplitude_mode,
+            seed.amplitude,
+        )?;
         let mut point = Point {
             coeff: seed.coeff.clone(),
             k_count: seed.k_count,
@@ -8366,14 +8466,16 @@ fn cold_ln_kappa_tangent<P: Pes>(
                         "the predicted cold orbit ended without a contraction diagnostic",
                     )
                 })?;
+                let (coeff, k_count) = stored_orbit_coefficients(
+                    &corrected.point.coeff,
+                    corrected.point.k_count,
+                    &corrected.local.eval,
+                    &corrected.local.grid,
+                    d,
+                )?;
                 let final_point = Point {
-                    coeff: chirp::cosine_coefficients(
-                        &corrected.local.eval.path,
-                        corrected.local.eval.residual.len() / d,
-                        d,
-                        corrected.local.grid.m,
-                    )?,
-                    k_count: corrected.local.eval.residual.len() / d,
+                    coeff,
+                    k_count,
                     lam: lam_target,
                     map: corrected.local.grid.map,
                     beta_exact: None,
@@ -8477,16 +8579,18 @@ fn cold_ln_kappa_tangent<P: Pes>(
     )
 }
 
+pub(super) fn opening_map(options: &ColdOptions) -> Result<ChirpMap, SiError> {
+    ChirpMap::from_parts(
+        options.map == ColdMap::Plain,
+        0.5 * PI,
+        (2.0 * PI / 3.0).sin(),
+        options.amplitude,
+        options.amplitude_coefficient,
+    )
+}
+
 fn native_cosines(minimum: usize, d: usize) -> Result<usize, SiError> {
-    if minimum == 0 {
-        return Err(SiError::value("minimum_cosines must be greater than zero"));
-    }
-    let mut k = 3usize;
-    while k < minimum {
-        k = k
-            .checked_mul(2)
-            .ok_or_else(|| SiError::value("minimum_cosines exceeds the solver basis range"))?;
-    }
+    let k = crate::bound::requested_cosines(minimum)?;
     k.checked_mul(d)
         .and_then(|n| n.checked_mul(std::mem::size_of::<f64>()))
         .ok_or_else(|| SiError::value("minimum_cosines overflows the solver basis"))?;
@@ -8724,7 +8828,7 @@ fn march_to<P: Pes>(
     let mut overshot = false;
     let mut rung_lams: Vec<f64> = Vec::new();
     let mut last_energy = stop;
-    let (final_local, residual_norm, contraction_diagnostic) = loop {
+    let (solved_coeff, solved_count, final_local, residual_norm, contraction_diagnostic) = loop {
         // The largest useful step lands on the target along the tangent;
         // on a tangent that does not advance in λ the bound stays.
         if tangent.lam > 0.0 {
@@ -8973,7 +9077,13 @@ fn march_to<P: Pes>(
             let contraction_diagnostic = corrected.contraction_diagnostic.ok_or_else(|| {
                 SiError::runtime("the cold orbit ended without a contraction diagnostic")
             })?;
-            break (local, corrected.residual_norm, contraction_diagnostic);
+            break (
+                next.coeff,
+                next.k_count,
+                local,
+                corrected.residual_norm,
+                contraction_diagnostic,
+            );
         }
         // The secant through the last two branch points, normalised in
         // the arclength metric and oriented along the old tangent. Its
@@ -9047,14 +9157,16 @@ fn march_to<P: Pes>(
             }
         }
     };
+    let (coeff, k_count) = stored_orbit_coefficients(
+        &solved_coeff,
+        solved_count,
+        &final_local.eval,
+        &final_local.grid,
+        d,
+    )?;
     let final_point = Point {
-        coeff: chirp::cosine_coefficients(
-            &final_local.eval.path,
-            final_local.eval.residual.len() / d,
-            d,
-            final_local.grid.m,
-        )?,
-        k_count: final_local.eval.residual.len() / d,
+        coeff,
+        k_count,
         lam: lam_target,
         map: final_local.grid.map,
         beta_exact: None,
@@ -9114,12 +9226,12 @@ fn crossover_start<P: Pes>(
     unstable: &[f64],
     lam_c: f64,
     k0: usize,
+    map0: ChirpMap,
 ) -> Result<(Point, Tangent), SiError> {
     let system = machine.system;
     let d = system.masses.len();
     // The cos θ orbit puts the kinetic centre at θ* = π/2 and its
     // participation width at 2π/3; see `chirp::fitted_map`.
-    let map0 = ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?;
     // Modes 0, 1 and 2 carry the pitchfork's normal form; larger native
     // rungs let callers retain explicit rows of the cosine ladder.
     let point = Point {
@@ -9229,6 +9341,10 @@ fn cold_orbit_with_linear<'s, P: Pes>(
     let grid_map = options.grid_map;
     let slope_rung = options.slope_rung;
     let strict = options.certify.strict;
+    let map0 = match opening_map(options) {
+        Ok(map) => map,
+        Err(error) => return Err(refuse(error, linear)),
+    };
     let (
         point,
         local,
@@ -9278,7 +9394,8 @@ fn cold_orbit_with_linear<'s, P: Pes>(
                 None => None,
             },
         };
-        let (point, tangent) = match crossover_start(&machine, &saddle.vectors[at], lam_c, k0) {
+        let (point, tangent) = match crossover_start(&machine, &saddle.vectors[at], lam_c, k0, map0)
+        {
             Ok(start) => start,
             Err(error) => return Err(refuse(error, machine.linear)),
         };
@@ -10413,10 +10530,10 @@ fn finish_with_hill<P: Pes>(
         }
         (basis, dim, spatial)
     };
-    let series = |phi: f64, order: u32| cosine_series(coeff, k_count, d, phi, order);
+    let series = |phi: f64, order: u32| cosine_series(coeff, k_count, d, map, phi, order);
     let orbit_at = |tau: f64| -> Result<Vec<f64>, SiError> {
         let phi = map.forward(omega * tau)?;
-        Ok(spectral::cosine_at(coeff, k_count, d, &[phi]))
+        Ok(cosine_series(coeff, k_count, d, map, phi, 0))
     };
     pes.set_phase(Phase::Hill);
     let force_operations = grid
@@ -10507,7 +10624,11 @@ fn finish_with_hill<P: Pes>(
             .checked_add(1)
             .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
     }
-    let tau_kink = map.theta_star / omega;
+    let tau_kink = if map.is_plain() {
+        chirp::kink_moments(coeff, k_count, masses, grid)?.0
+    } else {
+        map.theta_star / omega
+    };
     let n_star = if quarter {
         (coarse / 2) as f64
     } else {
@@ -10535,7 +10656,7 @@ fn finish_with_hill<P: Pes>(
             })
             .collect()
     };
-    let xphi_nodes = chirp::phi_derivative(coeff, k_count, d, grid.m)?;
+    let xphi_nodes = chirp::grid_series(coeff, k_count, d, grid, 1)?;
     // Time translation, odd: ψ = M^{1/2} ẋ.
     let psi_t = to_basis(&vel);
     let psi_t_dot = to_basis(&acc);
@@ -10640,7 +10761,7 @@ fn finish_with_hill<P: Pes>(
         free,
         orbit_at: |tau: f64| {
             let phi = map.forward(omega * tau)?;
-            Ok(spectral::cosine_at(coeff, k_count, d, &[phi]))
+            Ok(cosine_series(coeff, k_count, d, map, phi, 0))
         },
         tau_star,
         omega_max,
@@ -10778,23 +10899,85 @@ fn finish_with_hill<P: Pes>(
         * (action.abs() + b_int + beta * system.e_ts.abs());
     let phase_roundoff = 2.0 * f64::EPSILON * phase.abs();
     let rot_roundoff = log_rot.bar;
-    let mut saddle_roundoff = 2.0 * f64::EPSILON * log_2sinh.abs();
+    let mut saddle_roundoff = crate::bound::widen_bar(2.0 * f64::EPSILON * log_2sinh.abs());
     let saddle_round = (d as f64) * f64::EPSILON * highest;
     for &lam in &saddle.values {
         if lam > 0.0 {
             let w = lam.sqrt();
             let u = 0.5 * beta * w;
             let coth = (1.0 + (-2.0 * u).exp()) / -((-2.0 * u).exp_m1());
-            saddle_roundoff += (beta / (4.0 * w)) * coth * saddle_round;
+            let term = (beta / (4.0 * w)) * coth * saddle_round;
+            saddle_roundoff = crate::bound::add_bar(saddle_roundoff, crate::bound::widen_bar(term));
         }
     }
     let orbit_bar = tol;
-    let roundoff_bar = action_roundoff + phase_roundoff + rot_roundoff + saddle_roundoff;
+    let priced = local.eval.action_width;
+    if !(priced.is_finite() && priced >= 0.0) {
+        return Err(SiError::numeric(NumericRefusal::UncertifiedRate));
+    }
+    let action_piece = if action_roundoff.is_finite() && action_roundoff >= 0.0 {
+        crate::bound::charge_action(action_roundoff, priced)?
+    } else {
+        action_roundoff
+    };
+    let priced_raised =
+        action_roundoff.is_finite() && action_roundoff >= 0.0 && priced > action_roundoff;
+    let roundoff_bar =
+        crate::bound::sum_bar(&[action_piece, phase_roundoff, rot_roundoff, saddle_roundoff]);
     let symmetry_bar = reflection
         .as_ref()
         .map_or(0.0, |verified| verified.tolerance);
-    let bar = validate_cold_bar(det_bar, orbit_bar, roundoff_bar, symmetry_bar, strict)?;
-    let bar = summed_certification_bar(bar, spectrum_bar)?;
+    let heuristic_roundoff = crate::bound::sum_bar(&[
+        action_roundoff,
+        phase_roundoff,
+        rot_roundoff,
+        saddle_roundoff,
+    ]);
+    let exceeds_share = strict && (orbit_bar > cold_budget_half() || det_bar > cold_budget_half());
+    let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+    let refuse_total = |total: f64| -> Result<(), SiError> {
+        if !total.is_finite() || exceeds_share || total > limit {
+            Err(SiError::runtime(format!(
+                "cold ln kappa bar {total:.6e} exceeds certification bar {limit:.6e}"
+            )))
+        } else {
+            Ok(())
+        }
+    };
+    let priced_split =
+        crate::bound::publish_cold_split(det_bar, orbit_bar, roundoff_bar, symmetry_bar);
+    let split = match refuse_total(priced_split.total) {
+        Ok(()) => priced_split,
+        Err(error) if priced_raised => {
+            let heuristic = crate::bound::publish_cold_split(
+                det_bar,
+                orbit_bar,
+                heuristic_roundoff,
+                symmetry_bar,
+            );
+            match refuse_total(heuristic.total) {
+                Ok(()) => return Err(SiError::numeric(NumericRefusal::UncertifiedRate)),
+                Err(_) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    let bar = match summed_certification_bar(split.total, spectrum_bar) {
+        Ok(bar) => bar,
+        Err(error) if priced_raised => {
+            let heuristic = crate::bound::publish_cold_split(
+                det_bar,
+                orbit_bar,
+                heuristic_roundoff,
+                symmetry_bar,
+            );
+            match summed_certification_bar(heuristic.total, spectrum_bar) {
+                Ok(_) => return Err(SiError::numeric(NumericRefusal::UncertifiedRate)),
+                Err(_) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
     let hvps = saddle
         .products
         .checked_add(orbit_hvps)
@@ -10815,10 +10998,10 @@ fn finish_with_hill<P: Pes>(
     let rate = ColdRate {
         log_kappa,
         bar,
-        det_bar,
-        orbit_bar,
-        roundoff_bar,
-        symmetry_bar,
+        det_bar: split.det_bar,
+        orbit_bar: split.orbit_bar,
+        roundoff_bar: split.roundoff_bar,
+        symmetry_bar: split.symmetry_bar,
         forces,
         hvps,
         action,
@@ -10859,6 +11042,13 @@ fn finish_with_hill<P: Pes>(
         sector_dirichlet_cond,
         sector_neumann_cond,
         sector_kink_schur_abs,
+        map: if map.is_plain() {
+            ColdMap::Plain
+        } else {
+            ColdMap::Chirp
+        },
+        amplitude_mode: map.amplitude_mode(),
+        amplitude: map.amplitude_coefficient(),
     };
     let certificate = match hill {
         HillHessian::SectorProducts => None,
@@ -10898,18 +11088,20 @@ fn finish_with_hill<P: Pes>(
     Ok((rate, certificate))
 }
 
-/// `Σ_k coeff_k · dᵒʳᵈᵉʳ/dφᵒʳᵈᵉʳ cos(kφ)`, every order above 1 read as 2.
-fn cosine_series(coeff: &[f64], k_count: usize, d: usize, phi: f64, order: u32) -> Vec<f64> {
+/// Sum of `coeff_k` times [`ChirpMap::basis`] at `phi`. Orders above 1 read as 2.
+fn cosine_series(
+    coeff: &[f64],
+    k_count: usize,
+    d: usize,
+    map: ChirpMap,
+    phi: f64,
+    order: u32,
+) -> Vec<f64> {
     let mut out = vec![0.0; d];
     for k in 0..k_count {
-        let kf = k as f64;
-        let f = match order {
-            0 => (kf * phi).cos(),
-            1 => -kf * (kf * phi).sin(),
-            _ => -kf * kf * (kf * phi).cos(),
-        };
+        let sample = map.basis(k, phi, order);
         for a in 0..d {
-            out[a] += coeff[k * d + a] * f;
+            out[a] += coeff[k * d + a] * sample;
         }
     }
     out
@@ -10931,13 +11123,13 @@ fn orbit_motion(
     let at = map.inverse(phi)?;
     let rate = omega / at.g;
     let accel = -omega * at.g_phi / (at.g * at.g) * rate;
-    let xp = cosine_series(coeff, k_count, d, phi, 1);
-    let xpp = cosine_series(coeff, k_count, d, phi, 2);
+    let xp = cosine_series(coeff, k_count, d, map, phi, 1);
+    let xpp = cosine_series(coeff, k_count, d, map, phi, 2);
     let vel = (0..d).map(|a| xp[a] * rate).collect();
     let acc = (0..d)
         .map(|a| xpp[a] * rate * rate + xp[a] * accel)
         .collect();
-    Ok((cosine_series(coeff, k_count, d, phi, 0), vel, acc))
+    Ok((cosine_series(coeff, k_count, d, map, phi, 0), vel, acc))
 }
 
 /// The rigid-rotation generator `e_axis × (x − x_com)` of every atom, with
@@ -11018,13 +11210,16 @@ fn molecular_log_rot(
 
 /// Add the saddle spectrum bar and refuse a total above the certification
 /// line.
+///
+/// A zero spectrum keeps the validated bits. A positive spectrum is widened,
+/// and an inexact sum rounds outward.
 fn summed_certification_bar(validated: f64, spectrum_bar: f64) -> Result<f64, SiError> {
     if !(spectrum_bar.is_finite() && spectrum_bar >= 0.0) {
         return Err(SiError::runtime(
             "the saddle spectrum bar is not a finite non-negative number",
         ));
     }
-    let bar = validated + spectrum_bar;
+    let bar = crate::bound::add_bar(validated, crate::bound::widen_bar(spectrum_bar));
     if bar > crate::hill::LN_KAPPA_CERTIFICATION_BAR {
         return Err(SiError::runtime(format!(
             "cold ln kappa bar {bar:.6e} exceeds certification bar {:.6e}",
@@ -11034,6 +11229,7 @@ fn summed_certification_bar(validated: f64, spectrum_bar: f64) -> Result<f64, Si
     Ok(bar)
 }
 
+#[cfg(test)]
 fn validate_cold_bar(
     det_bar: f64,
     orbit_bar: f64,
@@ -11177,7 +11373,7 @@ pub fn cold_ladder_resume<P: Pes>(
                 out.push(Err(error.clone()));
             }
             let payload = encode_ladder(model_digest, system, &options, route, betas, &out)?;
-            replace_file(path, &seal(&payload))?;
+            replace_file(path, &seal_encoded(payload))?;
             return Ok(out);
         }
     }
@@ -11198,7 +11394,7 @@ pub fn cold_ladder_resume<P: Pes>(
         }
         out.push(row);
         let payload = encode_ladder(model_digest, system, &options, route, betas, &out)?;
-        replace_file(path, &seal(&payload))?;
+        replace_file(path, &seal_encoded(payload))?;
         let written = u64::try_from(out.len())
             .map_err(|_| SiError::runtime("the ladder station count overflowed"))?;
         hold_for_signal(written);
@@ -11257,7 +11453,7 @@ fn drive_ladder<P: Pes>(
                     betas,
                     &rows,
                 )?;
-                let bytes = seal(&payload);
+                let bytes = seal_encoded(payload);
                 replace_file(checkpoint.path, &bytes)?;
                 if let Some(step) = checkpoint.snapshot_at {
                     let snap = match checkpoint.snapshot_path {
@@ -11276,7 +11472,7 @@ fn drive_ladder<P: Pes>(
                         &betas[..count],
                         &rows[..count],
                     )?;
-                    replace_file(snap, &seal(&snap_payload))?;
+                    replace_file(snap, &seal_encoded(snap_payload))?;
                 }
             }
             return Ok(rows);
@@ -11331,7 +11527,7 @@ fn drive_stations<P: Pes>(
         rows.push(row);
         if let Some((path, snapshot_path, snapshot_at, digest)) = checkpoint {
             let payload = encode_ladder(digest, system, options, route, betas, &rows)?;
-            let bytes = seal(&payload);
+            let bytes = seal_encoded(payload);
             replace_file(path, &bytes)?;
             let written = u64::try_from(station)
                 .ok()
@@ -11549,7 +11745,37 @@ fn seal(payload: &[u8]) -> Vec<u8> {
     // Version 9 stores the Jacobi-flow bit in the certify byte and the
     // projected products, flow index, and flow products on each rate.
     // Versions 3 through 8 resume with that gate off and those fields unset.
+    // A Chirp/None ladder with a zero coefficient keeps this version, so
+    // its bytes match the historical layout. Version 10 is `seal_encoded`.
     seal_version(9, payload)
+}
+
+fn seal_encoded((payload, version): (Vec<u8>, u32)) -> Vec<u8> {
+    if version == 9 {
+        seal(&payload)
+    } else {
+        seal_version(version, &payload)
+    }
+}
+
+fn ladder_version(options: &ColdOptions, rows: &[Result<ColdRate, SiError>]) -> u32 {
+    let custom_options = options.map != ColdMap::Chirp
+        || options.amplitude != AmplitudeMode::None
+        || options.amplitude_coefficient != 0.0;
+    let custom_row = rows.iter().any(|row| {
+        matches!(
+            row,
+            Ok(rate)
+                if rate.map != ColdMap::Chirp
+                    || rate.amplitude_mode != AmplitudeMode::None
+                    || rate.amplitude != 0.0
+        )
+    });
+    if custom_options || custom_row {
+        10
+    } else {
+        9
+    }
 }
 
 fn version_crc(version: u32, payload: &[u8]) -> u32 {
@@ -11588,9 +11814,10 @@ fn open_sealed(bytes: &[u8]) -> Result<(u32, &[u8]), SiError> {
         && version != 7
         && version != 8
         && version != 9
+        && version != 10
     {
         return Err(SiError::runtime(format!(
-            "cold checkpoint version {version} is not 3, 4, 5, 6, 7, 8, or 9"
+            "cold checkpoint version {version} is not 3, 4, 5, 6, 7, 8, 9, or 10"
         )));
     }
     Ok((version, payload))
@@ -11767,12 +11994,61 @@ fn read_iterate(
     })
 }
 
+fn map_tag(map: ColdMap) -> u8 {
+    match map {
+        ColdMap::Plain => 0,
+        ColdMap::Chirp => 1,
+    }
+}
+
+fn map_from_tag(tag: u8) -> Result<ColdMap, SiError> {
+    match tag {
+        0 => Ok(ColdMap::Plain),
+        1 => Ok(ColdMap::Chirp),
+        _ => Err(SiError::runtime("cold checkpoint time map is unknown")),
+    }
+}
+
+fn amplitude_tag(mode: AmplitudeMode) -> u8 {
+    match mode {
+        AmplitudeMode::None => 0,
+        AmplitudeMode::Envelope => 1,
+        AmplitudeMode::WeightedGram => 2,
+    }
+}
+
+fn amplitude_from_tag(tag: u8) -> Result<AmplitudeMode, SiError> {
+    match tag {
+        0 => Ok(AmplitudeMode::None),
+        1 => Ok(AmplitudeMode::Envelope),
+        2 => Ok(AmplitudeMode::WeightedGram),
+        _ => Err(SiError::runtime(
+            "cold checkpoint amplitude mode is unknown",
+        )),
+    }
+}
+
+fn write_representation(out: &mut Put, map: ColdMap, mode: AmplitudeMode, coefficient: f64) {
+    out.u8(map_tag(map));
+    out.u8(amplitude_tag(mode));
+    out.f64(coefficient);
+}
+
+fn read_representation(inp: &mut Get<'_>) -> Result<(ColdMap, AmplitudeMode, f64), SiError> {
+    Ok((
+        map_from_tag(inp.u8()?)?,
+        amplitude_from_tag(inp.u8()?)?,
+        inp.f64()?,
+    ))
+}
+
 fn write_rate(
     out: &mut Put,
     rate: &ColdRate,
     extended: bool,
     nodal: bool,
     flow_record: bool,
+    representation: bool,
 ) -> Result<(), SiError> {
     out.f64(rate.log_kappa);
     out.f64(rate.bar);
@@ -11852,6 +12128,9 @@ fn write_rate(
     }
     if flow_record {
         write_flow_record(out, rate)?;
+    }
+    if representation {
+        write_representation(out, rate.map, rate.amplitude_mode, rate.amplitude);
     }
     Ok(())
 }
@@ -11964,6 +12243,7 @@ fn read_rate(
     extended: bool,
     nodal: bool,
     flow_record: bool,
+    representation: bool,
 ) -> Result<ColdRate, SiError> {
     let log_kappa = inp.f64()?;
     let bar = inp.f64()?;
@@ -12074,6 +12354,11 @@ fn read_rate(
     } else {
         (0, None, None)
     };
+    let (map, amplitude_mode, amplitude) = if representation {
+        read_representation(inp)?
+    } else {
+        (ColdMap::Chirp, AmplitudeMode::None, 0.0)
+    };
     let rate = ColdRate {
         log_kappa,
         bar,
@@ -12121,6 +12406,9 @@ fn read_rate(
         index_margin,
         spectrum_bar,
         carried_fallback,
+        map,
+        amplitude_mode,
+        amplitude,
     };
     require_stored_rate(&rate)?;
     Ok(rate)
@@ -12152,6 +12440,7 @@ fn require_stored_rate(rate: &ColdRate) -> Result<(), SiError> {
     require_finite_stored(rate.cosine_tail_fraction)?;
     require_finite_stored(rate.theta_star)?;
     require_finite_stored(rate.sigma)?;
+    require_finite_stored(rate.amplitude)?;
     for value in &rate.coeff {
         require_finite_stored(*value)?;
     }
@@ -14202,6 +14491,7 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
             match refusal {
                 NumericRefusal::NonFiniteResidual => out.u8(1),
                 NumericRefusal::NonFiniteStoredRate => out.u8(2),
+                NumericRefusal::UncertifiedRate => out.u8(3),
             }
         }
         SiError::Checkpoint(refusal) => {
@@ -15334,6 +15624,7 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
             let refusal = match inp.u8()? {
                 1 => NumericRefusal::NonFiniteResidual,
                 2 => NumericRefusal::NonFiniteStoredRate,
+                3 => NumericRefusal::UncertifiedRate,
                 _ => return Err(SiError::runtime("cold checkpoint numeric tag is unknown")),
             };
             Ok(SiError::numeric(refusal))
@@ -15660,7 +15951,9 @@ fn encode_ladder(
     route: ColdLadderRoute,
     betas: &[f64],
     rows: &[Result<ColdRate, SiError>],
-) -> Result<Vec<u8>, SiError> {
+) -> Result<(Vec<u8>, u32), SiError> {
+    let version = ladder_version(&options, rows);
+    let record = version == 10;
     let mut out = Put { bytes: Vec::new() };
     out.bytes(digest)?;
     put_usize(&mut out, system.masses.len())?;
@@ -15687,6 +15980,16 @@ fn encode_ladder(
     out.flag(options.principal_axes);
     out.flag(options.slope_rung);
     out.u8(curvature_tag(options.curvature));
+    // Version 10 stores the time map, the amplitude mode and its coefficient.
+    // Version 9 resumes on Chirp/None with a zero coefficient.
+    if record {
+        write_representation(
+            &mut out,
+            options.map,
+            options.amplitude,
+            options.amplitude_coefficient,
+        );
+    }
     out.u8(route_tag(route));
     put_usize(&mut out, betas.len())?;
     for beta in betas {
@@ -15697,7 +16000,7 @@ fn encode_ladder(
         match row {
             Ok(rate) => {
                 out.u8(0);
-                write_rate(&mut out, rate, true, true, true)?;
+                write_rate(&mut out, rate, true, true, true, record)?;
             }
             Err(err) => {
                 out.u8(1);
@@ -15705,7 +16008,7 @@ fn encode_ladder(
             }
         }
     }
-    Ok(out.bytes)
+    Ok((out.bytes, version))
 }
 
 fn decode_ladder(
@@ -15774,6 +16077,11 @@ fn decode_ladder(
     } else {
         ColdCurvature::Surface
     };
+    let (map, amplitude, amplitude_coefficient) = if version >= 10 {
+        read_representation(&mut inp)?
+    } else {
+        (ColdMap::Chirp, AmplitudeMode::None, 0.0)
+    };
     let stored_options = ColdOptions {
         minimum_cosines,
         grid_map,
@@ -15788,6 +16096,9 @@ fn decode_ladder(
         principal_axes,
         curvature,
         trace: None,
+        map,
+        amplitude,
+        amplitude_coefficient,
     };
     if !same_bits(&stored_masses, system.masses)
         || !same_bits(&stored_x, system.x_ts)
@@ -15829,6 +16140,7 @@ fn decode_ladder(
                 version >= 7,
                 version >= 8,
                 version >= 9,
+                version >= 10,
             )?)),
             1 => {
                 let err = if version == 3 {
@@ -16146,7 +16458,7 @@ pub(crate) mod tests {
         let options = ColdOptions::default();
         let betas = [1.5];
         let rows = vec![Err(err.clone())];
-        let sealed = seal(&encode_ladder(
+        let sealed = seal_encoded(encode_ladder(
             b"model",
             &system,
             &options,
@@ -16234,6 +16546,7 @@ pub(crate) mod tests {
         match refusal {
             NumericRefusal::NonFiniteResidual => {}
             NumericRefusal::NonFiniteStoredRate => {}
+            NumericRefusal::UncertifiedRate => {}
         }
     }
 
@@ -16705,6 +17018,7 @@ pub(crate) mod tests {
             SiError::morse_border(3, 1),
             SiError::numeric(NumericRefusal::NonFiniteResidual),
             SiError::numeric(NumericRefusal::NonFiniteStoredRate),
+            SiError::numeric(NumericRefusal::UncertifiedRate),
             SiError::checkpoint(CheckpointRefusal::Model),
             SiError::checkpoint(CheckpointRefusal::System),
             SiError::Spectral(gauss_jacobi_quad::SpectralError::ChirpCentre { value: f64::NAN }),
@@ -17373,7 +17687,7 @@ pub(crate) mod tests {
                 },
             )));
         }
-        let sealed = seal(&encode_ladder(
+        let sealed = seal_encoded(encode_ladder(
             b"labels",
             &system,
             &options,
@@ -17437,7 +17751,7 @@ pub(crate) mod tests {
         rate.flow_index = Some(1);
         rate.flow_hvps = Some(4);
         let betas = [1.0];
-        let sealed = seal(&encode_ladder(
+        let sealed = seal_encoded(encode_ladder(
             b"flow",
             &system,
             &gated,
@@ -17627,7 +17941,7 @@ pub(crate) mod tests {
         };
         let options = ColdOptions::default();
         let betas = [1.0];
-        let sealed = seal(&encode_ladder(
+        let sealed = seal_encoded(encode_ladder(
             b"vanishing",
             &system,
             &options,
@@ -17727,6 +18041,9 @@ pub(crate) mod tests {
             sector_dirichlet_cond: None,
             sector_neumann_cond: None,
             sector_kink_schur_abs: None,
+            map: ColdMap::Chirp,
+            amplitude_mode: AmplitudeMode::None,
+            amplitude: 0.0,
         }
     }
 
@@ -17742,7 +18059,7 @@ pub(crate) mod tests {
         };
         let options = ColdOptions::default();
         let betas = [1.0];
-        let sealed = seal(&encode_ladder(
+        let sealed = seal_encoded(encode_ladder(
             b"model",
             &system,
             &options,
@@ -17778,7 +18095,7 @@ pub(crate) mod tests {
         };
         let options = ColdOptions::default();
         let betas = [1.0];
-        let mut payload = encode_ladder(
+        let (mut payload, version) = encode_ladder(
             b"model",
             &system,
             &options,
@@ -17836,7 +18153,7 @@ pub(crate) mod tests {
         }
         let at = inp.at;
         payload[at..at + 8].copy_from_slice(&count.to_le_bytes());
-        Ok(seal(&payload))
+        Ok(seal_version(version, &payload))
     }
 
     fn refuse_trace(sealed: &[u8]) -> Result<SiError, SiError> {
@@ -17882,6 +18199,117 @@ pub(crate) mod tests {
                 "an overflowing Newton trace was not refused, got {other:?}"
             ))),
         }
+    }
+
+    /// A plain map with an envelope coefficient is version 10. Chirp/None
+    /// stays version 9, and the historical offsets stay in place.
+    #[test]
+    fn a_plain_envelope_checkpoint_is_version_10() -> Result<(), SiError> {
+        let masses = [1.0];
+        let x_ts = [0.0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let mut options = ColdOptions::default();
+        options.map = ColdMap::Plain;
+        options.amplitude = AmplitudeMode::Envelope;
+        options.amplitude_coefficient = -0.25;
+        let mut rate = blank_rate();
+        rate.map = ColdMap::Plain;
+        rate.amplitude_mode = AmplitudeMode::Envelope;
+        rate.amplitude = -0.25;
+        let betas = [1.0];
+        let sealed = seal_encoded(encode_ladder(
+            b"amp",
+            &system,
+            &options,
+            ColdLadderRoute::Independent,
+            &betas,
+            &[Ok(rate)],
+        )?);
+        let (version, _) = open_sealed(&sealed)?;
+        if version != 10 {
+            return Err(SiError::runtime(format!(
+                "a plain envelope checkpoint was sealed as version {version}"
+            )));
+        }
+        let rows = decode_ladder(
+            &sealed,
+            b"amp",
+            &system,
+            &options,
+            ColdLadderRoute::Independent,
+            &betas,
+        )?;
+        let got = match &rows[0] {
+            Ok(rate) => rate,
+            Err(error) => return Err(error.clone()),
+        };
+        if got.map != ColdMap::Plain
+            || got.amplitude_mode != AmplitudeMode::Envelope
+            || got.amplitude.to_bits() != (-0.25f64).to_bits()
+        {
+            return Err(SiError::runtime(
+                "the plain envelope checkpoint dropped the representation",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Chirp with a zero amplitude keeps ladder version 9.
+    #[test]
+    fn a_chirp_none_checkpoint_is_version_9() -> Result<(), SiError> {
+        let masses = [1.0];
+        let x_ts = [0.0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let options = ColdOptions::default();
+        let rate = blank_rate();
+        let betas = [1.0];
+        let sealed = seal_encoded(encode_ladder(
+            b"plain",
+            &system,
+            &options,
+            ColdLadderRoute::Independent,
+            &betas,
+            &[Ok(rate)],
+        )?);
+        let (version, _) = open_sealed(&sealed)?;
+        if version != 9 {
+            return Err(SiError::runtime(format!(
+                "a Chirp/None checkpoint was sealed as version {version}"
+            )));
+        }
+        let rows = decode_ladder(
+            &sealed,
+            b"plain",
+            &system,
+            &options,
+            ColdLadderRoute::Independent,
+            &betas,
+        )?;
+        let got = match &rows[0] {
+            Ok(rate) => rate,
+            Err(error) => return Err(error.clone()),
+        };
+        if got.map != ColdMap::Chirp
+            || got.amplitude_mode != AmplitudeMode::None
+            || got.amplitude.to_bits() != 0.0_f64.to_bits()
+        {
+            return Err(SiError::runtime(
+                "the Chirp/None checkpoint dropped the historical representation",
+            ));
+        }
+        Ok(())
     }
 
     /// A 514-byte version-8 file with a matching CRC and a Dirichlet Schur
@@ -17933,7 +18361,7 @@ pub(crate) mod tests {
         let betas = [1.0];
         let options = ColdOptions::default();
         let route = ColdLadderRoute::Independent;
-        let sealed = seal(&encode_ladder(
+        let sealed = seal_encoded(encode_ladder(
             b"",
             &system,
             &options,
@@ -18011,7 +18439,7 @@ pub(crate) mod tests {
         };
         let betas = [1.0];
         let rows = vec![Ok(blank_rate())];
-        let sealed = seal(&encode_ladder(
+        let sealed = seal_encoded(encode_ladder(
             b"det",
             &system,
             &chirp,
@@ -18096,7 +18524,7 @@ pub(crate) mod tests {
         }
         put_usize(&mut payload, 1)?;
         payload.u8(0);
-        write_rate(&mut payload, &rate, false, false, false)?;
+        write_rate(&mut payload, &rate, false, false, false, false)?;
         let sealed = seal_version(4, &payload.bytes);
         let decoded = decode_ladder(
             &sealed,
@@ -18153,7 +18581,7 @@ pub(crate) mod tests {
         let shooting = ColdOptions::default();
         let betas = [1.0];
         let rows = vec![Ok(blank_rate())];
-        let sealed = seal(&encode_ladder(
+        let sealed = seal_encoded(encode_ladder(
             b"route",
             &system,
             &dtn,
@@ -18222,6 +18650,7 @@ pub(crate) mod tests {
             false,
             false,
             false,
+            false,
         )?;
         let v5 = seal_version(5, &payload.bytes);
         let decoded = decode_ladder(
@@ -18276,7 +18705,7 @@ pub(crate) mod tests {
         let options = ColdOptions::default();
         let betas = [1.0];
         let rows = vec![Ok(blank_rate())];
-        let sealed = seal(&encode_ladder(
+        let sealed = seal_encoded(encode_ladder(
             b"cell",
             &cell,
             &options,
@@ -18348,6 +18777,7 @@ pub(crate) mod tests {
             false,
             false,
             false,
+            false,
         )?;
         let v6 = seal_version(6, &payload.bytes);
         let decoded = decode_ladder(
@@ -18407,7 +18837,7 @@ pub(crate) mod tests {
             hvps: 5,
         });
         let rows = vec![Ok(rate.clone())];
-        let sealed = seal(&encode_ladder(
+        let sealed = seal_encoded(encode_ladder(
             b"carried",
             &system,
             &carried,
@@ -18452,12 +18882,12 @@ pub(crate) mod tests {
         let mut bad = rate.clone();
         bad.spectrum_bar = f64::NAN;
         let mut raw = Put { bytes: Vec::new() };
-        write_rate(&mut raw, &bad, true, true, false)?;
+        write_rate(&mut raw, &bad, true, true, false, false)?;
         let mut inp = Get {
             bytes: &raw.bytes,
             at: 0,
         };
-        match read_rate(&mut inp, true, true, false) {
+        match read_rate(&mut inp, true, true, false, false) {
             Err(SiError::Numeric(crate::error::NumericRefusal::NonFiniteStoredRate)) => {}
             other => {
                 return Err(SiError::runtime(format!(
@@ -18494,7 +18924,7 @@ pub(crate) mod tests {
         }
         put_usize(&mut payload, 1)?;
         payload.u8(0);
-        write_rate(&mut payload, &blank_rate(), true, false, false)?;
+        write_rate(&mut payload, &blank_rate(), true, false, false, false)?;
         let v7 = seal_version(7, &payload.bytes);
         let decoded = decode_ladder(
             &v7,
@@ -18755,7 +19185,7 @@ pub(crate) mod tests {
         let options = ColdOptions::default();
         let betas = [1.5];
         let rows = vec![Ok(blank_rate())];
-        let sealed = seal(&encode_ladder(
+        let sealed = seal_encoded(encode_ladder(
             b"fields",
             &system,
             &options,
@@ -18946,13 +19376,13 @@ pub(crate) mod tests {
         rate.newton = vec![step];
         rate.dtn = None;
         let mut payload = Put { bytes: Vec::new() };
-        write_rate(&mut payload, &rate, false, false, false)?;
+        write_rate(&mut payload, &rate, false, false, false, false)?;
         payload.bytes.pop();
         let mut inp = Get {
             bytes: &payload.bytes,
             at: 0,
         };
-        match read_rate(&mut inp, false, false, false) {
+        match read_rate(&mut inp, false, false, false, false) {
             Err(SiError::Runtime(text)) if text.contains("ended early") => Ok(()),
             Err(SiError::Runtime(text)) if text.contains("exceeds") => Err(SiError::runtime(
                 "a trace that fills the buffer was refused as an overrun",
@@ -19299,7 +19729,7 @@ pub(crate) mod tests {
         strict.certify.strict = true;
         let betas = [1.0];
         let rows = vec![Ok(blank_rate())];
-        let sealed = seal(&encode_ladder(
+        let sealed = seal_encoded(encode_ladder(
             b"strict",
             &system,
             &strict,
@@ -19388,7 +19818,7 @@ pub(crate) mod tests {
         rows: &[Result<ColdRate, SiError>],
         digest: &[u8],
     ) -> Result<Vec<u8>, SiError> {
-        Ok(seal(&encode_ladder(
+        Ok(seal_encoded(encode_ladder(
             digest, system, &options, route, betas, rows,
         )?))
     }
@@ -19722,7 +20152,7 @@ pub(crate) mod tests {
         }
         put_usize(&mut payload, 5)?;
         payload.u8(0);
-        write_rate(&mut payload, &rate, false, false, false)?;
+        write_rate(&mut payload, &rate, false, false, false, false)?;
         payload.u8(1);
         payload.u8(7);
         put_text(&mut payload, "index")?;
@@ -19821,6 +20251,9 @@ pub(crate) mod tests {
             slope_rung: false,
             curvature: ColdCurvature::Surface,
             trace: None,
+            map: ColdMap::Chirp,
+            amplitude: AmplitudeMode::None,
+            amplitude_coefficient: 0.0,
         };
         let refused = cold_ladder_resume(
             &mut pes,
@@ -20220,7 +20653,7 @@ pub(crate) mod tests {
             &betas,
             &rows,
         )?;
-        replace_file(&path, &seal(&payload))?;
+        replace_file(&path, &seal_encoded(payload))?;
         let mut pes = CoupledWell::new(1.0);
         let resumed = cold_ladder_resume(
             &mut pes,
@@ -20246,7 +20679,7 @@ pub(crate) mod tests {
         )?;
         let tangent_path =
             std::env::temp_dir().join(format!("sicd-keep-tangent-{}", std::process::id()));
-        replace_file(&tangent_path, &seal(&tangent))?;
+        replace_file(&tangent_path, &seal_encoded(tangent))?;
         let tangent_rows = cold_ladder_resume(
             &mut pes,
             &system,
@@ -20290,7 +20723,7 @@ pub(crate) mod tests {
             &betas,
             &first,
         )?;
-        replace_file(&path, &seal(&payload))?;
+        replace_file(&path, &seal_encoded(payload))?;
         let mut pes = CoupledWell::new(1.0);
         let resumed = cold_ladder_resume(
             &mut pes,
@@ -20341,7 +20774,7 @@ pub(crate) mod tests {
             &betas,
             &prefix,
         )?;
-        replace_file(&crashed, &seal(&partial))?;
+        replace_file(&crashed, &seal_encoded(partial))?;
         let again = cold_ladder_resume(
             &mut pes,
             &system,
@@ -20410,7 +20843,7 @@ pub(crate) mod tests {
                            path: &std::path::Path|
          -> Result<Vec<Result<ColdRate, SiError>>, SiError> {
             let payload = encode_ladder(b"options", &system, &options, route, &betas, &stored)?;
-            replace_file(path, &seal(&payload))?;
+            replace_file(path, &seal_encoded(payload))?;
             cold_ladder_resume(pes, &system, options, &betas, route, path, b"options")
         };
         let strict_path = std::env::temp_dir().join(format!("sicd-strict-{}", std::process::id()));
@@ -20475,7 +20908,7 @@ pub(crate) mod tests {
         magic[0] = b'X';
         expect_runtime(open_sealed(&magic).unwrap_err(), "magic")?;
         expect_runtime(
-            open_sealed(&seal_version(10, payload)).unwrap_err(),
+            open_sealed(&seal_version(11, payload)).unwrap_err(),
             "version",
         )?;
         let mut crc = sealed.clone();
@@ -20861,8 +21294,9 @@ pub(crate) mod tests {
             &path,
             b"coupled-well",
         )?;
-        let full_bytes = encode_ladder(b"coupled-well", &system, &options, route, &betas, &full)?;
-        let resumed_bytes =
+        let (full_bytes, _) =
+            encode_ladder(b"coupled-well", &system, &options, route, &betas, &full)?;
+        let (resumed_bytes, _) =
             encode_ladder(b"coupled-well", &system, &options, route, &betas, &resumed)?;
         let identical = full_bytes == resumed_bytes;
         eprintln!(
@@ -20997,6 +21431,9 @@ pub(crate) mod tests {
             sector_dirichlet_cond: None,
             sector_neumann_cond: None,
             sector_kink_schur_abs: None,
+            map: ColdMap::Chirp,
+            amplitude_mode: AmplitudeMode::None,
+            amplitude: 0.0,
         }
     }
 
@@ -23268,6 +23705,134 @@ pub(crate) mod tests {
         }
     }
 
+    /// Gap `5e-5 - (-4.4e-22)` rounds onto `5e-5`. With `fine.bar = 5e-5`
+    /// the outward gap plus that bar sits above the certification bar.
+    #[test]
+    fn an_inexact_step_gap_that_rounds_onto_the_bar_is_refused() {
+        let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+        let half = 5.0e-5;
+        let doubled = -4.4e-22;
+        let fine = ColdRate {
+            log_kappa: half,
+            bar: half,
+            ..blank_rate()
+        };
+        match step_pair_rate(fine, doubled) {
+            Err(SiError::FdJet(FdJetRefusal::HessianStepBar {
+                log_kappa,
+                log_kappa_doubled,
+                bar,
+                limit: refused_limit,
+            })) => {
+                assert_eq!(log_kappa.to_bits(), half.to_bits());
+                assert_eq!(log_kappa_doubled.to_bits(), doubled.to_bits());
+                assert_eq!(refused_limit, limit);
+                assert_eq!(
+                    bar.to_bits(),
+                    crate::bound::add_bar(half, half.next_up()).to_bits()
+                );
+                assert!(bar > limit);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Gap `1e-4 - (-4.4e-22)` rounds onto `1e-4`. With a zero fine bar the
+    /// outward gap sits above the certification bar.
+    #[test]
+    fn an_inexact_full_bar_step_gap_is_refused() {
+        let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+        let doubled = -4.4e-22;
+        let nearest = (limit - doubled).abs();
+        assert_eq!(nearest.to_bits(), limit.to_bits());
+        let fine = ColdRate {
+            log_kappa: limit,
+            bar: 0.0,
+            ..blank_rate()
+        };
+        match step_pair_rate(fine, doubled) {
+            Err(SiError::FdJet(FdJetRefusal::HessianStepBar {
+                log_kappa,
+                log_kappa_doubled,
+                bar,
+                limit: refused_limit,
+            })) => {
+                assert_eq!(log_kappa.to_bits(), limit.to_bits());
+                assert_eq!(log_kappa_doubled.to_bits(), doubled.to_bits());
+                assert_eq!(refused_limit, limit);
+                assert_eq!(bar.to_bits(), limit.next_up().to_bits());
+                assert!(bar > limit);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `fine.bar` is the certification bar and the step gap is the exact
+    /// `4.4e-22` that a nearest sum loses. The outward sum refuses.
+    #[test]
+    fn an_inexact_step_pair_sum_on_the_bar_is_refused() {
+        let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+        let doubled: f64 = -4.4e-22;
+        let gap = doubled.abs();
+        assert_eq!((limit + gap).to_bits(), limit.to_bits());
+        let fine = ColdRate {
+            log_kappa: 0.0,
+            bar: limit,
+            ..blank_rate()
+        };
+        match step_pair_rate(fine, doubled) {
+            Err(SiError::FdJet(FdJetRefusal::HessianStepBar {
+                log_kappa,
+                log_kappa_doubled,
+                bar,
+                limit: refused_limit,
+            })) => {
+                assert_eq!(log_kappa.to_bits(), 0.0_f64.to_bits());
+                assert_eq!(log_kappa_doubled.to_bits(), doubled.to_bits());
+                assert_eq!(refused_limit, limit);
+                assert_eq!(bar.to_bits(), limit.next_up().to_bits());
+                assert!(bar > limit);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `fine.bar = 0x3f0cd5f99c38b03c`, `log_kappa = 0x3f0a36e2eb1c433e`,
+    /// `log_kappa_doubled = 0x3ed4f8b588e368ff`. The nearest gap plus
+    /// `fine.bar` has the bits of the certification bar. The outward gap
+    /// steps over it.
+    #[test]
+    fn an_inexact_step_gap_across_a_decade_is_refused() {
+        let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+        let log_kappa = f64::from_bits(0x3f0a36e2eb1c433e);
+        let doubled = f64::from_bits(0x3ed4f8b588e368ff);
+        let fine_bar = f64::from_bits(0x3f0cd5f99c38b03c);
+        let nearest = (log_kappa - doubled).abs();
+        assert_eq!(
+            crate::bound::add_bar(fine_bar, nearest).to_bits(),
+            limit.to_bits()
+        );
+        let fine = ColdRate {
+            log_kappa,
+            bar: fine_bar,
+            ..blank_rate()
+        };
+        match step_pair_rate(fine, doubled) {
+            Err(SiError::FdJet(FdJetRefusal::HessianStepBar {
+                log_kappa: got_kappa,
+                log_kappa_doubled,
+                bar,
+                limit: refused_limit,
+            })) => {
+                assert_eq!(got_kappa.to_bits(), log_kappa.to_bits());
+                assert_eq!(log_kappa_doubled.to_bits(), doubled.to_bits());
+                assert_eq!(refused_limit, limit);
+                assert!(bar > limit, "bar {bar:e}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn proton_rate(minimum_cosines: Option<usize>) -> ColdRate {
         proton_rate_at(150.0, minimum_cosines)
     }
@@ -23428,6 +23993,9 @@ pub(crate) mod tests {
                 sector_dirichlet_cond,
                 sector_neumann_cond,
                 sector_kink_schur_abs,
+                map: _,
+                amplitude_mode: _,
+                amplitude,
             } = rate;
             for (field, value) in [
                 ("log_kappa", *log_kappa),
@@ -23450,6 +24018,7 @@ pub(crate) mod tests {
                 ("morse_hessian_cond", *morse_hessian_cond),
                 ("morse_kink_schur", *morse_kink_schur),
                 ("spectrum_bar", *spectrum_bar),
+                ("amplitude", *amplitude),
             ] {
                 assert_finite(value, field);
             }
@@ -26583,6 +27152,9 @@ pub(crate) mod tests {
             sector_dirichlet_cond: None,
             sector_neumann_cond: None,
             sector_kink_schur_abs: None,
+            map: ColdMap::Chirp,
+            amplitude_mode: AmplitudeMode::None,
+            amplitude: 0.0,
         }
     }
 
@@ -28255,6 +28827,7 @@ pub(crate) mod tests {
                 b_int: 0.0,
                 path: vec![0.0; nodes * masses.len()],
                 gradient: Vec::new(),
+                action_width: 0.0,
             },
             rq: Vec::new(),
             rq_lam: Vec::new(),
@@ -31920,7 +32493,13 @@ pub(crate) mod tests {
                 shorten_overshoot: false,
                 trace: None,
             };
-            let (point, null) = crossover_start(&machine, &saddle.vectors[at], lam_c, k0)?;
+            let (point, null) = crossover_start(
+                &machine,
+                &saddle.vectors[at],
+                lam_c,
+                k0,
+                opening_map(&ColdOptions::default())?,
+            )?;
             let half = std::f64::consts::FRAC_1_SQRT_2;
             let tangent = Tangent {
                 q: null.q.iter().map(|v| v * half).collect(),
@@ -32349,7 +32928,7 @@ pub(crate) mod tests {
                 }
             })
             .collect();
-        let (kinetic, node_weights, node_cosines) = operator_nodes(&grid, k_count);
+        let (kinetic, node_weights, node_cosines) = operator_nodes(&grid, k_count)?;
         let column: Vec<f64> = (0..n)
             .map(|i| ((i * 5 + 1) % 7) as f64 / 7.0 - 0.3)
             .collect();
@@ -32458,7 +33037,7 @@ pub(crate) mod tests {
             let coeff: Vec<f64> = (0..n).map(|i| 0.05 * (i as f64 - 1.5)).collect();
             let eval =
                 chirp::evaluate(&coeff, k_count, masses, &grid, 0.0, &mut pes, &mut counter)?;
-            let (kinetic, node_weights, node_cosines) = operator_nodes(&grid, k_count);
+            let (kinetic, node_weights, node_cosines) = operator_nodes(&grid, k_count)?;
             let column: Vec<f64> = (0..n).map(|i| 0.1 + 0.01 * i as f64).collect();
             let row: Vec<f64> = (0..n).map(|i| 0.2 - 0.01 * i as f64).collect();
             let op = BorderedOperator {
@@ -33174,6 +33753,7 @@ pub(crate) mod tests {
                     b_int: 0.0,
                     path: vec![0.0],
                     gradient: vec![0.0],
+                    action_width: 0.0,
                 },
                 rq: vec![0.0; 3],
                 rq_lam: vec![0.0; 3],
@@ -34996,6 +35576,7 @@ pub(crate) mod tests {
                     b_int: 0.0,
                     path: vec![0.0],
                     gradient: vec![0.0],
+                    action_width: 0.0,
                 },
                 rq: vec![0.0; 3],
                 rq_lam: vec![0.0; 3],
@@ -35858,6 +36439,417 @@ pub(crate) mod tests {
 
     fn point_masses_with(first: f64) -> [f64; 2] {
         [first, 9.0]
+    }
+
+    /// `a = 1e-4`, `c = (0, 1)`, identity `m = 32`, `beta = 2 pi`,
+    /// `V = (x^2 - 1)^2 / 4`.
+    ///
+    /// The envelope orbit and the plain orbit differ by
+    /// `delta(phase - S) = -1.071e-4`. Action and prefactor share one
+    /// `A(phi) cos` sample, and orbit motion reads that sample.
+    /// `NumericRefusal::UncertifiedRate` refuses when that sample stays
+    /// unavailable.
+    #[test]
+    fn an_envelope_witness_shares_the_prefactor_orbit() -> Result<(), SiError> {
+        let pi = std::f64::consts::PI;
+        let beta = 2.0 * pi;
+        let panels = 32;
+        let coefficient = 1.0e-4;
+        let map =
+            ChirpMap::plain(0.5 * pi)?.with_amplitude(AmplitudeMode::Envelope, coefficient)?;
+        let grid = ChirpGrid::new(map, beta, panels)?;
+        let plain = ChirpGrid::identity(panels, beta)?;
+        let coeff = [0.0_f64, 1.0];
+        let masses = [1.0];
+        let e_ts = 0.25;
+        let mut counter = CallCounter::default();
+        let shared = match chirp::evaluate(
+            &coeff,
+            2,
+            &masses,
+            &grid,
+            e_ts,
+            &mut OneDimensionalWell,
+            &mut counter,
+        ) {
+            Ok(eval) => eval,
+            Err(SiError::Numeric(NumericRefusal::UncertifiedRate)) => {
+                return Err(SiError::runtime(
+                    "envelope witness returned NumericRefusal::UncertifiedRate",
+                ));
+            }
+            Err(other) => {
+                return Err(SiError::runtime(format!(
+                    "envelope witness action returned {other:?}"
+                )))
+            }
+        };
+        let omega = grid.rate[0];
+        for t in 0..grid.nodes() {
+            let orbit = cosine_series(&coeff, 2, 1, map, grid.phi[t], 0);
+            let slope = cosine_series(&coeff, 2, 1, map, grid.phi[t], 1);
+            let action_slope = chirp::grid_series(&coeff, 2, 1, &grid, 1)?;
+            if orbit[0].to_bits() != shared.path[t].to_bits()
+                || slope[0].to_bits() != action_slope[t].to_bits()
+            {
+                return Err(SiError::runtime(format!(
+                    "prefactor sample {} slope {} missed the action path {} slope {}",
+                    orbit[0], slope[0], shared.path[t], action_slope[t]
+                )));
+            }
+            let (position, _, _) = orbit_motion(&coeff, 2, 1, map, omega, grid.tau[t])?;
+            if (position[0] - shared.path[t]).abs() > 1.0e-12 {
+                return Err(SiError::runtime(format!(
+                    "DTN orbit {} missed the action path {}",
+                    position[0], shared.path[t]
+                )));
+            }
+        }
+        let phase = spectral::thermal_phase(shared.b_int)?;
+        let mut bare_counter = CallCounter::default();
+        let bare = chirp::evaluate(
+            &coeff,
+            2,
+            &masses,
+            &plain,
+            e_ts,
+            &mut OneDimensionalWell,
+            &mut bare_counter,
+        )?;
+        let bare_phase = spectral::thermal_phase(bare.b_int)?;
+        let delta = (phase - shared.action) - (bare_phase - bare.action);
+        let witness = -1.071e-4;
+        if (delta - witness).abs() > 5.0e-8 {
+            return Err(SiError::runtime(format!(
+                "envelope witness delta(phase - S) {delta:.6e} missed {witness:.3e}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// `m = 32`, `a = 1/2`, `c = (0.2, 1)`, `k = 4` moved `phase - S` by
+    /// `9.97e-2` when every sample was divided by `A(phi)`. `a = 1e-4`,
+    /// `c = (1, 1)` moved it by `4.71e-4`. The reprojected series now
+    /// recovers the coefficients, and an envelope orbit stores that same
+    /// series for the action and the prefactor.
+    #[test]
+    fn an_envelope_reprojection_shares_the_action_series() -> Result<(), SiError> {
+        let half = envelope_projection_gap(0.5, &[0.2, 1.0, 0.0, 0.0])?;
+        let mode = envelope_projection_gap(0.5, &[0.2, 0.0, 0.0, 0.0, 1.0])?;
+        let small = envelope_projection_gap(1.0e-4, &[1.0, 1.0])?;
+        let limit = 1.0e-8;
+        if half.abs() > limit || mode.abs() > limit || small.abs() > limit {
+            return Err(SiError::runtime(format!(
+                "envelope projection gaps {half:.6e} {mode:.6e} {small:.6e} exceeded {limit:.1e}"
+            )));
+        }
+        let pi = std::f64::consts::PI;
+        let beta = 2.0 * pi;
+        let coefficient = 0.5;
+        let map =
+            ChirpMap::plain(0.5 * pi)?.with_amplitude(AmplitudeMode::Envelope, coefficient)?;
+        let grid = ChirpGrid::new(map, beta, 32)?;
+        let coeff = [0.2_f64, 1.0, 0.0, 0.0];
+        let mut counter = CallCounter::default();
+        let shared = chirp::evaluate(
+            &coeff,
+            coeff.len(),
+            &[1.0],
+            &grid,
+            0.25,
+            &mut OneDimensionalWell,
+            &mut counter,
+        )?;
+        let (kept, count) = stored_orbit_coefficients(&coeff, coeff.len(), &shared, &grid, 1)?;
+        if count != coeff.len() || kept.as_slice() != coeff {
+            return Err(SiError::runtime(
+                "envelope orbit stored a series other than the evaluated coefficients",
+            ));
+        }
+        Ok(())
+    }
+
+    fn envelope_projection_gap(coefficient: f64, coeff: &[f64]) -> Result<f64, SiError> {
+        let pi = std::f64::consts::PI;
+        let beta = 2.0 * pi;
+        let map =
+            ChirpMap::plain(0.5 * pi)?.with_amplitude(AmplitudeMode::Envelope, coefficient)?;
+        let grid = ChirpGrid::new(map, beta, 32)?;
+        let masses = [1.0];
+        let mut counter = CallCounter::default();
+        let shared = chirp::evaluate(
+            coeff,
+            coeff.len(),
+            &masses,
+            &grid,
+            0.25,
+            &mut OneDimensionalWell,
+            &mut counter,
+        )?;
+        let projected = chirp::coefficients_on_grid(&shared.path, coeff.len(), 1, &grid)?;
+        let mut replay_counter = CallCounter::default();
+        let replay = chirp::evaluate(
+            &projected,
+            coeff.len(),
+            &masses,
+            &grid,
+            0.25,
+            &mut OneDimensionalWell,
+            &mut replay_counter,
+        )?;
+        let shared_phase = spectral::thermal_phase(shared.b_int)? - shared.action;
+        let replay_phase = spectral::thermal_phase(replay.b_int)? - replay.action;
+        Ok(replay_phase - shared_phase)
+    }
+
+    #[test]
+    fn an_envelope_cold_rate_samples_its_own_basis() -> Result<(), SiError> {
+        let mut rate = blank_rate();
+        rate.k_count = 2;
+        rate.coeff = vec![0.2, 1.0];
+        rate.amplitude_mode = AmplitudeMode::Envelope;
+        rate.amplitude = 0.5;
+        rate.theta_star = 0.5 * std::f64::consts::PI;
+        rate.sigma = 0.5;
+        rate.map = ColdMap::Chirp;
+        let period = 2.0 * std::f64::consts::PI;
+        let mut orbit = crate::rpipc::spectral_orbit(&rate, period, 1)?;
+        let map = ChirpMap::from_parts(
+            false,
+            rate.theta_star,
+            rate.sigma,
+            AmplitudeMode::Envelope,
+            rate.amplitude,
+        )?;
+        let mut differed = false;
+        for step in 0..8 {
+            let tau = period * step as f64 / 8.0;
+            let theta = tau.rem_euclid(period);
+            let folded = if theta > std::f64::consts::PI {
+                period - theta
+            } else {
+                theta
+            };
+            let phi = map.forward(folded)?;
+            let expected =
+                map.basis(0, phi, 0) * rate.coeff[0] + map.basis(1, phi, 0) * rate.coeff[1];
+            let plain = rate.coeff[0] + phi.cos() * rate.coeff[1];
+            let got = orbit(tau)?;
+            if got[0].to_bits() != expected.to_bits() {
+                return Err(SiError::runtime(format!(
+                    "envelope sample {} missed the basis value {expected}",
+                    got[0]
+                )));
+            }
+            if got[0].to_bits() != plain.to_bits() {
+                differed = true;
+            }
+        }
+        if !differed {
+            return Err(SiError::runtime(
+                "envelope samples matched the plain cosine at every node",
+            ));
+        }
+        let mut plain_rate = rate.clone();
+        plain_rate.amplitude_mode = AmplitudeMode::None;
+        plain_rate.amplitude = 0.0;
+        let mut plain_orbit = crate::rpipc::spectral_orbit(&plain_rate, period, 1)?;
+        let none = ChirpMap::from_parts(
+            false,
+            plain_rate.theta_star,
+            plain_rate.sigma,
+            AmplitudeMode::None,
+            0.0,
+        )?;
+        for step in 0..8 {
+            let tau = period * step as f64 / 8.0;
+            let theta = tau.rem_euclid(period);
+            let folded = if theta > std::f64::consts::PI {
+                period - theta
+            } else {
+                theta
+            };
+            let phi = none.forward(folded)?;
+            let expected = plain_rate.coeff[0] + phi.cos() * plain_rate.coeff[1];
+            let got = plain_orbit(tau)?;
+            if got[0].to_bits() != expected.to_bits() {
+                return Err(SiError::runtime(format!(
+                    "plain sample {} missed the cosine value {expected}",
+                    got[0]
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `a = 1/2`, `k = 1`, `phi = 0`: the envelope sample is 1.5 and the bare
+    /// cosine is 1. For `V = x^2/2` that is a node potential gap of 0.625.
+    #[test]
+    fn an_envelope_sample_matches_the_action_basis() -> Result<(), SiError> {
+        let map = ChirpMap::from_parts(
+            false,
+            0.5 * PI,
+            (2.0 * PI / 3.0).sin(),
+            AmplitudeMode::Envelope,
+            0.5,
+        )?;
+        let coeff = [0.0_f64, 1.0];
+        let orbit = cosine_series(&coeff, 2, 1, map, 0.0, 0);
+        if (orbit[0] - 1.5).abs() > 1.0e-15 {
+            return Err(SiError::runtime(format!(
+                "envelope sample {} missed 1.5",
+                orbit[0]
+            )));
+        }
+        let bare = 1.0_f64;
+        let gap = 0.5 * (orbit[0] * orbit[0] - bare * bare);
+        if (gap - 0.625).abs() > 1.0e-12 {
+            return Err(SiError::runtime(format!(
+                "node potential gap {gap} missed 0.625"
+            )));
+        }
+        let narrow = ChirpMap::from_parts(
+            false,
+            0.5 * PI,
+            (2.0 * PI / 3.0).sin(),
+            AmplitudeMode::Envelope,
+            -0.5,
+        )?;
+        let sample = narrow.basis(1, 0.0, 0);
+        if (sample - 0.5).abs() > 1.0e-15 {
+            return Err(SiError::runtime(format!(
+                "narrow envelope sample {sample} missed 0.5"
+            )));
+        }
+        let plain_weight = bare * bare;
+        let envelope_weight = sample * sample;
+        if (plain_weight / envelope_weight - 4.0).abs() > 1.0e-12 {
+            return Err(SiError::runtime(format!(
+                "plain weight {plain_weight} over envelope weight {envelope_weight} missed 4"
+            )));
+        }
+        // V = x^4/4 has V'' = 3 x^2. The plain node is 1 and the envelope node is 1/2.
+        let vpp_plain = 3.0 * plain_weight;
+        let vpp_envelope = 3.0 * envelope_weight;
+        if (vpp_plain - 3.0).abs() > 1.0e-15 || (vpp_envelope - 0.75).abs() > 1.0e-15 {
+            return Err(SiError::runtime(format!(
+                "V'' plain {vpp_plain} envelope {vpp_envelope} missed 3 and 3/4"
+            )));
+        }
+        Ok(())
+    }
+
+    fn expect_chirp_none_refusal(rate: &ColdRate) -> Result<(), SiError> {
+        let masses = [1.0];
+        let seed = [0.0];
+        let system = crate::gamma2::Gamma2System {
+            masses: &masses,
+            reactant_seed: &seed,
+        };
+        let mut pes = crate::quantum_rate::Eckart::from_opacity(12.0, 300.0)?;
+        let detail = "the chirped Wick route requires a Chirp/None cold representation";
+        match crate::gamma2::orbit_wick_chirped_estimate(rate, 1.0, system, &mut pes) {
+            Err(SiError::RouteUnavailable {
+                surface,
+                detail: got,
+            }) if surface == "cold Gamma2" && got == detail => Ok(()),
+            other => Err(SiError::runtime(format!("Wick route returned {other:?}"))),
+        }
+    }
+
+    #[test]
+    fn a_non_chirp_none_wick_route_returns_route_unavailable() -> Result<(), SiError> {
+        let mut envelope = blank_rate();
+        envelope.amplitude_mode = AmplitudeMode::Envelope;
+        envelope.amplitude = 0.5;
+        expect_chirp_none_refusal(&envelope)?;
+        let mut plain = blank_rate();
+        plain.map = ColdMap::Plain;
+        expect_chirp_none_refusal(&plain)?;
+        let mut weighted = blank_rate();
+        weighted.amplitude_mode = AmplitudeMode::WeightedGram;
+        weighted.amplitude = 0.25;
+        expect_chirp_none_refusal(&weighted)
+    }
+
+    /// Envelope and Plain rates miss Chirp with amplitude None, so the
+    /// continuum threshold returns [`SiError::RouteUnavailable`].
+    #[test]
+    fn a_non_chirp_none_continuum_threshold_returns_route_unavailable() {
+        struct Silent;
+        impl crate::pes::Pes for Silent {
+            fn evaluate(
+                &mut self,
+                _xs: &[f64],
+                n_geom: usize,
+                n_dof: usize,
+                _deriv: u8,
+            ) -> crate::pes::PesDeriv {
+                crate::pes::PesDeriv {
+                    energy: vec![0.0; n_geom],
+                    gradient: Some(vec![0.0; n_geom * n_dof]),
+                    hessian: None,
+                }
+            }
+        }
+        let detail = "the continuum threshold requires a Chirp/None cold representation";
+        let mut envelope = blank_rate();
+        envelope.amplitude_mode = AmplitudeMode::Envelope;
+        envelope.amplitude = 0.5;
+        let mut plain = blank_rate();
+        plain.map = ColdMap::Plain;
+        for rate in [envelope, plain] {
+            let mut pes = Silent;
+            match crate::net_saddle::geometry(&mut pes, &rate, 1.0, &[1.0]) {
+                Err(SiError::RouteUnavailable {
+                    surface,
+                    detail: got,
+                }) if surface == "cold continuum threshold" && got == detail => {}
+                Err(other) => panic!("{other:?}"),
+                Ok(_) => panic!("continuum geometry returned a threshold"),
+            }
+        }
+    }
+
+    #[test]
+    fn eckart_294k_envelope_matches_the_referee_for_every_amplitude() -> Result<(), SiError> {
+        use crate::quantum_rate::{cold_eckart_rate_with_options, semiclassical_eckart_rate, Eckart};
+        let barrier = Eckart::from_opacity(12.0, 300.0)?;
+        let referee = 2.5027620539035593_f64;
+        let analytic = semiclassical_eckart_rate(&barrier, 294.0)?;
+        let analytic_gap = (analytic - referee).abs();
+        if analytic_gap > analytic.abs() * f64::EPSILON {
+            return Err(SiError::runtime(format!(
+                "semiclassical 294 K referee was {analytic}, expected {referee}"
+            )));
+        }
+        let zero = cold_eckart_rate_with_options(&barrier, 294.0, ColdOptions::default())?;
+        let zero_gap = (zero.log_kappa - referee).abs();
+        if zero_gap > zero.conversion_bar || zero.bar > crate::hill::LN_KAPPA_CERTIFICATION_BAR {
+            return Err(SiError::runtime(format!(
+                "Eckart 294 K a=0 ln kappa {} missed {referee} by {zero_gap:.6e}, bar {}, conversion_bar {}",
+                zero.log_kappa, zero.bar, zero.conversion_bar
+            )));
+        }
+        for coefficient in [-0.5_f64, -0.25, 0.0, 0.25, 0.5] {
+            let mut options = ColdOptions::default();
+            options.amplitude = AmplitudeMode::Envelope;
+            options.amplitude_coefficient = coefficient;
+            let rate = cold_eckart_rate_with_options(&barrier, 294.0, options)?;
+            let pair = (rate.log_kappa - zero.log_kappa).abs();
+            let pair_bar = rate.conversion_bar.max(zero.conversion_bar);
+            let referee_gap = (rate.log_kappa - referee).abs();
+            if pair > pair_bar
+                || referee_gap > rate.conversion_bar
+                || rate.bar > crate::hill::LN_KAPPA_CERTIFICATION_BAR
+            {
+                return Err(SiError::runtime(format!(
+                    "Eckart 294 K a={coefficient} ln kappa {} missed a=0 {} by {pair:.6e} (bar {pair_bar:.6e}) and referee {referee} by {referee_gap:.6e} (bar {:.6e})",
+                    rate.log_kappa, zero.log_kappa, rate.conversion_bar
+                )));
+            }
+        }
+        Ok(())
     }
 
     #[test]

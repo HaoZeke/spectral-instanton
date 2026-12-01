@@ -1854,6 +1854,24 @@ pub(crate) fn fold_half_period(theta: f64) -> f64 {
     }
 }
 
+fn cosine_series_on_map(
+    coeff: &[f64],
+    k_count: usize,
+    d: usize,
+    map: ChirpMap,
+    phi: f64,
+    order: u32,
+) -> Vec<f64> {
+    let mut out = vec![0.0; d];
+    for k in 0..k_count {
+        let sample = map.basis(k, phi, order);
+        for coordinate in 0..d {
+            out[coordinate] += coeff[k * d + coordinate] * sample;
+        }
+    }
+    out
+}
+
 fn orbit_point(
     coeff: &[f64],
     k_count: usize,
@@ -1866,7 +1884,7 @@ fn orbit_point(
         None => Ok(cosine_point(coeff, k_count, d, beta, tau)),
         Some(map) => {
             let phi = map.forward(fold_half_period(2.0 * PI * tau / beta))?;
-            Ok(crate::spectral::cosine_at(coeff, k_count, d, &[phi]))
+            Ok(cosine_series_on_map(coeff, k_count, d, map, phi, 0))
         }
     }
 }
@@ -1892,7 +1910,7 @@ fn orbit_velocity(
     let dphi_dtau = direction * (2.0 * PI / beta) / stretch;
     let mut velocity = vec![0.0; d];
     for k in 1..k_count {
-        let weight = -(k as f64) * (k as f64 * phi).sin() * dphi_dtau;
+        let weight = map.basis(k, phi, 1) * dphi_dtau;
         for coordinate in 0..d {
             velocity[coordinate] += weight * coeff[k * d + coordinate];
         }

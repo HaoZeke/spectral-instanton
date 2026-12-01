@@ -1487,15 +1487,12 @@ fn gamma2_ladder(run_proton: bool, run_cbe: bool, run_proton_10k: bool) -> Resul
             }
         };
         match orbit_wick_chirped_reduced_estimate(
-            &row.coeff,
-            row.k_count,
+            &row,
             beta,
             Gamma2System {
                 masses: &masses,
                 reactant_seed,
             },
-            row.theta_star,
-            row.sigma,
             &mut pes,
         ) {
             Ok(_) | Err(SiError::Gamma2(Gamma2Refusal::AsymptoticRate { .. })) => {
@@ -1575,15 +1572,12 @@ fn gamma2_ladder(run_proton: bool, run_cbe: bool, run_proton_10k: bool) -> Resul
                 row.log_kappa, row.log_det, row.k_count
             );
             match orbit_wick_chirped_estimate(
-                &row.coeff,
-                row.k_count,
+                &row,
                 beta,
                 Gamma2System {
                     masses: &masses,
                     reactant_seed: &reactant,
                 },
-                row.theta_star,
-                row.sigma,
                 &mut pes,
             ) {
                 Ok(_) | Err(SiError::Gamma2(Gamma2Refusal::AsymptoticRate { .. })) => {

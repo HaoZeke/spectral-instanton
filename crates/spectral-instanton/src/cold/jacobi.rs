@@ -802,7 +802,13 @@ pub fn jacobi_orbit<P: Pes>(
         shorten_overshoot: false,
         trace: None,
     };
-    let (point, tangent) = crossover_start(&machine, &saddle.vectors[at], lam_c, k0)?;
+    let (point, tangent) = crossover_start(
+        &machine,
+        &saddle.vectors[at],
+        lam_c,
+        k0,
+        super::opening_map(&options)?,
+    )?;
     let mut radius = RtrRadius::new(lam_max - lam_c);
     let mut quadratic: Option<f64> = None;
     let mut rungs = 0usize;
@@ -956,7 +962,13 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             shorten_overshoot: false,
             trace: None,
         };
-        let (mut point, mut tangent) = crossover_start(&machine, &saddle.vectors[at], lam_c, k0)?;
+        let (mut point, mut tangent) = crossover_start(
+            &machine,
+            &saddle.vectors[at],
+            lam_c,
+            k0,
+            super::opening_map(&options)?,
+        )?;
         let plan = MarchPlan {
             lam_target,
             grid_map: options.grid_map,

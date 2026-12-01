@@ -333,15 +333,12 @@ fn molecular<P: MolecularRate + Send>(
             }
         };
         let gamma = orbit_wick_chirped_estimate(
-            &rate.coeff,
-            rate.k_count,
+            &rate,
             beta,
             Gamma2System {
                 masses,
                 reactant_seed: reactant,
             },
-            rate.theta_star,
-            rate.sigma,
             pes,
         )
         .and_then(|g| cumulant_resummed_estimate(g, 1.0).map(|c| (g, c)));

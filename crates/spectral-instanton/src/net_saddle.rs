@@ -2088,13 +2088,13 @@ pub fn uniform_eckart_factor(
     })
 }
 
-struct Geometry {
+pub(crate) struct Geometry {
     energy: f64,
     spread: f64,
     ends: Vec<Vec<f64>>,
 }
 
-fn geometry<P: Pes>(
+pub(crate) fn geometry<P: Pes>(
     pes: &mut P,
     rate: &ColdRate,
     beta: f64,
@@ -2108,6 +2108,16 @@ fn geometry<P: Pes>(
     }
     if !gt(beta, 0.0) {
         return Err(SiError::value("cold orbit period"));
+    }
+    if rate.map != crate::cold::ColdMap::Chirp
+        || rate.amplitude_mode != crate::cold::AmplitudeMode::None
+    {
+        return Err(SiError::RouteUnavailable {
+            surface: std::borrow::Cow::Borrowed("cold continuum threshold"),
+            detail: std::borrow::Cow::Borrowed(
+                "the continuum threshold requires a Chirp/None cold representation",
+            ),
+        });
     }
     let m = dealias_m(rate.k_count);
     let map = crate::chirp::ChirpMap::new(rate.theta_star, rate.sigma)?;

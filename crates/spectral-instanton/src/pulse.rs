@@ -646,18 +646,26 @@ pub fn evaluate<P: Pes>(
     let xphi = chirp::phi_derivative(coeff, k_count, d, grid.m)?;
     let mut action = 0.0;
     let mut b_int = 0.0;
+    let mut priced = crate::bound::ActionBound::new();
     for t in 0..nodes {
         let mut density = 0.0;
+        let mut wide_density = crate::bound::Density::zero();
         for a in 0..d {
-            density += masses[a] * xphi[t * d + a] * xphi[t * d + a];
+            let sample = xphi[t * d + a];
+            density += masses[a] * sample * sample;
+            let _ = wide_density.include(masses[a], sample);
         }
         let w = 2.0 * grid.weights[t];
         b_int += w * density * grid.rate[t];
         action += w * (0.5 * density * grid.rate[t] + (got.energy[t] - e_ts) / grid.rate[t]);
+        let _ = priced.include_node(&wide_density, got.energy[t], e_ts, w, grid.rate[t]);
     }
     if !action.is_finite() || !b_int.is_finite() {
         return Err(SiError::runtime("the pulse-shaped action is not finite"));
     }
+    // The pulse sum uses the chirp action enclosure. A non-finite action
+    // refuses here, so the returned width stays finite.
+    let action_width = priced.error(action)?;
     let mut residual = pot.clone();
     let mut residual_log_beta = pot;
     for i in 0..residual.len() {
@@ -673,6 +681,7 @@ pub fn evaluate<P: Pes>(
         b_int,
         path,
         gradient,
+        action_width,
     })
 }
 
@@ -1586,6 +1595,7 @@ mod tests {
             b_int: 4.0,
             path: vec![0.0; coarse_grid.nodes()],
             gradient: vec![0.0; coarse_grid.nodes()],
+            action_width: 0.0,
         };
         let fine_eval = chirp::ChirpEval {
             residual: vec![0.0; 2 * k],
@@ -1594,6 +1604,7 @@ mod tests {
             b_int: 4.0 + 2.0e-7,
             path: vec![0.0; 4 * k + 1],
             gradient: vec![0.0; 4 * k + 1],
+            action_width: 0.0,
         };
         let mut fine_rq = vec![0.0; 2 * k];
         fine_rq[k] = 3.0e-6;
@@ -1988,6 +1999,7 @@ mod tests {
             b_int: 1.0,
             path: vec![0.0; 1],
             gradient: vec![0.0; 1],
+            action_width: 0.0,
         };
         assert_value(
             derive_truncation_bar(&TruncationInput {
@@ -2095,6 +2107,7 @@ mod tests {
         };
         let mut counter = CallCounter::default();
         let eval = evaluate(&coeff, k_count, &masses, &grid, 0.0, &mut pes, &mut counter).unwrap();
+        assert!(eval.action_width.is_finite() && eval.action_width > 0.0);
         let lc = apply_l(&coeff);
         let jv = jacobian_matvec(
             &eval.path,

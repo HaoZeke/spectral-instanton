@@ -1360,6 +1360,8 @@ pub enum NumericRefusal {
     NonFiniteResidual,
     /// A field of a stored successful rate was NaN or infinite.
     NonFiniteStoredRate,
+    /// The cold-rate error bar is not finite or is above the certification bar.
+    UncertifiedRate,
 }
 
 /// A checkpoint that does not belong to the caller or the resume call, or
@@ -2321,6 +2323,9 @@ impl fmt::Display for SiError {
             }
             SiError::Numeric(NumericRefusal::NonFiniteStoredRate) => {
                 f.write_str("a stored cold rate was not finite")
+            }
+            SiError::Numeric(NumericRefusal::UncertifiedRate) => {
+                f.write_str("the cold rate bound is not certified")
             }
             SiError::Checkpoint(CheckpointRefusal::Model) => {
                 f.write_str("cold checkpoint is for a different model")

@@ -20,7 +20,6 @@ use crate::cold::ColdRate;
 use crate::error::{RpiPcRefusal, SiError};
 use crate::linalg;
 use crate::pes::{Pes, Phase};
-use crate::spectral::cosine_at;
 
 const PI: f64 = std::f64::consts::PI;
 const MAX_NEWTON: usize = 64;
@@ -127,13 +126,27 @@ pub fn spectral_orbit(
     if !(period.is_finite() && period > 0.0) {
         return Err(SiError::value("spectral orbit period must be positive"));
     }
-    let map = ChirpMap::new(rate.theta_star, rate.sigma)?;
+    let map = ChirpMap::from_parts(
+        rate.map == crate::cold::ColdMap::Plain,
+        rate.theta_star,
+        rate.sigma,
+        rate.amplitude_mode,
+        rate.amplitude,
+    )?;
     let omega = 2.0 * PI / period;
+    let k_count = rate.k_count;
     Ok(move |tau: f64| {
         let theta = (omega * tau).rem_euclid(2.0 * PI);
         let folded = if theta > PI { 2.0 * PI - theta } else { theta };
         let phi = map.forward(folded)?;
-        Ok(cosine_at(&rate.coeff, rate.k_count, dimensions, &[phi]))
+        let mut sample = vec![0.0; dimensions];
+        for k in 0..k_count {
+            let wave = map.basis(k, phi, 0);
+            for coordinate in 0..dimensions {
+                sample[coordinate] += wave * rate.coeff[k * dimensions + coordinate];
+            }
+        }
+        Ok(sample)
     })
 }
 

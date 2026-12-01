@@ -1,4 +1,10 @@
-//! Sealed cold-ladder checkpoint, SICD version 2.
+//! Sealed cold-ladder checkpoint, SICD version 11.
+//!
+//! This file is the prefix checkpoint for version 2 and version 11.
+//! Version 2 resumes on Chirp with a zero amplitude, in the ladder header
+//! and in each rate body. Version 11 stores the time map, the amplitude mode,
+//! and its coefficient in both places. Versions 3 through 10 are the ladder
+//! codec in `cold`.
 //!
 //! The file is little-endian. Twelve header bytes are the magic `SICD`, the
 //! version `u32`, and the ISO-HDLC CRC-32 of those version bytes followed by
@@ -15,14 +21,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    CarriedFallback, CertifyOptions, ColdCurvature, ColdDeterminant, ColdFluctuation, ColdGridMap,
-    ColdLadderRoute, ColdOptions, ColdRate, ColdSystem, EstimatorOptions,
+    AmplitudeMode, CarriedFallback, CertifyOptions, ColdCurvature, ColdDeterminant,
+    ColdFluctuation, ColdGridMap, ColdLadderRoute, ColdMap, ColdOptions, ColdRate, ColdSystem,
+    EstimatorOptions,
 };
 use crate::error::{CheckpointRefusal, NumericRefusal, SiError};
 use crate::newton::{KrylovSolver, LinearResidual, NewtonIterate, StepMetric};
 
 const SICD_MAGIC: &[u8; 4] = b"SICD";
-const SICD_VERSION: u32 = 2;
+const SICD_VERSION: u32 = 11;
+/// Develop files. They carry Chirp, no amplitude byte, and a zero coefficient.
+const SICD_VERSION_HISTORICAL: u32 = 2;
 /// Bytes of one Newton record when every optional field is absent.
 ///
 /// Eight `u64`/`f64` words and seven tags: the step metric, the linear
@@ -84,8 +93,8 @@ pub fn write_cold_ladder_checkpoint(
 /// Read a sealed ladder and refuse a file that does not match the caller.
 ///
 /// The result is the stored prefix. Stations that were not written are not
-/// solved here. A truncated file, a wrong magic, a version other than 2, or
-/// a checksum that does not cover the version word and the payload is
+/// solved here. A truncated file, a wrong magic, a version besides 2 or 11, or
+/// a checksum off the version word and the payload is
 /// [`SiError::Runtime`]. A different digest is [`CheckpointRefusal::Model`].
 /// A different system or option value is [`CheckpointRefusal::System`].
 /// A stored count that does not fit the unread bytes is
@@ -176,6 +185,7 @@ fn require_stored_rate(rate: &ColdRate) -> Result<(), SiError> {
     require_finite_stored(rate.cosine_tail_fraction)?;
     require_finite_stored(rate.theta_star)?;
     require_finite_stored(rate.sigma)?;
+    require_finite_stored(rate.amplitude)?;
     for value in &rate.coeff {
         require_finite_stored(*value)?;
     }
@@ -392,9 +402,9 @@ fn open_sealed(bytes: &[u8]) -> Result<(u32, &[u8]), SiError> {
     if version_crc(version, payload) != stored {
         return Err(SiError::runtime("cold checkpoint checksum does not match"));
     }
-    if version != SICD_VERSION {
+    if version != SICD_VERSION && version != SICD_VERSION_HISTORICAL {
         return Err(SiError::runtime(format!(
-            "cold checkpoint version {version} is not {SICD_VERSION}"
+            "cold checkpoint version {version} is not {SICD_VERSION_HISTORICAL} or {SICD_VERSION}"
         )));
     }
     Ok((version, payload))
@@ -525,6 +535,42 @@ fn curvature_from_tag(tag: u8) -> Result<ColdCurvature, SiError> {
     }
 }
 
+fn write_representation(out: &mut Put, map: ColdMap, mode: AmplitudeMode, coefficient: f64) {
+    out.u8(match map {
+        ColdMap::Plain => 0,
+        ColdMap::Chirp => 1,
+    });
+    out.u8(match mode {
+        AmplitudeMode::None => 0,
+        AmplitudeMode::Envelope => 1,
+        AmplitudeMode::WeightedGram => 2,
+    });
+    out.f64(coefficient);
+}
+
+fn read_representation(inp: &mut Get<'_>) -> Result<(ColdMap, AmplitudeMode, f64), SiError> {
+    let map = match inp.u8()? {
+        0 => ColdMap::Plain,
+        1 => ColdMap::Chirp,
+        _ => return Err(SiError::runtime("cold checkpoint time map is unknown")),
+    };
+    let mode = match inp.u8()? {
+        0 => AmplitudeMode::None,
+        1 => AmplitudeMode::Envelope,
+        2 => AmplitudeMode::WeightedGram,
+        _ => {
+            return Err(SiError::runtime(
+                "cold checkpoint amplitude mode is unknown",
+            ))
+        }
+    };
+    Ok((map, mode, inp.f64()?))
+}
+
+fn historical_representation() -> (ColdMap, AmplitudeMode, f64) {
+    (ColdMap::Chirp, AmplitudeMode::None, 0.0)
+}
+
 fn write_identity(
     out: &mut Put,
     digest: &[u8],
@@ -532,6 +578,7 @@ fn write_identity(
     options: &ColdOptions<'_>,
     route: ColdLadderRoute,
     betas: &[f64],
+    representation: bool,
 ) -> Result<(), SiError> {
     out.bytes(digest)?;
     put_usize(out, system.masses.len())?;
@@ -555,6 +602,14 @@ fn write_identity(
     out.flag(options.estimate.fairgrieve_jepson);
     out.flag(options.principal_axes);
     out.u8(curvature_tag(options.curvature));
+    if representation {
+        write_representation(
+            out,
+            options.map,
+            options.amplitude,
+            options.amplitude_coefficient,
+        );
+    }
     out.u8(route_tag(route));
     put_usize(out, betas.len())?;
     for beta in betas {
@@ -694,7 +749,7 @@ fn read_iterate(inp: &mut Get<'_>) -> Result<NewtonIterate, SiError> {
     })
 }
 
-fn write_rate_body(out: &mut Put, rate: &ColdRate) -> Result<(), SiError> {
+fn write_rate_body(out: &mut Put, rate: &ColdRate, representation: bool) -> Result<(), SiError> {
     out.f64(rate.log_kappa);
     out.f64(rate.bar);
     out.f64(rate.det_bar);
@@ -773,6 +828,9 @@ fn write_rate_body(out: &mut Put, rate: &ColdRate) -> Result<(), SiError> {
     out.opt_f64(rate.sector_dirichlet_cond);
     out.opt_f64(rate.sector_neumann_cond);
     out.opt_f64(rate.sector_kink_schur_abs);
+    if representation {
+        write_representation(out, rate.map, rate.amplitude_mode, rate.amplitude);
+    }
     put_usize(out, rate.newton.len())?;
     for step in &rate.newton {
         write_iterate(out, step);
@@ -821,7 +879,7 @@ fn read_newton(inp: &mut Get<'_>) -> Result<Vec<NewtonIterate>, SiError> {
     Ok(newton)
 }
 
-fn read_rate(inp: &mut Get<'_>) -> Result<ColdRate, SiError> {
+fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
     let log_kappa = inp.f64()?;
     let bar = inp.f64()?;
     let det_bar = inp.f64()?;
@@ -891,6 +949,11 @@ fn read_rate(inp: &mut Get<'_>) -> Result<ColdRate, SiError> {
     let sector_dirichlet_cond = inp.opt_f64()?;
     let sector_neumann_cond = inp.opt_f64()?;
     let sector_kink_schur_abs = inp.opt_f64()?;
+    let (map, amplitude_mode, amplitude) = if version >= SICD_VERSION {
+        read_representation(inp)?
+    } else {
+        historical_representation()
+    };
     let newton = read_newton(inp)?;
     let rate = ColdRate {
         log_kappa,
@@ -939,6 +1002,9 @@ fn read_rate(inp: &mut Get<'_>) -> Result<ColdRate, SiError> {
         sector_dirichlet_cond,
         sector_neumann_cond,
         sector_kink_schur_abs,
+        map,
+        amplitude_mode,
+        amplitude,
     };
     require_stored_rate(&rate)?;
     Ok(rate)
@@ -953,11 +1019,11 @@ fn encode_unchecked(
     rates: &[ColdRate],
 ) -> Result<Vec<u8>, SiError> {
     let mut out = Put { bytes: Vec::new() };
-    write_identity(&mut out, digest, system, options, route, betas)?;
+    write_identity(&mut out, digest, system, options, route, betas, true)?;
     put_usize(&mut out, rates.len())?;
     for rate in rates {
         out.u8(0);
-        write_rate_body(&mut out, rate)?;
+        write_rate_body(&mut out, rate, true)?;
     }
     Ok(out.bytes)
 }
@@ -970,7 +1036,7 @@ fn decode(
     route: ColdLadderRoute,
     betas: &[f64],
 ) -> Result<Vec<ColdRate>, SiError> {
-    let (_version, payload) = open_sealed(bytes)?;
+    let (version, payload) = open_sealed(bytes)?;
     let mut inp = Get {
         bytes: payload,
         at: 0,
@@ -997,6 +1063,11 @@ fn decode(
     let fairgrieve_jepson = inp.flag()?;
     let principal_axes = inp.flag()?;
     let curvature = curvature_from_tag(inp.u8()?)?;
+    let (map, amplitude, amplitude_coefficient) = if version >= SICD_VERSION {
+        read_representation(&mut inp)?
+    } else {
+        historical_representation()
+    };
     let stored_options = ColdOptions {
         minimum_cosines,
         grid_map,
@@ -1011,6 +1082,9 @@ fn decode(
         principal_axes,
         curvature,
         trace: None,
+        map,
+        amplitude,
+        amplitude_coefficient,
     };
     if !same_bits(&stored_masses, system.masses)
         || !same_bits(&stored_x, system.x_ts)
@@ -1045,7 +1119,7 @@ fn decode(
     let mut rows = Vec::new();
     for _ in 0..n_row {
         match inp.u8()? {
-            0 => rows.push(read_rate(&mut inp)?),
+            0 => rows.push(read_rate(&mut inp, version)?),
             _ => return Err(SiError::runtime("cold checkpoint row tag is unknown")),
         }
     }
@@ -1158,6 +1232,9 @@ mod tests {
             && bits_opt(left.sector_dirichlet_cond, right.sector_dirichlet_cond)
             && bits_opt(left.sector_neumann_cond, right.sector_neumann_cond)
             && bits_opt(left.sector_kink_schur_abs, right.sector_kink_schur_abs)
+            && left.map == right.map
+            && left.amplitude_mode == right.amplitude_mode
+            && bits(left.amplitude, right.amplitude)
     }
 
     fn sample_iterate(present: bool) -> NewtonIterate {
@@ -1240,6 +1317,9 @@ mod tests {
             sector_dirichlet_cond: Some(-0.0),
             sector_neumann_cond: Some(8.0),
             sector_kink_schur_abs: Some(0.125),
+            map: ColdMap::Plain,
+            amplitude_mode: AmplitudeMode::Envelope,
+            amplitude: 0.25,
         }
     }
 
@@ -1260,6 +1340,9 @@ mod tests {
             principal_axes: true,
             curvature: ColdCurvature::Carried,
             trace: None,
+            map: ColdMap::Plain,
+            amplitude: AmplitudeMode::WeightedGram,
+            amplitude_coefficient: -0.25,
         }
     }
 
@@ -1410,10 +1493,147 @@ mod tests {
                 options: options.reborrow(false),
             },
         ) {
-            Err(SiError::Runtime(text)) if text == "cold checkpoint version 9 is not 2" => {}
+            Err(SiError::Runtime(text)) if text == "cold checkpoint version 9 is not 2 or 11" => {}
             other => return Err(SiError::runtime(format!("version returned {other:?}"))),
         }
         let _ = fs::remove_file(&path);
+        Ok(())
+    }
+
+    /// A develop SICD 2 file has the route tag where version 11 stores the map.
+    /// Reading that tag as a map would call the default Chirp file Plain and
+    /// drop the stations. Version 2 resumes on Chirp with a zero amplitude.
+    #[test]
+    fn a_version_2_file_keeps_its_stations_on_chirp() -> Result<(), SiError> {
+        let masses = [1.0];
+        let x_ts = [0.0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let options = ColdOptions::default();
+        let rate = sample_rate(vec![sample_iterate(true)]);
+        let mut legacy = Put { bytes: Vec::new() };
+        write_identity(
+            &mut legacy,
+            b"model",
+            &system,
+            &options,
+            ColdLadderRoute::Independent,
+            &[1.0],
+            false,
+        )?;
+        put_usize(&mut legacy, 1)?;
+        legacy.u8(0);
+        write_rate_body(&mut legacy, &rate, false)?;
+        let path = path("v2");
+        fs::write(&path, seal_version(SICD_VERSION_HISTORICAL, &legacy.bytes))
+            .map_err(|err| SiError::runtime(format!("write: {err}")))?;
+        let stored = read_cold_ladder_checkpoint(
+            &system,
+            &[1.0],
+            ColdLadderRoute::Independent,
+            &ColdCheckpoint {
+                path: &path,
+                model_digest: b"model",
+                options,
+            },
+        )?;
+        if stored.len() != 1
+            || stored[0].log_kappa.to_bits() != rate.log_kappa.to_bits()
+            || stored[0].coeff != rate.coeff
+            || stored[0].map != ColdMap::Chirp
+            || stored[0].amplitude_mode != AmplitudeMode::None
+            || stored[0].amplitude.to_bits() != 0.0f64.to_bits()
+        {
+            return Err(SiError::runtime(
+                "a version 2 checkpoint dropped the station or the Chirp default",
+            ));
+        }
+        let _ = fs::remove_file(&path);
+        Ok(())
+    }
+
+    /// Lease file: version 2, `Independent`, `beta = 1`.
+    ///
+    /// The read resumes on Chirp with a zero amplitude and keeps the station.
+    /// Plain with Envelope and a zero coefficient is the misread of the route tag.
+    #[test]
+    fn a_version_2_lease_checkpoint_keeps_chirp_none() -> Result<(), SiError> {
+        let masses = [1.0];
+        let x_ts = [0.0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let options = ColdOptions::default();
+        let mut rate = sample_rate(vec![sample_iterate(true)]);
+        rate.map = ColdMap::Chirp;
+        rate.amplitude_mode = AmplitudeMode::None;
+        rate.amplitude = 0.0;
+        let mut legacy = Put { bytes: Vec::new() };
+        write_identity(
+            &mut legacy,
+            b"model",
+            &system,
+            &options,
+            ColdLadderRoute::Independent,
+            &[1.0],
+            false,
+        )?;
+        put_usize(&mut legacy, 1)?;
+        legacy.u8(0);
+        write_rate_body(&mut legacy, &rate, false)?;
+        let path = path("v2-lease");
+        fs::write(&path, seal_version(SICD_VERSION_HISTORICAL, &legacy.bytes))
+            .map_err(|err| SiError::runtime(format!("write: {err}")))?;
+        let stored = read_cold_ladder_checkpoint(
+            &system,
+            &[1.0],
+            ColdLadderRoute::Independent,
+            &ColdCheckpoint {
+                path: &path,
+                model_digest: b"model",
+                options,
+            },
+        );
+        let _ = fs::remove_file(&path);
+        let stored = match stored {
+            Ok(stored) => stored,
+            Err(error) => {
+                return Err(SiError::runtime(format!(
+                    "a version 2 lease checkpoint returned {error:?}"
+                )));
+            }
+        };
+        let got = stored
+            .first()
+            .ok_or_else(|| SiError::runtime("a version 2 lease checkpoint returned no station"))?;
+        if got.map == ColdMap::Plain
+            && got.amplitude_mode == AmplitudeMode::Envelope
+            && got.amplitude == 0.0
+        {
+            return Err(SiError::runtime(
+                "a version 2 lease checkpoint was read as Plain/Envelope/0",
+            ));
+        }
+        if stored.len() != 1
+            || got.log_kappa.to_bits() != rate.log_kappa.to_bits()
+            || got.coeff != rate.coeff
+            || got.map != ColdMap::Chirp
+            || got.amplitude_mode != AmplitudeMode::None
+            || got.amplitude.to_bits() != 0.0f64.to_bits()
+        {
+            return Err(SiError::runtime(
+                "a version 2 lease checkpoint dropped Chirp/None or the station",
+            ));
+        }
         Ok(())
     }
 
@@ -1615,6 +1835,7 @@ mod tests {
             &ColdOptions::default(),
             ColdLadderRoute::Independent,
             &[f64::NAN],
+            true,
         )?;
         put_usize(&mut out, 0)?;
         let stored = path("nan-beta");
@@ -1728,6 +1949,7 @@ mod tests {
             &options,
             ColdLadderRoute::Independent,
             &[1.0],
+            true,
         )?;
         put_usize(&mut out, 1)?;
         out.u8(2);

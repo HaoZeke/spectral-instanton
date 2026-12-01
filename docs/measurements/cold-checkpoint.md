@@ -30,7 +30,7 @@ The file is little-endian.
 | 4 | ISO-HDLC CRC-32 of the version bytes followed by the payload |
 | rest | payload |
 
-A short file is truncated. A wrong magic, a version other than 2, and a
+A short file is truncated. A wrong magic, a version other than 2 or 11, and a
 checksum that does not cover the version word and the payload are refused.
 Flipping the version word without rebuilding the checksum is a checksum
 error. The check value of the ASCII string `123456789` is `0xCBF43926`, a
@@ -58,6 +58,11 @@ is `CheckpointRefusal::Corrupt`. The count is not passed to
 The stored `bar` is the value that was written. This file does not recompute
 it and does not certify `ln kappa`.
 
+Version 11 stores the time map, the amplitude mode, and its coefficient after
+the curvature tag and again in each rate body. Version 2 has neither record
+and resumes on the analytic chirp with a zero amplitude. Versions 3 through
+10 belong to the ladder codec below and are refused by this reader.
+
 ## Ladder resume
 
 `ColdOptions` applies on every route. `certify.strict` selects the orbit
@@ -73,18 +78,18 @@ The replacement file is a new sibling opened with `O_EXCL`. A failed write
 removes that sibling. The named path appears only after the bytes are in
 place.
 
-### SICD versions 3 through 9
+### SICD versions 3 through 10
 
 The file is little-endian.
 
 | bytes | field |
 | --- | --- |
 | 4 | magic `SICD` |
-| 4 | version, `u32`. Version 9 is written. Versions 3, 4, 5, 6, 7, and 8 are still read. |
+| 4 | version, `u32`. Version 9 is written for Chirp with a zero amplitude. Version 10 is written for any other representation. Versions 3, 4, 5, 6, 7, and 8 are still read. |
 | 4 | CRC-32 of the version bytes followed by the payload |
 | rest | payload |
 
-A short file is truncated. A wrong magic, a version other than 3, 4, 5, 6, 7, 8, or 9,
+A short file is truncated. A wrong magic, a version other than 3, 4, 5, 6, 7, 8, 9, or 10,
 and a checksum that does not cover the version word and the payload are
 refused. A count of Schur values, Newton iterates, stored vectors, prediction
 points, or station rows is multiplied by its element size with `checked_mul`
@@ -117,7 +122,9 @@ those unset. Version 9 stores the Jacobi-flow gate in bit 1 of the certify
 byte (bit 0 remains the strict flag; any other bit is refused) and, after the
 carried fallback, the projected index products, the optional flow index, and
 the optional flow products. Versions 3 through 8 resume with that gate off and
-those fields unset. An acc1x refusal is error tag 51. An ambiguous crossing,
+those fields unset. Version 10 stores the time map, the amplitude mode, and
+its coefficient after the curvature tag and again in each rate body. Version 9
+has neither record. An acc1x refusal is error tag 51. An ambiguous crossing,
 an instanton Morse certificate, a Morse drift, and an index disagreement are
 error tags 52, 53, 54, and 55. A shape refusal, a Cholesky refusal, a
 preconditioner refusal, and a Krylov refusal are error tags 56, 57, 58, and

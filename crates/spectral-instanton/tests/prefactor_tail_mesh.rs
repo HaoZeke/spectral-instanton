@@ -17,9 +17,9 @@ use spectral_instanton::{
     derive_hill_mesh_schedule, eckart_basis, estimate_orbit_omega_max, evaluate_hill_rung,
     find_instanton, gy_clustered_sector_prefactor, imaginary_mode, kinetic_integrals, log_abs_det3,
     log_two_sinh, ExternalMotion, pre_codata_kelvin, solve_coupled_orbit_only, thermal_phase,
-    ts_terms, CallCounter, CbePes, CosineSectorContext, CoupledWell, ExtrapolationErrorKind,
-    GaussJacobiMeshKind, HillOrbit, HillTailMode, MorseCountBounds, Pes, Phase,
-    PrefactorCertPolicy, PrefactorRefusal, SiError, HILL_REMOVE, KB_DEFAULT,
+    ts_terms, CallCounter, CbePes, ChirpMap, CosineSectorContext, CoupledWell,
+    ExtrapolationErrorKind, GaussJacobiMeshKind, HillOrbit, HillTailMode, MorseCountBounds, Pes,
+    Phase, PrefactorCertPolicy, PrefactorRefusal, SiError, HILL_REMOVE, KB_DEFAULT,
     LN_KAPPA_CERTIFICATION_BAR,
 };
 
@@ -371,7 +371,7 @@ fn proton_clustered_gy_matches_referees_and_code_owned_pins() {
         .expect("orbit bandwidth");
         let theta_star = 2.0 * std::f64::consts::PI * ctx.tau_star / beta;
         let sigma = std::f64::consts::PI / bw as f64;
-        let chirp_map = gauss_jacobi_quad::ChirpMap::new(theta_star, sigma).expect("chirp map");
+        let chirp_map = ChirpMap::new(theta_star, sigma).expect("chirp map");
 
         let proton_orbit = HillOrbit {
             coeff: &solved.orbit.coeff,
@@ -751,8 +751,7 @@ fn cbe_hch4_300k_150k_100k_hill_and_clustered_gy_measurements() {
         .expect("CBE orbit bandwidth");
         let cbe_theta_star = 2.0 * std::f64::consts::PI * ctx.tau_star / beta;
         let cbe_sigma = std::f64::consts::PI / cbe_bw as f64;
-        let cbe_chirp =
-            gauss_jacobi_quad::ChirpMap::new(cbe_theta_star, cbe_sigma).expect("CBE chirp map");
+        let cbe_chirp = ChirpMap::new(cbe_theta_star, cbe_sigma).expect("CBE chirp map");
         let mut gy_certified = 0usize;
         for (mesh_label, mesh_kind) in [
             (

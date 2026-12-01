@@ -743,7 +743,13 @@ pub fn cold_eckart_rate_with_options(
     // The phase `½ ln(2π B)` is first order in the orbit. Its gradient is
     // `∂S_kin/∂c / B`. The dual norm uses the cold path metric, whose weight
     // on modes `k ≥ 1` is `ω_b / 2`.
-    let map = crate::chirp::ChirpMap::new(rate.theta_star, rate.sigma)?;
+    let map = crate::chirp::ChirpMap::from_parts(
+        rate.map == crate::cold::ColdMap::Plain,
+        rate.theta_star,
+        rate.sigma,
+        rate.amplitude_mode,
+        rate.amplitude,
+    )?;
     let grid = crate::chirp::ChirpGrid::new(map, beta, crate::galerkin::dealias_m(rate.k_count))?;
     let kin = crate::chirp::kinetic_gradient(&rate.coeff, rate.k_count, &masses, &grid)?;
     let mut phase_dual_sq = 0.0_f64;

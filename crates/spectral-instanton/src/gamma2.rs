@@ -12,6 +12,7 @@
 //! is `−½ ln(b−1) + π²/(4γ)`.
 
 use crate::chirp::ChirpMap;
+use crate::cold::{AmplitudeMode, ColdMap, ColdRate};
 use crate::error::{CollectiveGenerator, Gamma2Refusal, SiError};
 use crate::linalg;
 use crate::pes::Pes;
@@ -898,22 +899,19 @@ pub fn orbit_wick_reduced_estimate<P: Pes + Send>(
 
 /// Wick contraction on a chirped cold-solver orbit.
 ///
-/// `theta_star` and `sigma` are the map parameters returned with the cold
-/// rate. The physical-time bead path is evaluated through that map before any
-/// fluctuation product is formed.
+/// The physical-time bead path is evaluated through the rate's map before any
+/// fluctuation product is formed. A plain map or an amplitude mode other than
+/// [`AmplitudeMode::None`] is refused.
 pub fn orbit_wick_chirped_estimate<P: Pes + Send>(
-    coeff: &[f64],
-    k_count: usize,
+    rate: &ColdRate,
     beta: f64,
     system: Gamma2System<'_>,
-    theta_star: f64,
-    sigma: f64,
     pes: &mut P,
 ) -> Result<Gamma2Estimate, SiError> {
-    let map = ChirpMap::new(theta_star, sigma)?;
+    let map = chirped_cold_representation(rate)?;
     refuse_certified_tail(orbit_wick_mapped(
-        coeff,
-        k_count,
+        &rate.coeff,
+        rate.k_count,
         beta,
         system,
         Some(map),
@@ -927,24 +925,33 @@ pub fn orbit_wick_chirped_estimate<P: Pes + Send>(
 /// Unlike [`orbit_wick_chirped_estimate`], this entry point does not infer Cartesian
 /// translation or rotation modes. The path must already exclude them.
 pub fn orbit_wick_chirped_reduced_estimate<P: Pes + Send>(
-    coeff: &[f64],
-    k_count: usize,
+    rate: &ColdRate,
     beta: f64,
     system: Gamma2System<'_>,
-    theta_star: f64,
-    sigma: f64,
     pes: &mut P,
 ) -> Result<Gamma2Estimate, SiError> {
-    let map = ChirpMap::new(theta_star, sigma)?;
+    let map = chirped_cold_representation(rate)?;
     refuse_certified_tail(orbit_wick_mapped(
-        coeff,
-        k_count,
+        &rate.coeff,
+        rate.k_count,
         beta,
         system,
         Some(map),
         CoordinateSystem::Reduced,
         pes,
     ))
+}
+
+fn chirped_cold_representation(rate: &ColdRate) -> Result<ChirpMap, SiError> {
+    if rate.map != ColdMap::Chirp || rate.amplitude_mode != AmplitudeMode::None {
+        return Err(SiError::RouteUnavailable {
+            surface: std::borrow::Cow::Borrowed("cold Gamma2"),
+            detail: std::borrow::Cow::Borrowed(
+                "the chirped Wick route requires a Chirp/None cold representation",
+            ),
+        });
+    }
+    ChirpMap::new(rate.theta_star, rate.sigma)
 }
 
 #[derive(Clone, Copy)]

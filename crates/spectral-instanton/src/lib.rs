@@ -17,6 +17,7 @@
 
 mod acc1x;
 mod action;
+mod bound;
 mod cartesian;
 mod cbe;
 pub mod cbe_ring;
@@ -79,10 +80,10 @@ pub use cold::{
     cold_ln_kappa_with_preconditioner, cold_ln_kappa_with_sector_options,
     cold_ln_kappa_with_solver, cold_ln_kappa_with_symmetry, cold_ln_kappa_hill,
     cold_orbit_from_uniform, jacobi_orbit, read_cold_ladder_checkpoint,
-    write_cold_ladder_checkpoint, CarriedFallback, CertifyOptions, ChirpedOrbit, ColdCheckpoint,
-    LadderCheckpoint, ColdCurvature, ColdDeterminant, ColdFluctuation, ColdGridMap, ColdHill,
-    ColdLadderRoute, ColdOptions, ColdPreconditioner, ColdRate, ColdSystem, EstimatorOptions,
-    JacobiOrbit, JacobiRate, PeriodTransfer, QuarterSymmetry, StepPairRate,
+    write_cold_ladder_checkpoint, AmplitudeMode, CarriedFallback, CertifyOptions, ChirpedOrbit,
+    ColdCheckpoint, LadderCheckpoint, ColdCurvature, ColdDeterminant, ColdFluctuation, ColdGridMap,
+    ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner, ColdRate, ColdSystem,
+    EstimatorOptions, JacobiOrbit, JacobiRate, PeriodTransfer, QuarterSymmetry, StepPairRate,
 };
 pub use cold::{cold_ln_kappa_from_uniform_with_seed_beta, UniformSeed};
 mod trace;
