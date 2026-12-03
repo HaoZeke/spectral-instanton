@@ -23,7 +23,7 @@ use spectral_instanton::{
     KB_DEFAULT,
 };
 
-struct SimpleCon {
+struct CrystalFixture {
     box_a: [f64; 3],
     angles_deg: [f64; 3],
     symbols: Vec<String>,
@@ -33,60 +33,45 @@ struct SimpleCon {
     atomic_nrs: Vec<i32>,
 }
 
-fn parse_simple_con(path: &std::path::Path) -> SimpleCon {
+fn read_fixture(path: &std::path::Path) -> CrystalFixture {
     let text = std::fs::read_to_string(path).expect("read .con");
-    let lines: Vec<&str> = text.lines().collect();
-    let bx: Vec<f64> = lines[2]
-        .split_whitespace()
-        .take(3)
-        .map(|s| s.parse().expect("box"))
+    let mut frames = readcon_core::iterators::ConFrameIterator::new(&text);
+    let frame = frames.next().expect("fixture frame").expect("valid CON");
+    assert!(frames.next().is_none(), "expected a single crystal frame");
+    let symbols: Vec<String> = frame
+        .atom_data
+        .iter()
+        .map(|atom| atom.symbol.to_string())
         .collect();
-    let ang: Vec<f64> = lines[3]
-        .split_whitespace()
-        .take(3)
-        .map(|s| s.parse().expect("angles"))
+    let atomic_nrs = symbols
+        .iter()
+        .map(|symbol| {
+            i32::try_from(readcon_core::helpers::symbol_to_atomic_number(symbol))
+                .expect("atomic number fits i32")
+        })
         .collect();
-    let ntypes: usize = lines[6].trim().parse().expect("ntypes");
-    let counts: Vec<usize> = lines[7]
-        .split_whitespace()
-        .take(ntypes)
-        .map(|s| s.parse().expect("counts"))
+    let fixed = frame
+        .atom_data
+        .iter()
+        .map(|atom| {
+            let mask = atom.fixed();
+            assert_eq!(
+                mask, [mask[0]; 3],
+                "crystal fixture requires whole-atom constraints"
+            );
+            mask[0]
+        })
         .collect();
-    let type_masses: Vec<f64> = lines[8]
-        .split_whitespace()
-        .take(ntypes)
-        .map(|s| s.parse().expect("mass"))
-        .collect();
-    let mut i = 9usize;
-    let mut symbols = Vec::new();
-    let mut positions_a = Vec::new();
-    let mut fixed = Vec::new();
-    let mut masses_amu = Vec::new();
-    let mut atomic_nrs = Vec::new();
-    for (type_idx, &count) in counts.iter().take(ntypes).enumerate() {
-        let sym = lines[i].trim().to_string();
-        let z = match sym.as_str() {
-            "H" => 1,
-            "Ta" => 73,
-            other => panic!("unexpected test symbol {other}"),
-        };
-        let mass = type_masses[type_idx];
-        i += 2;
-        for _ in 0..count {
-            let p: Vec<&str> = lines[i].split_whitespace().collect();
-            symbols.push(sym.clone());
-            masses_amu.push(mass);
-            atomic_nrs.push(z);
-            for val in &p[..3] {
-                positions_a.push(val.parse().expect("coord"));
-            }
-            fixed.push(p[3] != "0");
-            i += 1;
-        }
+    let mut positions_a = Vec::with_capacity(3 * frame.atom_data.len());
+    for atom in 0..frame.atom_data.len() {
+        positions_a.extend_from_slice(&frame.positions.as_f64_row(atom));
     }
-    SimpleCon {
-        box_a: [bx[0], bx[1], bx[2]],
-        angles_deg: [ang[0], ang[1], ang[2]],
+    let masses_amu = (0..frame.atom_data.len())
+        .map(|atom| frame.masses.get_f64(atom))
+        .collect();
+    CrystalFixture {
+        box_a: frame.header.boxl,
+        angles_deg: frame.header.angles,
         symbols,
         positions_a,
         fixed,
@@ -98,9 +83,9 @@ fn parse_simple_con(path: &std::path::Path) -> SimpleCon {
 #[test]
 fn ta_h_crystal_unwraps_nearest_ta_across_pbc() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let ts = parse_simple_con(&root.join("testdata/ta_h/ts.con"));
-    let td1 = parse_simple_con(&root.join("testdata/ta_h/td1.con"));
-    let td2 = parse_simple_con(&root.join("testdata/ta_h/td2.con"));
+    let ts = read_fixture(&root.join("testdata/ta_h/ts.con"));
+    let td1 = read_fixture(&root.join("testdata/ta_h/td1.con"));
+    let td2 = read_fixture(&root.join("testdata/ta_h/td2.con"));
 
     let ts_frame = CrystalFrame {
         box_a: ts.box_a,
