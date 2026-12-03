@@ -45,7 +45,10 @@ fn read_fixture(path: &std::path::Path) -> CrystalFixture {
         .collect();
     let atomic_nrs = symbols
         .iter()
-        .map(|symbol| i32::from(readcon_core::helpers::symbol_to_atomic_number(symbol)))
+        .map(|symbol| {
+            i32::try_from(readcon_core::helpers::symbol_to_atomic_number(symbol))
+                .expect("atomic number fits i32")
+        })
         .collect();
     let fixed = frame
         .atom_data
