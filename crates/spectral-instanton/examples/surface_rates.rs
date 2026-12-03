@@ -2,13 +2,37 @@
 //! Positions and positive gradient components use bohr and hartree/bohr throughout.
 
 use spectral_instanton::{
-    cold_ln_kappa_from_uniform, cold_ln_kappa_with_orbit, uniform_ln_kappa_refined,
+    cold_ln_kappa_from_uniform_on_map, cold_ln_kappa_with_orbit, uniform_ln_kappa_refined,
     cold_orbit_from_uniform, ColdOptions, ColdSystem, Pes, PesDeriv, Phase, SiError, KB_DEFAULT,
 };
 use spectral_instanton::{cosine_path, ChirpMap};
 use std::f64::consts::{PI, TAU};
 use std::ffi::c_char;
 use std::{panic, ptr, slice};
+
+#[path = "surface_rates/phase.rs"]
+mod phase;
+use phase::PhaseCall;
+
+/// Copy the corrected chirp center and width on the calling thread.
+/// Returns one inside its orbit callback or after a successful chirped rate.
+///
+/// # Safety
+/// A non-null output must point to two writable doubles.
+#[no_mangle]
+pub unsafe extern "C" fn spectral_observed_phase(out: *mut f64) -> i32 {
+    let Some((center, width)) = phase::observed() else {
+        return 0;
+    };
+    if out.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out = center;
+        *out.add(1) = width;
+    }
+    1
+}
 
 type Evaluate = unsafe extern "C" fn(usize, u32, *const f64, *mut f64, *mut f64) -> i32;
 
@@ -17,6 +41,7 @@ type Product = unsafe extern "C" fn(usize, u32, *const f64, *const f64, *mut f64
 type Orbit = unsafe extern "C" fn(usize, usize, *const f64) -> i32;
 
 fn observe(
+    phase: &PhaseCall,
     callback: Orbit,
     coeff: &[f64],
     k: usize,
@@ -35,7 +60,10 @@ fn observe(
         })
         .collect();
     let path = cosine_path(coeff, k, d, TAU, &angles?);
-    if unsafe { callback(rows, d, path.as_ptr()) } != 0 {
+    if phase.observe(map.map(|m| (m.theta_star, m.sigma)), || unsafe {
+        callback(rows, d, path.as_ptr())
+    }) != 0
+    {
         return Err(SiError::runtime("orbit callback failed"));
     }
     Ok(())
@@ -340,7 +368,58 @@ pub unsafe extern "C" fn spectral_surface_rate_refined(
     err: *mut c_char,
     err_len: usize,
 ) -> i32 {
-    if diagnostics.is_null() {
+    unsafe {
+        spectral_surface_rate_refined_on_map(
+            callback,
+            product_callback,
+            orbit,
+            d,
+            x,
+            masses,
+            temperature,
+            step,
+            mode,
+            molecule,
+            minimum_cosines,
+            seed_cosines,
+            seed_coeff,
+            diagnostics,
+            out,
+            err,
+            err_len,
+            ptr::null(),
+        )
+    }
+}
+
+/// Refine a strict seeded rate with an optional independently fitted chirp map.
+///
+/// # Safety
+/// The arguments follow [`spectral_surface_rate_refined`]. A non-null chirp
+/// points to two readable doubles containing the center in radians and the width.
+#[no_mangle]
+pub unsafe extern "C" fn spectral_surface_rate_refined_on_map(
+    callback: Evaluate,
+    product_callback: Option<Product>,
+    orbit: Orbit,
+    d: usize,
+    x: *const f64,
+    masses: *const f64,
+    temperature: f64,
+    step: f64,
+    mode: u8,
+    molecule: bool,
+    minimum_cosines: usize,
+    seed_cosines: usize,
+    seed_coeff: *const f64,
+    diagnostics: *mut usize,
+    out: *mut f64,
+    err: *mut c_char,
+    err_len: usize,
+    chirp: *const f64,
+) -> i32 {
+    let phase = PhaseCall::begin();
+    if diagnostics.is_null() || (!chirp.is_null() && (mode != 2 || seed_cosines == 0)) {
         return 1;
     }
     unsafe {
@@ -368,6 +447,12 @@ pub unsafe extern "C" fn spectral_surface_rate_refined(
         return 1;
     }
     let rate = panic::catch_unwind(|| -> Result<[f64; 3], SiError> {
+        let prescribed = if chirp.is_null() {
+            None
+        } else {
+            let pair = unsafe { slice::from_raw_parts(chirp, 2) };
+            Some(ChirpMap::new(pair[0], pair[1])?)
+        };
         let mut surface = Surface {
             callback,
             product_callback,
@@ -380,6 +465,8 @@ pub unsafe extern "C" fn spectral_surface_rate_refined(
         let seed = unsafe { measured_seed(seed_cosines, seed_coeff, d) }?;
         unsafe {
             solve(
+                &phase,
+                prescribed,
                 &mut surface,
                 orbit,
                 x,
@@ -395,7 +482,9 @@ pub unsafe extern "C" fn spectral_surface_rate_refined(
             )
         }
     });
-    report(rate, out, err, err_len)
+    let status = report(rate, out, err, err_len);
+    phase.finish(status == 0);
+    status
 }
 
 /// Refine an orbit measured at `seed_temperature` for a target `temperature`.
@@ -427,6 +516,7 @@ pub unsafe extern "C" fn spectral_surface_rate_refined_with_seed_temperature(
     err: *mut c_char,
     err_len: usize,
 ) -> i32 {
+    let phase = PhaseCall::begin();
     if diagnostics.is_null() {
         return 1;
     }
@@ -470,6 +560,7 @@ pub unsafe extern "C" fn spectral_surface_rate_refined_with_seed_temperature(
         let seed = unsafe { measured_seed(seed_cosines, seed_coeff, d) }?;
         unsafe {
             solve_with_seed_temperature(
+                &phase,
                 &mut surface,
                 SeedTemperatureSolve {
                     orbit,
@@ -487,7 +578,9 @@ pub unsafe extern "C" fn spectral_surface_rate_refined_with_seed_temperature(
             )
         }
     });
-    report(rate, out, err, err_len)
+    let status = report(rate, out, err, err_len);
+    phase.finish(status == 0);
+    status
 }
 
 /// The seeded chirped orbit alone (mode 3), continued from the temperature at
@@ -515,6 +608,7 @@ pub unsafe extern "C" fn spectral_surface_chirped_orbit(
     err: *mut c_char,
     err_len: usize,
 ) -> i32 {
+    let phase = PhaseCall::begin();
     if diagnostics.is_null() {
         return 1;
     }
@@ -557,6 +651,8 @@ pub unsafe extern "C" fn spectral_surface_chirped_orbit(
         let seed = unsafe { measured_seed(seed_cosines, seed_coeff, d) }?;
         unsafe {
             solve(
+                &phase,
+                None,
                 &mut surface,
                 orbit,
                 x,
@@ -572,7 +668,9 @@ pub unsafe extern "C" fn spectral_surface_chirped_orbit(
             )
         }
     });
-    report(rate, out, err, err_len)
+    let status = report(rate, out, err, err_len);
+    phase.finish(false);
+    status
 }
 
 /// Set the process-wide `ln κ` target of the uniform route; zero restores the
@@ -651,6 +749,8 @@ unsafe fn measured_seed<'a>(
 /// [`spectral_surface_rate`].
 #[allow(clippy::too_many_arguments)]
 unsafe fn solve<P: Pes>(
+    phase: &PhaseCall,
+    prescribed: Option<ChirpMap>,
     surface: &mut P,
     orbit: Orbit,
     x: &[f64],
@@ -677,7 +777,7 @@ unsafe fn solve<P: Pes>(
             *diagnostics = k;
             *diagnostics.add(1) = spectral_instanton::dealias_m(k) + 1;
         }
-        observe(orbit, c, k, d, map)
+        observe(phase, orbit, c, k, d, map)
     };
     if mode == 3 {
         // The chirped orbit alone. Its fluctuation factor is left to the
@@ -709,13 +809,14 @@ unsafe fn solve<P: Pes>(
         options.minimum_cosines = options.minimum_cosines.max(minimum_cosines);
         let beta = 1.0 / (KB_DEFAULT * temperature);
         let r = match seed {
-            Some((coeff, k)) => cold_ln_kappa_from_uniform(
+            Some((coeff, k)) => cold_ln_kappa_from_uniform_on_map(
                 surface,
                 &system,
                 beta,
                 options,
                 coeff,
                 k,
+                prescribed,
                 |c, k, map| record(c, k, Some(map)),
             )?,
             None => cold_ln_kappa_with_orbit(surface, &system, beta, options, |c, k, map| {
@@ -759,6 +860,7 @@ struct SeedTemperatureSolve<'a> {
 }
 
 unsafe fn solve_with_seed_temperature<P: Pes>(
+    phase: &PhaseCall,
     surface: &mut P,
     request: SeedTemperatureSolve<'_>,
 ) -> Result<[f64; 3], SiError> {
@@ -779,6 +881,8 @@ unsafe fn solve_with_seed_temperature<P: Pes>(
     if mode == 0 || mode == 3 || seed.is_none() || seed_temperature == temperature {
         return unsafe {
             solve(
+                phase,
+                None,
                 surface,
                 orbit,
                 x,
@@ -807,7 +911,7 @@ unsafe fn solve_with_seed_temperature<P: Pes>(
             *diagnostics = k;
             *diagnostics.add(1) = spectral_instanton::dealias_m(k) + 1;
         }
-        observe(orbit, c, k, d, map)
+        observe(phase, orbit, c, k, d, map)
     };
     let mut options = ColdOptions::default();
     options.certify.strict = mode == 2 || minimum_cosines > 0;
@@ -943,6 +1047,7 @@ pub unsafe extern "C" fn spectral_surface_rate_gpridge(
 ) -> i32 {
     use spectral_instanton::{GpCurvaturePes, HillPolicy};
     GP_PRODUCTS.set([[0; 3]; 4]);
+    let phase = PhaseCall::begin();
     if diagnostics.is_null() || stats.is_null() {
         return 1;
     }
@@ -1042,6 +1147,8 @@ pub unsafe extern "C" fn spectral_surface_rate_gpridge(
         let seed = unsafe { measured_seed(seed_cosines, seed_coeff, d) }?;
         let solved = unsafe {
             solve(
+                &phase,
+                None,
                 &mut pes,
                 orbit,
                 x,
@@ -1070,7 +1177,9 @@ pub unsafe extern "C" fn spectral_surface_rate_gpridge(
         unsafe { ptr::copy_nonoverlapping(row.as_ptr(), stats, 7) };
         solved
     });
-    report(rate, out, err, err_len)
+    let status = report(rate, out, err, err_len);
+    phase.finish(status == 0);
+    status
 }
 
 /// Refine a gpridge orbit measured at `seed_temperature`.
@@ -1152,6 +1261,7 @@ pub unsafe extern "C" fn spectral_surface_rate_gpridge_with_seed_temperature(
     }
     use spectral_instanton::{GpCurvaturePes, HillPolicy};
     GP_PRODUCTS.set([[0; 3]; 4]);
+    let phase = PhaseCall::begin();
     if diagnostics.is_null() || stats.is_null() {
         return 1;
     }
@@ -1253,6 +1363,7 @@ pub unsafe extern "C" fn spectral_surface_rate_gpridge_with_seed_temperature(
         let seed = unsafe { measured_seed(seed_cosines, seed_coeff, d) }?;
         let solved = unsafe {
             solve_with_seed_temperature(
+                &phase,
                 &mut pes,
                 SeedTemperatureSolve {
                     orbit,
@@ -1285,5 +1396,7 @@ pub unsafe extern "C" fn spectral_surface_rate_gpridge_with_seed_temperature(
         }
         solved
     });
-    report(rate, out, err, err_len)
+    let status = report(rate, out, err, err_len);
+    phase.finish(status == 0);
+    status
 }

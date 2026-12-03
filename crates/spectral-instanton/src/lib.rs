@@ -54,9 +54,10 @@ pub use bordered::{
 mod sector_dtn;
 pub use cold::{
     cold_asymptotic_ladder, cold_ladder, cold_ladder_checkpoint, cold_ladder_resume,
-    cold_ladder_with_options, cold_ln_kappa, cold_ln_kappa_from_uniform, cold_ln_kappa_jacobi,
-    cold_ln_kappa_step_pair, cold_ln_kappa_with_observer, cold_ln_kappa_with_options,
-    cold_ln_kappa_with_orbit, cold_ln_kappa_with_preconditioner, cold_ln_kappa_with_sector_options,
+    cold_ladder_with_options, cold_ln_kappa, cold_ln_kappa_from_uniform,
+    cold_ln_kappa_from_uniform_on_map, cold_ln_kappa_jacobi, cold_ln_kappa_step_pair,
+    cold_ln_kappa_with_observer, cold_ln_kappa_with_options, cold_ln_kappa_with_orbit,
+    cold_ln_kappa_with_preconditioner, cold_ln_kappa_with_sector_options,
     cold_ln_kappa_with_solver, cold_ln_kappa_with_symmetry, cold_orbit_from_uniform, jacobi_orbit,
     read_cold_ladder_checkpoint, write_cold_ladder_checkpoint, CarriedFallback, CertifyOptions,
     ChirpedOrbit, ColdCheckpoint, LadderCheckpoint, ColdCurvature, ColdDeterminant,

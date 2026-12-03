@@ -5814,6 +5814,21 @@ pub fn cold_ln_kappa_from_uniform<P: Pes>(
     seed_k: usize,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
+    cold_ln_kappa_from_uniform_on_map(pes, system, beta, options, uniform, seed_k, None, observe)
+}
+
+/// Correct a measured orbit using a prescribed chirp map or the configured grid fit.
+#[allow(clippy::too_many_arguments)]
+pub fn cold_ln_kappa_from_uniform_on_map<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: ColdOptions,
+    uniform: &[f64],
+    seed_k: usize,
+    prescribed: Option<ChirpMap>,
+    observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<ColdRate, SiError> {
     if options.fluctuation == ColdFluctuation::DtnPanels {
         return Err(SiError::dtn(DtnRefusal::UniformSeed));
     }
@@ -5834,10 +5849,13 @@ pub fn cold_ln_kappa_from_uniform<P: Pes>(
         .collect();
     let samples = crate::spectral::cosine_at(uniform, seed_k, d, &theta?);
     let coeff = chirp::cosine_coefficients(&samples, k, d, grid.m)?;
-    let fitted = match options.grid_map {
-        ColdGridMap::KineticMoments => chirp::fitted_map(&coeff, k, system.masses, &grid)?,
-        ColdGridMap::CosineDecay => chirp::decay_fitted_map(&coeff, k, system.masses, &grid)?,
-        ColdGridMap::NearestPole => {
+    let fitted = match (prescribed, options.grid_map) {
+        (Some(map), _) => map,
+        (None, ColdGridMap::KineticMoments) => chirp::fitted_map(&coeff, k, system.masses, &grid)?,
+        (None, ColdGridMap::CosineDecay) => {
+            chirp::decay_fitted_map(&coeff, k, system.masses, &grid)?
+        }
+        (None, ColdGridMap::NearestPole) => {
             let tol = if options.certify.strict {
                 crate::hill::action_tolerance()
             } else {
@@ -25578,7 +25596,7 @@ mod tests {
     fn h_ch4_300k_keeps_the_nonlinear_cold_path() -> Result<(), SiError> {
         let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("CBE test lock");
         let rate = cbe_rate_at(300.0)?;
-        // Regression pin of this tree's CODATA-2018 output. ln κ and the
+        // Regression pin of this tree's 2018 CODATA output. ln κ and the
         // counters match develop bit for bit. The 2014-k_B shooting referee is
         // `cbe_300k_agrees_with_the_shooting_referee_inside_its_bar`.
         assert_preserved_bits(
