@@ -677,55 +677,6 @@ mod tests {
     const PARTIAL_V2: &str = "frame\n{\"con_spec_version\":2}\n10 11 12\n90 90 90\n0 0\n0 0\n1\n1\n1.007825\nH\nCoordinates of Component 1\n1 2 3 1 0\n";
     const FLOAT32_V3: &str = "frame\n{\"con_spec_version\":3,\"units\":{\"length\":\"angstrom\",\"energy\":\"eV\"},\"storage_dtypes\":{\"positions\":\"float32\"}}\n10 11 12\n90 90 90\n0 0\n0 0\n1\n1\n1.007825\nH\nCoordinates of Component 1\n1 2 3 0 0\n";
 
-    #[derive(Debug, PartialEq)]
-    struct LegacyCon {
-        box_a: [f64; 3],
-        symbols: Vec<String>,
-        positions_a: Vec<f64>,
-        fixed: Vec<bool>,
-    }
-
-    fn legacy_parse_con(text: &str) -> Option<LegacyCon> {
-        let lines: Vec<&str> = text.lines().collect();
-        if lines.len() < 9 {
-            return None;
-        }
-        let box_values: Vec<f64> = lines[2]
-            .split_whitespace()
-            .take(3)
-            .map(str::parse)
-            .collect::<Result<_, _>>()
-            .ok()?;
-        let ntypes: usize = lines[6].trim().parse().ok()?;
-        let counts: Vec<usize> = lines[7]
-            .split_whitespace()
-            .take(ntypes)
-            .map(str::parse)
-            .collect::<Result<_, _>>()
-            .ok()?;
-        let mut line = 9;
-        let mut con = LegacyCon {
-            box_a: [box_values[0], box_values[1], box_values[2]],
-            symbols: Vec::new(),
-            positions_a: Vec::new(),
-            fixed: Vec::new(),
-        };
-        for count in counts {
-            let symbol = lines.get(line)?.trim().to_string();
-            line += 2;
-            for _ in 0..count {
-                let fields: Vec<&str> = lines.get(line)?.split_whitespace().collect();
-                for field in fields.iter().take(3) {
-                    con.positions_a.push(field.parse().ok()?);
-                }
-                con.symbols.push(symbol.clone());
-                con.fixed.push(*fields.get(3)? != "0");
-                line += 1;
-            }
-        }
-        Some(con)
-    }
-
     fn reaction_frame(
         angles_deg: [f64; 3],
         nitrogen: [f64; 3],
@@ -743,22 +694,12 @@ mod tests {
     }
 
     #[test]
-    fn spec1_reader_matches_the_removed_parser() -> Result<(), ConError> {
-        let legacy = legacy_parse_con(SPEC1).ok_or(ConError::MissingAtom {
-            symbol: "legacy fixture",
-        })?;
+    fn spec1_reader_preserves_component_order_coordinates_and_constraints() -> Result<(), ConError> {
         let con = parse_con_frames(SPEC1)?.remove(0);
-        assert_eq!(con.box_a, legacy.box_a);
-        assert_eq!(con.symbols, legacy.symbols);
-        assert_eq!(con.positions_a, legacy.positions_a);
-        assert_eq!(
-            con.fixed,
-            legacy
-                .fixed
-                .iter()
-                .map(|&fixed| [fixed; 3])
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(con.box_a, [10.0, 11.0, 12.0]);
+        assert_eq!(con.symbols, ["N", "H", "H"]);
+        assert_eq!(con.positions_a, [1.0, 2.0, 3.0, 9.0, 2.0, 3.0, 2.0, 2.0, 3.0]);
+        assert_eq!(con.fixed, [[true; 3], [false; 3], [false; 3]]);
         assert_eq!(con.masses_amu, [14.0067, 1.007825, 1.007825]);
         Ok(())
     }
