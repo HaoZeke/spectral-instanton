@@ -131,3 +131,31 @@ refusal_kind, refusal_reason, git_sha, blas
 
 Null values are empty cells. Computed floating-point values are written
 in scientific notation with 18 significant digits.
+
+## Chirp map from a surface-provider calculation
+
+The `surface_rates` example exports a C interface for applications that
+supply their own potential. A strict chirped rate can use a map fitted on
+independent data. Call `spectral_surface_rate_refined_on_map` with mode 2,
+a physical-time cosine seed, and a two-double array containing the center
+in radians and the width. A null map selects the configured fit. The
+ordinary `spectral_surface_rate_refined` entry point also uses that fit.
+
+The orbit callback can query the map used to construct its physical-time
+coordinates. For example, given a writable two-element buffer:
+
+```c
+extern int spectral_observed_phase(double *out);
+
+double phase[2];
+if (spectral_observed_phase(phase) == 1) {
+    /* phase[0] is the center in radians; phase[1] is the width. */
+}
+```
+
+On the same thread, the query also succeeds after a chirped rate returns
+successfully. A uniform rate, a refused rate, and an orbit-only calculation
+leave the query returning zero after the call. Read the buffer only when the
+query returns one. A nested solver call restores the enclosing calculation's
+view when it returns. A callback can therefore inspect its own orbit even
+when it invokes a second solver.
