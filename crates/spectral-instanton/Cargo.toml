@@ -165,6 +165,7 @@ required-features = ["con", "gpridge"]
 
 [[example]]
 name = "surface_rates"
+test = true
 crate-type = ["cdylib"]
 
 [dev-dependencies]
