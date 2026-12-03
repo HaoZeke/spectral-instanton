@@ -694,11 +694,15 @@ mod tests {
     }
 
     #[test]
-    fn spec1_reader_preserves_component_order_coordinates_and_constraints() -> Result<(), ConError> {
+    fn spec1_reader_preserves_component_order_coordinates_and_constraints() -> Result<(), ConError>
+    {
         let con = parse_con_frames(SPEC1)?.remove(0);
         assert_eq!(con.box_a, [10.0, 11.0, 12.0]);
         assert_eq!(con.symbols, ["N", "H", "H"]);
-        assert_eq!(con.positions_a, [1.0, 2.0, 3.0, 9.0, 2.0, 3.0, 2.0, 2.0, 3.0]);
+        assert_eq!(
+            con.positions_a,
+            [1.0, 2.0, 3.0, 9.0, 2.0, 3.0, 2.0, 2.0, 3.0]
+        );
         assert_eq!(con.fixed, [[true; 3], [false; 3], [false; 3]]);
         assert_eq!(con.masses_amu, [14.0067, 1.007825, 1.007825]);
         Ok(())
