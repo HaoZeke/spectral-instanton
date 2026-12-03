@@ -4,6 +4,7 @@ type Phase = Option<(f64, f64)>;
 
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static MEASURED: Cell<Phase> = const { Cell::new(None) };
     static VISIBLE: Cell<Phase> = const { Cell::new(None) };
 }
 
@@ -13,23 +14,23 @@ pub(crate) fn observed() -> Phase {
 
 /// Each solve owns its measurement. Nested solves restore the caller's view.
 pub(crate) struct PhaseCall {
-    parent: Option<Phase>,
-    measured: Cell<Phase>,
+    parent: Option<(Phase, Phase)>,
     accepted: Phase,
+    thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl PhaseCall {
     pub(crate) fn begin() -> Self {
-        let previous = VISIBLE.replace(None);
+        let previous = (VISIBLE.replace(None), MEASURED.replace(None));
         Self {
             parent: ACTIVE.replace(true).then_some(previous),
-            measured: Cell::new(None),
             accepted: None,
+            thread: std::marker::PhantomData,
         }
     }
 
     pub(crate) fn observe<T>(&self, phase: Phase, callback: impl FnOnce() -> T) -> T {
-        self.measured.set(phase);
+        MEASURED.set(phase);
         VISIBLE.set(phase);
         let result = callback();
         VISIBLE.set(None);
@@ -38,14 +39,16 @@ impl PhaseCall {
 
     pub(crate) fn finish(mut self, successful_rate: bool) {
         if successful_rate {
-            self.accepted = self.measured.get();
+            self.accepted = MEASURED.get();
         }
     }
 }
 
 impl Drop for PhaseCall {
     fn drop(&mut self) {
-        VISIBLE.set(self.parent.unwrap_or(self.accepted));
+        let (visible, measured) = self.parent.unwrap_or((self.accepted, None));
+        VISIBLE.set(visible);
+        MEASURED.set(measured);
         ACTIVE.set(self.parent.is_some());
     }
 }
@@ -66,6 +69,17 @@ mod tests {
         assert_eq!(observed(), None);
         refused.observe(map, || assert_eq!(observed(), map));
         refused.finish(false);
+        assert_eq!(observed(), None);
+    }
+
+    #[test]
+    fn panic_during_rate_evaluation_discards_the_measured_phase() {
+        let call = PhaseCall::begin();
+        let outcome = std::panic::catch_unwind(|| {
+            call.observe(Some((0.7, 0.3)), || panic!("rate evaluation failed"));
+        });
+        assert!(outcome.is_err());
+        call.finish(false);
         assert_eq!(observed(), None);
     }
 
