@@ -120,7 +120,11 @@ impl<P: Pes + Send> BandSurface for PesBand<P> {
                 .as_slice()
                 .ok_or_else(|| SaddleError::Invalid("band row is not contiguous".into()))?;
             let got = pes.evaluate(xs, 1, self.n_dof, 1);
-            energies[i] = got.energy[0];
+            let energy =
+                got.energy.first().copied().ok_or_else(|| {
+                    SaddleError::Invalid("band evaluation returned no energy".into())
+                })?;
+            energies[i] = energy;
             let g = got.gradient.ok_or_else(|| {
                 SaddleError::Invalid("band evaluation returned no gradient".into())
             })?;
@@ -160,10 +164,14 @@ impl<P: Pes + Send> PointSurface for PesPoint<P> {
         let mut pes =
             lock_surface(&self.pes).map_err(|err| SaddleError::Invalid(err.to_string()))?;
         let got = pes.evaluate(xs, 1, xs.len(), 1);
+        let energy =
+            got.energy.first().copied().ok_or_else(|| {
+                SaddleError::Invalid("point evaluation returned no energy".into())
+            })?;
         let g = got
             .gradient
             .ok_or_else(|| SaddleError::Invalid("point evaluation returned no gradient".into()))?;
-        Ok((got.energy[0], Array1::from_vec(g)))
+        Ok((energy, Array1::from_vec(g)))
     }
 
     fn hessian_vector(
@@ -271,6 +279,48 @@ mod tests {
             .expect("a point surface is not restricted to Cartesian triples");
         assert_eq!(energy, 0.0);
         assert_eq!(gradient, coordinates);
+    }
+
+    struct EmptyEnergy;
+
+    impl Pes for EmptyEnergy {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            let _ = (xs, n_geom);
+            PesDeriv {
+                energy: Vec::new(),
+                gradient: if deriv >= 1 {
+                    Some(vec![0.0; n_dof])
+                } else {
+                    None
+                },
+                hessian: None,
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_point_energy_is_an_error() {
+        let point = PesPoint::new(EmptyEnergy);
+        let err = point.eval(array![0.0].view()).expect_err("empty energy");
+        assert_eq!(
+            err.to_string(),
+            "invalid parameter: point evaluation returned no energy"
+        );
+    }
+
+    #[test]
+    fn an_empty_band_energy_is_an_error() {
+        let band = PesBand::new(EmptyEnergy, 1);
+        let positions = array![[0.0]];
+        let mut energies = array![0.0];
+        let mut gradients = Array2::<f64>::zeros((1, 1));
+        let err = band
+            .eval(positions.view(), &mut energies, &mut gradients)
+            .expect_err("empty energy");
+        assert_eq!(
+            err.to_string(),
+            "invalid parameter: band evaluation returned no energy"
+        );
     }
 
     #[test]

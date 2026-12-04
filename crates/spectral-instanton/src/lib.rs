@@ -148,6 +148,7 @@ mod preconditioner;
 #[cfg(feature = "pyo3")]
 mod python;
 mod quantum_rate;
+mod kemble;
 mod resurgence;
 mod rigid;
 mod rpipc;
@@ -270,6 +271,10 @@ pub use pbc::{displacement, prepare_cell, ring_neighbours, shifted_pairs, Shifte
 pub use pes::{
     dense_hessian, cartesian_rigid_symmetry, CallbackPes, CurvatureBudget, DirectionalProduct,
     EnclosedProduct, FreeCartesian, Pes, PesDeriv, Phase, RigidSymmetry, TaylorRefusal,
+};
+pub use kemble::{
+    kemble_barrier_ln_kappa, kemble_ln_kappa, KembleCurvature, KembleQuery, KembleRate,
+    KembleRefusal,
 };
 pub use quantum_rate::{
     cold_eckart_rate, cold_eckart_rate_erf_truncated, cold_eckart_rate_with_options,
