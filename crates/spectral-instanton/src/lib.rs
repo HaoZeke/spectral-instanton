@@ -39,6 +39,7 @@ mod chirp;
 pub mod chirped_hill;
 pub mod chirped_kernel;
 pub mod dlpack;
+pub mod enzyme_ad;
 pub mod hpc;
 mod cold;
 pub mod pulse;

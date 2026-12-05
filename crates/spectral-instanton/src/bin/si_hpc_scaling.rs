@@ -209,7 +209,7 @@ fn main() -> Result<(), SiError> {
     let omega_ref = 2.0;
     let masses = vec![1.0; d];
 
-    let sched = ChirpSchedule::goswami_warren(half_period, omega_ref, 0.25, 0.05)
+    let sched = ChirpSchedule::goswami(half_period, omega_ref, 0.25, 0.05)
         .map_err(|e| SiError::runtime(format!("{e}")))?;
     let mut cfg = ChirpedHillConfig::new(sched, HillSector::EvenNeumann, n_modes);
     cfg.wkb_tail_modes = 32768;

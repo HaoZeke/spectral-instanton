@@ -70,7 +70,7 @@ pub enum ChirpSchedule {
         alpha: f64,
         center: f64,
     },
-    /// Dual-domain Goswami–Warren deformed-cosine + hyperbolic sinh chirp:
+    /// Dual-domain Goswami deformed-cosine + hyperbolic sinh chirp:
     /// `u ∈ [0, 1] ↦ θ(u) = u − (δ_1/π) sin(π u) − (δ_2 / 2π) sin(2π u) ∈ [0, 1]`
     /// followed by `θ ↦ τ(θ) = T_half · sinh(α θ) / sinh(α)`.
     DeformedCosineSinh {
@@ -106,10 +106,10 @@ pub fn solve_sinh_over_alpha(target: f64) -> f64 {
 }
 
 impl ChirpSchedule {
-    /// Construct a `DeformedCosineSinh` schedule whose chirp parameter `α_GW`
+    /// Construct a Goswami `DeformedCosineSinh` schedule whose chirp parameter `α_G`
     /// is automatically matched to the instanton barrier-core width
     /// `τ_core = π √3 / ω_ref` so that `J(0) = τ_core` at any `half_period`.
-    pub fn goswami_warren(
+    pub fn goswami(
         half_period: f64,
         omega_ref: f64,
         delta1: f64,
@@ -124,7 +124,7 @@ impl ChirpSchedule {
             && delta1.abs() + delta2.abs() <= 0.95)
         {
             return Err(SaddleError::Invalid(
-                "goswami_warren schedule requires positive half_period, omega_ref, and |delta1| + |delta2| <= 0.95"
+                "goswami schedule requires positive half_period, omega_ref, and |delta1| + |delta2| <= 0.95"
                     .into(),
             ));
         }
@@ -140,6 +140,17 @@ impl ChirpSchedule {
         };
         schedule.validate()?;
         Ok(schedule)
+    }
+
+    /// Alias for [`Self::goswami`].
+    #[inline]
+    pub fn goswami_warren(
+        half_period: f64,
+        omega_ref: f64,
+        delta1: f64,
+        delta2: f64,
+    ) -> Result<Self, SaddleError> {
+        Self::goswami(half_period, omega_ref, delta1, delta2)
     }
 
     /// Construct an undeformed `BarrierSinh` schedule (`δ_1 = δ_2 = 0`) matched
@@ -1910,12 +1921,12 @@ mod tests {
     }
 
     #[test]
-    fn goswami_warren_deformed_cosine_outperforms_uniform_and_undeformed_sinh_on_bounce() {
+    fn goswami_deformed_cosine_outperforms_uniform_and_undeformed_sinh_on_bounce() {
         // Compare on the 1D cubic bounce V(x) = ½ x² − ⅓ x³, q_B(τ) = (3/2) sech²(τ/2),
         // at T_half = 80 (β = 160) with a compact spectral basis N = 24 (M = 49 Lobatto nodes):
         //   1. Uniform schedule (exact cosine in physical τ),
         //   2. Undeformed BarrierSinh matched to J(0) = τ_core = π√3 / ω_ref,
-        //   3. Goswami–Warren DeformedCosineSinh matched to the same J(0) = τ_core with
+        //   3. Goswami DeformedCosineSinh matched to the same J(0) = τ_core with
         //      (δ_1, δ_2) = (0.35, 0.10).
         let half_period = 80.0;
         let omega_ref = 1.0;
@@ -1924,12 +1935,12 @@ mod tests {
 
         let sched_uniform = ChirpSchedule::Uniform { half_period };
         let sched_sinh = ChirpSchedule::barrier_sinh_matched(half_period, omega_ref).unwrap();
-        let sched_gw = ChirpSchedule::goswami_warren(half_period, omega_ref, 0.35, 0.10).unwrap();
+        let sched_gw = ChirpSchedule::goswami(half_period, omega_ref, 0.35, 0.10).unwrap();
         let sched_gw_sym =
-            ChirpSchedule::goswami_warren(half_period, omega_ref, 0.10, 0.25).unwrap();
+            ChirpSchedule::goswami(half_period, omega_ref, 0.10, 0.25).unwrap();
 
         // All chirped schedules match the exact same barrier core timescale J(0) = τ_core,
-        // while the Goswami–Warren deformed cosine uses a smaller hyperbolic exponent α.
+        // while the Goswami deformed cosine uses a smaller hyperbolic exponent α.
         // Moreover, when δ_2 > δ_1 (compressing both turning points u = 0 and u = 1 relative
         // to the mid-transit inflection u = 1/2), J_max / J_min is strictly smaller than
         // undeformed BarrierSinh.

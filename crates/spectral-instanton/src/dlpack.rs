@@ -717,7 +717,7 @@ mod tests {
     #[test]
     fn pes_deriv_and_chirped_orbit_dlpack_roundtrip_zero_copy() {
         let mut pes = QuarticWell1D;
-        let sched = ChirpSchedule::goswami_warren(12.0, 2.0, 0.25, 0.05).unwrap();
+        let sched = ChirpSchedule::goswami(12.0, 2.0, 0.25, 0.05).unwrap();
         let cfg = ChirpedHillConfig::new(sched, HillSector::EvenNeumann, 16);
         let mut c = vec![0.0; 16];
         c[1] = -0.5;
@@ -759,7 +759,7 @@ mod tests {
     #[test]
     fn chirped_action_objective_gradient_matches_central_difference() {
         let pes = QuarticWell1D;
-        let sched = ChirpSchedule::goswami_warren(8.0, 2.0, 0.25, 0.05).unwrap();
+        let sched = ChirpSchedule::goswami(8.0, 2.0, 0.25, 0.05).unwrap();
         let cfg = ChirpedHillConfig::new(sched, HillSector::EvenNeumann, 8);
         let obj = ChirpedActionObjective::new(cfg, vec![1.0], 0.0, pes);
         let c = vec![0.05, -0.45, 0.08, -0.03, 0.01, -0.005, 0.002, -0.001];

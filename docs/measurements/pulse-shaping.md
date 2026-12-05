@@ -70,12 +70,12 @@ locks `θ*` onto the barrier crossing.
 
 ## Deformed-cosine + hyperbolic schedules and Euclidean action / path metric (`chirped_hill.rs`)
 
-In optical pulse shaping (Goswami and Warren 1993, 1994; Melinger et al.
-1994; Goswami 2002, 2003), an exact sinusoidal phase modulation has rigid
+In optical pulse shaping (Goswami 1993, 1994, 2002, 2003; Melinger et al.
+1994; Goodson et al. 2000), an exact sinusoidal phase modulation has rigid
 curvature at its extrema and zero second derivative at its inflection points,
 coupling the sweep rate across resonance to the turnaround in the wings.
 `crates/spectral-instanton/src/chirped_hill.rs` implements the Euclidean
-half-period analogue `ChirpSchedule::DeformedCosineSinh` (`goswami_warren`),
+half-period analogue `ChirpSchedule::DeformedCosineSinh` (`ChirpSchedule::goswami`),
 composing the deformed harmonic phase
 `ϑ(u) = u − (δ_1 / π) sin(π u) − (δ_2 / (2π)) sin(2π u)` (`|δ_1| + |δ_2| < 1`)
 with the hyperbolic sweep `τ(ϑ) = T_half sinh(α ϑ) / sinh α` on `u ∈ [0, 1]`.
@@ -107,19 +107,19 @@ Under `τ = τ(u)` with `J(u) = dτ/du > 0`:
 
 ## Chirped GP kernels, DLPack interchange, and HPC scaling (`chirped_kernel.rs`, `dlpack.rs`, `hpc.rs`)
 
-### 1. Goswami–Warren chirped GP kernels (`chirped_kernel.rs` and `gpridge.instanton.chirped_kernel`)
+### 1. Goswami chirped GP kernels (`chirped_kernel.rs` and `gpridge.instanton.chirped_kernel`)
 
 - **`ChirpedPathHessianKernel` (Rust) / `ChirpedPathHessianGP` (Python `gpridge.instanton`)**:
   Replaces the uniform circle cosine coordinate `cos(2π τ / β)` in `PathHessianGP`
-  with the Goswami–Warren chirped coordinate `ξ(τ) = cos(π u(τ))` where
-  `u(τ) = τ⁻¹(τ)` is the inverse of `ChirpSchedule::goswami_warren`. Because
+  with the Goswami chirped coordinate `ξ(τ) = cos(π u(τ))` where
+  `u(τ) = τ⁻¹(τ)` is the inverse of `ChirpSchedule::goswami`. Because
   `ξ(τ)` stretches the `O(τ_0)` barrier kink into an `O(1)` interval on
   `ξ ∈ [−1, 1]` while preserving exact bounce reflection symmetry, the GP
   covariance remains stationary across the kink at arbitrarily low temperature.
   On the `T_half = 18.0` (`β = 36`, `ω_ref = 2`) Pöschl–Teller bounce kink
   `W(τ) = 4 − 6 sech²(τ)` with only `11` training nodes:
   - Uniform cosine kernel: `max |W_GP(τ) − W(τ)| = 3.9320 × 10⁰` (misses the barrier kink).
-  - Goswami–Warren chirped kernel: `max |W_GP(τ) − W(τ)| = 3.1061 × 10⁻⁵` (`1.266 × 10⁵×` accuracy improvement).
+  - Goswami chirped kernel: `max |W_GP(τ) − W(τ)| = 3.1061 × 10⁻⁵` (`1.266 × 10⁵×` accuracy improvement).
 - **`ChirpedPhaseSpaceKernel` and `ChirpedGpPes<O>`**:
   Kink-anisotropic metric-warped joint Energy–Gradient–Hessian SE cokriging
   kernel with exact 2nd-, 3rd-, and 4th-order Fréchet polynomial blocks
@@ -166,6 +166,32 @@ surrogate):
 
 Multi-process OpenMPI verification (`OMP_NUM_THREADS=2 RAYON_NUM_THREADS=2 mpirun -np 4 ./target/release/si-hpc-scaling`):
 `MPI_COMM_WORLD (openmpi) size=4 threads/rank=2: strong_sec=0.068858 log_det_ratio=-9.990353513975 weak_rungs=16 weak_sec=0.138828`.
+
+### 4. Enzyme and forward-over-reverse Taylor-jet automatic differentiation (`enzyme_ad.rs`)
+
+- **`TaylorJet<const K: usize>` and `IntervalTaylorJet<const K: usize>`**:
+  Arbitrary-order univariate Taylor-series recurrences (`+`, `-`, `*`, `/`,
+  `powi`, `sqrt`, `exp`, `ln`, `sin_cos`, `sinh_cosh`, `tanh`) over `f64` and
+  outward-rounded `maryada::Interval` enclosures.
+- **`DifferentiableTaylorField`, `EnzymeTaylorPes<F>`, and `EnzymeCAbiSurface`**:
+  Evaluating a multidimensional gradient `∇V(x + t v)` on a truncated Taylor jet
+  simultaneously yields the energy `V(x)`, exact gradient `∇V(x)`, exact
+  Hessian-vector product `H(x) v` (`order = 2`), exact cubic directional contraction
+  `D³V(x)[v, v] = 2! g_2` (`order = 3`), and exact quartic directional contraction
+  `D⁴V(x)[v, v, v] = 3! g_3` (`order = 4`) in a single pass with zero
+  finite-difference step-size error (`h → 0` truncation or `O(ε_mach / h²)`
+  cancellation) and certified `maryada::Interval` bounds via `Pes::enclosed_product`
+  and `Pes::taylor_jet`. `EnzymeCAbiSurface` loads external C/C++/Fortran/Julia
+  potentials compiled with LLVM Enzyme (`__enzyme_autodiff`, `__enzyme_fwddiff`)
+  via `libloading`.
+- **Matrix-free chirped Hill operators (`chirped_hill_matvec_ad`, `chirped_whitened_hill_matvec_ad`) and two-loop anharmonic vertex (`chirped_anharmonic_action_jet_ad`)**:
+  Applies the `(N D) × (N D)` chirped stiffness matrix `A` and whitened
+  physical-metric operator `H̃ = G^{−1/2} A G^{−1/2}` using only `2N + 1`
+  node-wise AD Hessian-vector products distributed across `MpiComm` ranks and
+  `HpcThreadPool` threads with zero `D × D` Hessian storage, and eliminates the
+  `O(1/M)` midpoint-node finite-difference Hessian defect.
+  `goswami_schedule_ad_sensitivities` computes exact forward-mode derivatives of
+  the Goswami schedule `τ(u; α, δ_1, δ_2)` and Jacobian `J(u; α, δ_1, δ_2)`.
 
 ## Truncation bar
 

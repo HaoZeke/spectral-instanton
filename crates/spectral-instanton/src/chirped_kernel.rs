@@ -12,7 +12,7 @@
 //! reparameterized imaginary-time metric $a(u) = d\tau/du > 0$.
 //!
 //! This module implements two coupled kernels designed specifically for
-//! Goswami–Warren deformed-cosine (`ChirpSchedule::GoswamiDeformedCosine`) and
+//! Goswami deformed-cosine (`ChirpSchedule::goswami`) and
 //! hyperbolic (`ChirpSchedule::BarrierSinh`) chirped instantons:
 //!
 //! 1. [`ChirpedPhaseSpaceKernel`] and [`ChirpedGpPes`]: a metric-warped joint
@@ -33,7 +33,7 @@
 //!      $S_V = \int_0^1 a(u)\,V(Q(u))\,du$ and metric-weighted active-learning
 //!      acquisition scores at every Gauss–Lobatto node $u_m$.
 //!
-//! 2. [`ChirpedPathHessianKernel`]: a Goswami–Warren warped circle Hessian GP
+//! 2. [`ChirpedPathHessianKernel`]: a Goswami warped circle Hessian GP
 //!    that generalizes `gpridge.instanton.circle_hess.PathHessianGP` from the
 //!    uniform cosine coordinate $\cos(2\pi\tau/\beta)$ to the chirped coordinate
 //!    $\xi(\tau) = \cos(\pi u(2\tau/\beta))$, where $u(\sigma)$ is the inverse
@@ -1344,7 +1344,7 @@ impl<O: Pes> Pes for ChirpedGpPes<O> {
     }
 }
 
-/// Goswami–Warren warped circle Hessian Gaussian process along an instanton orbit.
+/// Goswami warped circle Hessian Gaussian process along an instanton orbit.
 ///
 /// Generalizes `gpridge.instanton.circle_hess.PathHessianGP` from the uniform
 /// circle coordinate $c(\tau) = \cos(2\pi\tau/\beta)$ to the chirp-warped
@@ -1751,7 +1751,7 @@ mod tests {
     }
 
     #[test]
-    fn goswami_warren_chirped_path_hessian_kernel_beats_uniform_circle_on_cold_kink() {
+    fn goswami_chirped_path_hessian_kernel_beats_uniform_circle_on_cold_kink() {
         let half_period = 60.0_f64;
         let tau_0 = 2.0_f64;
         let alpha = 2.0 * crate::chirped_hill::solve_sinh_over_alpha(half_period / (3.0 * tau_0));

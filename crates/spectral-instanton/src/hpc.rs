@@ -24,7 +24,7 @@
 //! - Weak-scaling parallel temperature-ladder solver
 //!   ([`chirped_temperature_ladder_hpc`]) that distributes a proportional number
 //!   of inverse-temperature rungs $\beta_r$ across MPI ranks and threads,
-//!   combining Goswami–Warren chirped Hill determinants with
+//!   combining Goswami chirped Hill determinants with
 //!   [`ChirpedPhaseSpaceKernel`] Bayesian action quadrature.
 
 use std::ffi::{c_char, c_int, c_void};
@@ -1456,7 +1456,7 @@ where
             .into_par_iter()
             .map(|r_idx| {
                 let half_period = half_periods[r_idx];
-                let schedule = ChirpSchedule::goswami_warren(half_period, omega_ref, 0.25, 0.05)
+                let schedule = ChirpSchedule::goswami(half_period, omega_ref, 0.25, 0.05)
                     .map_err(map_saddle_err)?;
                 let cfg = ChirpedHillConfig::new(schedule, HillSector::EvenNeumann, n_modes);
 
@@ -1616,7 +1616,7 @@ mod tests {
     fn multi_rank_mpi_and_multithreaded_chirped_hill_matches_serial_bit_exact() {
         let half_period = 12.0_f64;
         let omega_ref = 2.0_f64;
-        let sched = ChirpSchedule::goswami_warren(half_period, omega_ref, 0.25, 0.05).unwrap();
+        let sched = ChirpSchedule::goswami(half_period, omega_ref, 0.25, 0.05).unwrap();
         let n_modes = 20;
         let m_nodes = 2 * n_modes + 1;
         let cfg = ChirpedHillConfig::new(sched, HillSector::EvenNeumann, n_modes);
