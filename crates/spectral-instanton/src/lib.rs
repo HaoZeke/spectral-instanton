@@ -36,6 +36,7 @@ pub use kink_nufft::{
 mod bordered;
 mod carried;
 mod chirp;
+pub mod chirped_hill;
 mod cold;
 pub mod pulse;
 pub use pulse::{

@@ -1,0 +1,1793 @@
+//! Chirped cosine Hill operator, desingularized turning-point quadrature,
+//! deep-tunnelling endpoint tails and the fixed-energy Goswami factor.
+//!
+//! A chirp schedule `u -> tau(u)` reparametrises the half orbit so that the
+//! cosine basis resolves the slow approach to the turning points. The Hill
+//! operator of the fluctuation determinant is evaluated on that grid, and the
+//! Goswami factor corrects the fixed-energy rate from the action and period of
+//! a family of orbits.
+
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use std::fmt;
+
+/// Errors of the chirped Hill operator and the Goswami factor.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SaddleError {
+    /// An array or geometry has the wrong dimensions.
+    Shape(String),
+    /// A named input or computed quantity is NaN or infinite.
+    NonFinite(&'static str),
+    /// A parameter is outside its documented domain.
+    Invalid(String),
+    /// An iteration stopped without converging.
+    Stalled(String),
+}
+
+impl fmt::Display for SaddleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Shape(s) => write!(f, "shape mismatch: {s}"),
+            Self::NonFinite(s) => write!(f, "non-finite value in {s}"),
+            Self::Invalid(s) => write!(f, "invalid parameter: {s}"),
+            Self::Stalled(s) => write!(f, "iteration did not converge: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for SaddleError {}
+
+/// A point potential: energy and gradient at one configuration.
+pub trait PointSurface {
+    /// Energy and gradient at `x`.
+    fn eval(&self, x: ArrayView1<f64>) -> Result<(f64, Array1<f64>), SaddleError>;
+}
+
+// ============================================================================
+// Chirped Cosine Hill Fluctuation Operator
+// ============================================================================
+
+/// Strictly monotone time-warping diffeomorphism `u ∈ [0, 1] ↦ τ(u) ∈ [0, T_half]`
+/// with positive Jacobian `J(u) = dτ/du > 0`.
+///
+/// Includes the dual-domain deformed-cosine schedule (`DeformedCosineSinh`)
+/// motivated by D. Goswami and W. S. Warren, J. Chem. Phys. 99, 4509 (1993)
+/// (doi:10.1063/1.466050), D. Goswami and W. S. Warren, Phys. Rev. A 50, 5190
+/// (1994) (doi:10.1103/PhysRevA.50.5190), and D. Goswami, Phys. Rep. 374, 385
+/// (2003) (doi:10.1016/S0370-1573(02)00480-5), where a deformed-cosine phase
+/// map `u ↦ θ(u) = u − (δ_1/π) sin(π u) − (δ_2 / 2π) sin(2π u)` is composed
+/// with a hyperbolic sinh/tanh time-frequency sweep `θ ↦ τ(θ)`.
+#[derive(Clone, Copy, Debug)]
+pub enum ChirpSchedule {
+    /// Uniform map `τ(u) = T_half · u`, `J(u) = T_half`.
+    Uniform { half_period: f64 },
+    /// Sinh barrier chirp clustering resolution near the barrier turn `u = 0`:
+    /// `τ(u) = T_half · sinh(α u) / sinh(α)` for `α > 0`.
+    BarrierSinh { half_period: f64, alpha: f64 },
+    /// Shifted sinh chirp clustering resolution around `center ∈ [0, 1]`:
+    /// `τ(u) = T_half · (sinh(α(u − u_c)) + sinh(α u_c)) / (sinh(α(1 − u_c)) + sinh(α u_c))`.
+    CenteredSinh {
+        half_period: f64,
+        alpha: f64,
+        center: f64,
+    },
+    /// Dual-domain Goswami–Warren deformed-cosine + hyperbolic sinh chirp:
+    /// `u ∈ [0, 1] ↦ θ(u) = u − (δ_1/π) sin(π u) − (δ_2 / 2π) sin(2π u) ∈ [0, 1]`
+    /// followed by `θ ↦ τ(θ) = T_half · sinh(α θ) / sinh(α)`.
+    DeformedCosineSinh {
+        half_period: f64,
+        alpha: f64,
+        delta1: f64,
+        delta2: f64,
+    },
+}
+
+/// Solve `sinh(α) / α = target` for `α ≥ 0` via Newton iteration.
+pub fn solve_sinh_over_alpha(target: f64) -> f64 {
+    if !(target.is_finite() && target > 1.0 + 1e-12) {
+        return 0.0;
+    }
+    let mut alpha = (2.0 * target).ln();
+    alpha += alpha.max(1.0).ln();
+    for _ in 0..24 {
+        let sh = alpha.sinh();
+        let ch = alpha.cosh();
+        let f = sh / alpha - target;
+        let fp = (alpha * ch - sh) / (alpha * alpha);
+        if fp <= 0.0 || !fp.is_finite() {
+            break;
+        }
+        let step = f / fp;
+        alpha -= step;
+        if step.abs() <= 1e-14 * alpha.abs() {
+            break;
+        }
+    }
+    alpha.clamp(0.0, 50.0)
+}
+
+impl ChirpSchedule {
+    /// Construct a `DeformedCosineSinh` schedule whose chirp parameter `α_GW`
+    /// is automatically matched to the instanton barrier-core width
+    /// `τ_core = π √3 / ω_ref` so that `J(0) = τ_core` at any `half_period`.
+    pub fn goswami_warren(
+        half_period: f64,
+        omega_ref: f64,
+        delta1: f64,
+        delta2: f64,
+    ) -> Result<Self, SaddleError> {
+        if !(half_period.is_finite()
+            && half_period > 0.0
+            && omega_ref.is_finite()
+            && omega_ref > 0.0
+            && delta1.is_finite()
+            && delta2.is_finite()
+            && delta1.abs() + delta2.abs() <= 0.95)
+        {
+            return Err(SaddleError::Invalid(
+                "goswami_warren schedule requires positive half_period, omega_ref, and |delta1| + |delta2| <= 0.95"
+                    .into(),
+            ));
+        }
+        let tau_core = std::f64::consts::PI * 3.0_f64.sqrt() / omega_ref;
+        let theta_prime_0 = 1.0 - delta1 - delta2;
+        let target = (half_period / tau_core) * theta_prime_0;
+        let alpha = solve_sinh_over_alpha(target);
+        let schedule = Self::DeformedCosineSinh {
+            half_period,
+            alpha,
+            delta1,
+            delta2,
+        };
+        schedule.validate()?;
+        Ok(schedule)
+    }
+
+    /// Evaluate the deformed-cosine intermediate domain coordinate `(θ(u), θ'(u), θ''(u))`.
+    pub fn deformed_cosine_phase(u: f64, delta1: f64, delta2: f64) -> (f64, f64, f64) {
+        let pi = std::f64::consts::PI;
+        let s1 = (pi * u).sin();
+        let c1 = (pi * u).cos();
+        let s2 = (2.0 * pi * u).sin();
+        let c2 = (2.0 * pi * u).cos();
+        let theta = u - (delta1 / pi) * s1 - (delta2 / (2.0 * pi)) * s2;
+        let dtheta = 1.0 - delta1 * c1 - delta2 * c2;
+        let d2theta = pi * delta1 * s1 + 2.0 * pi * delta2 * s2;
+        (theta, dtheta, d2theta)
+    }
+
+    /// Half-period duration `T_half = βℏ / 2`.
+    pub fn half_period(self) -> f64 {
+        match self {
+            Self::Uniform { half_period }
+            | Self::BarrierSinh { half_period, .. }
+            | Self::CenteredSinh { half_period, .. }
+            | Self::DeformedCosineSinh { half_period, .. } => half_period,
+        }
+    }
+
+    /// Validate that the schedule defines a strictly increasing diffeomorphism.
+    pub fn validate(self) -> Result<(), SaddleError> {
+        let half = self.half_period();
+        if !(half.is_finite() && half > 0.0) {
+            return Err(SaddleError::Invalid(
+                "chirp schedule requires a finite positive half_period".into(),
+            ));
+        }
+        match self {
+            Self::Uniform { .. } => Ok(()),
+            Self::BarrierSinh { alpha, .. } => {
+                if !(alpha.is_finite() && alpha >= 0.0 && alpha <= 50.0) {
+                    return Err(SaddleError::Invalid(
+                        "chirp alpha must be finite and in [0, 50]".into(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::CenteredSinh { alpha, center, .. } => {
+                if !(alpha.is_finite()
+                    && alpha >= 0.0
+                    && alpha <= 50.0
+                    && center.is_finite()
+                    && (0.0..=1.0).contains(&center))
+                {
+                    return Err(SaddleError::Invalid(
+                        "centered sinh chirp requires finite alpha in [0, 50] and center in [0, 1]"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::DeformedCosineSinh {
+                alpha,
+                delta1,
+                delta2,
+                ..
+            } => {
+                if !(alpha.is_finite()
+                    && alpha >= 0.0
+                    && alpha <= 50.0
+                    && delta1.is_finite()
+                    && delta2.is_finite()
+                    && delta1.abs() + delta2.abs() <= 0.95)
+                {
+                    return Err(SaddleError::Invalid(
+                        "deformed-cosine sinh chirp requires alpha in [0, 50] and |delta1| + |delta2| <= 0.95"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Physical Euclidean time `τ(u) ∈ [0, T_half]`.
+    pub fn tau(self, u: f64) -> f64 {
+        match self {
+            Self::Uniform { half_period } => half_period * u,
+            Self::BarrierSinh { half_period, alpha } => {
+                if alpha.abs() < 1e-12 {
+                    half_period * u
+                } else {
+                    half_period * (alpha * u).sinh() / alpha.sinh()
+                }
+            }
+            Self::CenteredSinh {
+                half_period,
+                alpha,
+                center,
+            } => {
+                if alpha.abs() < 1e-12 {
+                    half_period * u
+                } else {
+                    let s0 = (alpha * center).sinh();
+                    let s1 = (alpha * (1.0 - center)).sinh();
+                    half_period * ((alpha * (u - center)).sinh() + s0) / (s1 + s0)
+                }
+            }
+            Self::DeformedCosineSinh {
+                half_period,
+                alpha,
+                delta1,
+                delta2,
+            } => {
+                let (theta, _, _) = Self::deformed_cosine_phase(u, delta1, delta2);
+                if alpha.abs() < 1e-12 {
+                    half_period * theta
+                } else {
+                    half_period * (alpha * theta).sinh() / alpha.sinh()
+                }
+            }
+        }
+    }
+
+    /// First derivative `J(u) = dτ/du > 0`.
+    pub fn jacobian(self, u: f64) -> f64 {
+        match self {
+            Self::Uniform { half_period } => half_period,
+            Self::BarrierSinh { half_period, alpha } => {
+                if alpha.abs() < 1e-12 {
+                    half_period
+                } else {
+                    half_period * alpha * (alpha * u).cosh() / alpha.sinh()
+                }
+            }
+            Self::CenteredSinh {
+                half_period,
+                alpha,
+                center,
+            } => {
+                if alpha.abs() < 1e-12 {
+                    half_period
+                } else {
+                    let s0 = (alpha * center).sinh();
+                    let s1 = (alpha * (1.0 - center)).sinh();
+                    half_period * alpha * (alpha * (u - center)).cosh() / (s1 + s0)
+                }
+            }
+            Self::DeformedCosineSinh {
+                half_period,
+                alpha,
+                delta1,
+                delta2,
+            } => {
+                let (theta, dtheta, _) = Self::deformed_cosine_phase(u, delta1, delta2);
+                let dt_dtheta = if alpha.abs() < 1e-12 {
+                    half_period
+                } else {
+                    half_period * alpha * (alpha * theta).cosh() / alpha.sinh()
+                };
+                dt_dtheta * dtheta
+            }
+        }
+    }
+
+    /// Second derivative `J'(u) = d²τ/du²`.
+    pub fn jacobian_prime(self, u: f64) -> f64 {
+        match self {
+            Self::Uniform { .. } => 0.0,
+            Self::BarrierSinh { half_period, alpha } => {
+                if alpha.abs() < 1e-12 {
+                    0.0
+                } else {
+                    half_period * alpha * alpha * (alpha * u).sinh() / alpha.sinh()
+                }
+            }
+            Self::CenteredSinh {
+                half_period,
+                alpha,
+                center,
+            } => {
+                if alpha.abs() < 1e-12 {
+                    0.0
+                } else {
+                    let s0 = (alpha * center).sinh();
+                    let s1 = (alpha * (1.0 - center)).sinh();
+                    half_period * alpha * alpha * (alpha * (u - center)).sinh() / (s1 + s0)
+                }
+            }
+            Self::DeformedCosineSinh {
+                half_period,
+                alpha,
+                delta1,
+                delta2,
+            } => {
+                let (theta, dtheta, d2theta) = Self::deformed_cosine_phase(u, delta1, delta2);
+                if alpha.abs() < 1e-12 {
+                    half_period * d2theta
+                } else {
+                    let sh = alpha.sinh();
+                    let dt_dtheta = half_period * alpha * (alpha * theta).cosh() / sh;
+                    let d2t_dtheta2 =
+                        half_period * alpha * alpha * (alpha * theta).sinh() / sh;
+                    d2t_dtheta2 * dtheta * dtheta + dt_dtheta * d2theta
+                }
+            }
+        }
+    }
+}
+
+/// Boundary-condition sector on the half-period interval `u ∈ [0, 1]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HillSector {
+    /// Even (Neumann) bounce sector: `ξ'(0) = ξ'(1) = 0`, spanned by
+    /// `φ_0(u) = 1`, `φ_k(u) = √2 cos(k π u)` (`k = 1, ..., N − 1`).
+    EvenNeumann,
+    /// Odd (Dirichlet / separation) sector: `ξ(0) = ξ(1) = 0`, spanned by
+    /// `ψ_k(u) = √2 sin(k π u)` (`k = 1, ..., N`).
+    OddDirichlet,
+}
+
+/// Reparameterized Euclidean action and Euler–Lagrange stationarity residual
+/// along a chirped half-period trajectory `Q(u_m) = q(τ(u_m))`.
+#[derive(Clone, Debug)]
+pub struct ChirpedActionResidual {
+    /// Half-period Euclidean action `S_half[Q] = ∫_0^1 [|Q'|²/(2J) + J V(Q)] du`.
+    pub half_action: f64,
+    /// Euler–Lagrange residual in the chirped coordinate `u`:
+    /// `R_u(u) = −Q''(u)/J(u) + (J'(u)/J(u)²) Q'(u) + J(u) ∇_MW V(Q(u))`.
+    pub residual_u: Array2<f64>,
+    /// Physical-time Euler–Lagrange residual `R_τ(u) = R_u(u) / J(u)`.
+    pub residual_tau: Array2<f64>,
+    /// Maximum Euclidean norm of `R_τ(u_m)` across all interior Lobatto nodes.
+    pub max_interior_residual_tau: f64,
+}
+
+/// Evaluate the chirped half-period Euclidean action and Euler–Lagrange
+/// residual on uniform Lobatto nodes `u_m = m / (M_q − 1)`.
+///
+/// Explicitly includes the chirp drift force `+(J'(u)/J(u)²) Q'(u)` required
+/// by the chain rule `−(d/du)(Q'(u)/J(u)) = −Q''(u)/J(u) + (J'(u)/J(u)²) Q'(u)`.
+pub fn chirped_euler_lagrange_residual(
+    schedule: ChirpSchedule,
+    weighted_path: ArrayView2<f64>,
+    energies: ArrayView1<f64>,
+    weighted_gradients: ArrayView2<f64>,
+) -> Result<ChirpedActionResidual, SaddleError> {
+    schedule.validate()?;
+    let m_nodes = weighted_path.nrows();
+    let dof = weighted_path.ncols();
+    if m_nodes < 5
+        || energies.len() != m_nodes
+        || weighted_gradients.nrows() != m_nodes
+        || weighted_gradients.ncols() != dof
+    {
+        return Err(SaddleError::Shape(
+            "chirped residual requires at least 5 Lobatto nodes and matching energy/gradient shapes"
+                .into(),
+        ));
+    }
+    let h = 1.0 / (m_nodes - 1) as f64;
+    let mut q_prime = Array2::zeros((m_nodes, dof));
+    let mut q_second = Array2::zeros((m_nodes, dof));
+
+    for k in 0..dof {
+        // 4th-order central differences in the interior, one-sided at the ends.
+        q_prime[(0, k)] = (-25.0 * weighted_path[(0, k)] + 48.0 * weighted_path[(1, k)]
+            - 36.0 * weighted_path[(2, k)]
+            + 16.0 * weighted_path[(3, k)]
+            - 3.0 * weighted_path[(4, k)])
+            / (12.0 * h);
+        q_prime[(1, k)] = (-3.0 * weighted_path[(0, k)] - 10.0 * weighted_path[(1, k)]
+            + 18.0 * weighted_path[(2, k)]
+            - 6.0 * weighted_path[(3, k)]
+            + weighted_path[(4, k)])
+            / (12.0 * h);
+        for m in 2..m_nodes - 2 {
+            q_prime[(m, k)] = (weighted_path[(m - 2, k)] - 8.0 * weighted_path[(m - 1, k)]
+                + 8.0 * weighted_path[(m + 1, k)]
+                - weighted_path[(m + 2, k)])
+                / (12.0 * h);
+            q_second[(m, k)] = (-weighted_path[(m - 2, k)] + 16.0 * weighted_path[(m - 1, k)]
+                - 30.0 * weighted_path[(m, k)]
+                + 16.0 * weighted_path[(m + 1, k)]
+                - weighted_path[(m + 2, k)])
+                / (12.0 * h * h);
+        }
+        let last = m_nodes - 1;
+        q_prime[(last - 1, k)] = -(-3.0 * weighted_path[(last, k)]
+            - 10.0 * weighted_path[(last - 1, k)]
+            + 18.0 * weighted_path[(last - 2, k)]
+            - 6.0 * weighted_path[(last - 3, k)]
+            + weighted_path[(last - 4, k)])
+            / (12.0 * h);
+        q_prime[(last, k)] = -(-25.0 * weighted_path[(last, k)]
+            + 48.0 * weighted_path[(last - 1, k)]
+            - 36.0 * weighted_path[(last - 2, k)]
+            + 16.0 * weighted_path[(last - 3, k)]
+            - 3.0 * weighted_path[(last - 4, k)])
+            / (12.0 * h);
+        for end in [0, 1, last - 1, last] {
+            let m = end.clamp(1, last - 1);
+            q_second[(end, k)] = (weighted_path[(m + 1, k)] - 2.0 * weighted_path[(m, k)]
+                + weighted_path[(m - 1, k)])
+                / (h * h);
+        }
+    }
+
+    let mut half_action = 0.0;
+    let mut residual_u = Array2::zeros((m_nodes, dof));
+    let mut residual_tau = Array2::zeros((m_nodes, dof));
+    let mut max_interior_residual_tau = 0.0_f64;
+
+    for m in 0..m_nodes {
+        let u = m as f64 * h;
+        let w = if m == 0 || m + 1 == m_nodes {
+            0.5 * h
+        } else {
+            h
+        };
+        let jac = schedule.jacobian(u);
+        let jac_p = schedule.jacobian_prime(u);
+        if !(jac.is_finite() && jac > 0.0 && jac_p.is_finite()) {
+            return Err(SaddleError::Invalid(
+                "chirp Jacobian must be finite and strictly positive at every Lobatto node".into(),
+            ));
+        }
+        let qp_row = q_prime.row(m);
+        let kinetic_sq = qp_row.dot(&qp_row);
+        let v = energies[m];
+        if !v.is_finite() {
+            return Err(SaddleError::NonFinite("chirped path energy"));
+        }
+        half_action += w * (0.5 * kinetic_sq / jac + jac * v);
+
+        for k in 0..dof {
+            let g_mw = weighted_gradients[(m, k)];
+            if !g_mw.is_finite() {
+                return Err(SaddleError::NonFinite("chirped path gradient"));
+            }
+            let r_u = -q_second[(m, k)] / jac
+                + (jac_p / (jac * jac)) * q_prime[(m, k)]
+                + jac * g_mw;
+            let r_tau = r_u / jac;
+            residual_u[(m, k)] = r_u;
+            residual_tau[(m, k)] = r_tau;
+        }
+        if m > 1 && m + 2 < m_nodes {
+            max_interior_residual_tau =
+                max_interior_residual_tau.max(l2(residual_tau.row(m)));
+        }
+    }
+
+    Ok(ChirpedActionResidual {
+        half_action,
+        residual_u,
+        residual_tau,
+        max_interior_residual_tau,
+    })
+}
+
+/// Configuration for [`chirped_cosine_hill`].
+#[derive(Clone, Copy, Debug)]
+pub struct ChirpedHillConfig {
+    /// Time-warping schedule `u ∈ [0, 1] ↦ τ(u) ∈ [0, T_half]`.
+    pub schedule: ChirpSchedule,
+    /// Boundary-condition sector (`EvenNeumann` cosine or `OddDirichlet` sine).
+    pub sector: HillSector,
+    /// Spectral basis truncation `N` per coordinate. Requires `2N + 1` Lobatto
+    /// Hessian samples.
+    pub n_modes: usize,
+    /// Expected Morse index (number of negative eigenvalues) for certificate
+    /// verification (`Some(1)` for an undeflated bounce even sector, `Some(0)`
+    /// for the odd sector).
+    pub expected_negative_modes: Option<usize>,
+    /// Number of high-frequency modes summed in the WKB symbol tail `k ∈ [N, N + wkb_tail_modes)`.
+    pub wkb_tail_modes: usize,
+}
+
+impl ChirpedHillConfig {
+    pub fn new(schedule: ChirpSchedule, sector: HillSector, n_modes: usize) -> Self {
+        let expected_negative_modes = match sector {
+            HillSector::EvenNeumann => Some(1),
+            HillSector::OddDirichlet => Some(0),
+        };
+        Self {
+            schedule,
+            sector,
+            n_modes,
+            expected_negative_modes,
+            wkb_tail_modes: 2048,
+        }
+    }
+
+    pub fn with_expected_negative_modes(mut self, expected: Option<usize>) -> Self {
+        self.expected_negative_modes = expected;
+        self
+    }
+}
+
+/// Spectral fluctuation data and Fredholm determinant from [`chirped_cosine_hill`].
+#[derive(Clone, Debug)]
+pub struct ChirpedHillResult {
+    /// Sorted eigenvalues of the whitened physical-time Hill operator
+    /// `H̃ = (G_{1D}^{−1/2} ⊗ I_D) A (G_{1D}^{−1/2} ⊗ I_D)`.
+    pub eigenvalues: Array1<f64>,
+    /// Sorted eigenvalues of the unwhitened stiffness matrix `A`.
+    pub stiffness_eigenvalues: Array1<f64>,
+    /// Number of strictly negative eigenvalues (shared by `H̃` and `A` by
+    /// Sylvester's law of inertia).
+    pub negative_modes: usize,
+    /// Smallest eigenvalue of the 1D physical-time metric `G_{1D}`.
+    pub min_metric_eigenvalue: f64,
+    /// Raw truncated log-determinant ratio `ln|det A / det A_0|`.
+    pub log_abs_det_ratio_raw: f64,
+    /// Truncated discrete trace `Tr(A_0^{−1} (A − A_0))`.
+    pub trace_discrete: f64,
+    /// Exact continuum Green's function trace `Tr((−d²/dτ² + W_ref)^{−1} ΔW)`
+    /// evaluated via Gregory / Euler–Maclaurin Lobatto quadrature.
+    pub trace_continuum: f64,
+    /// Higher-order WKB pseudodifferential symbol tail `Σ_{k ≥ N} ∫ Tr[ln(I + σ_k) − σ_k] du`.
+    pub wkb_tail_order2: f64,
+    /// Fredholm-regularized log-determinant ratio:
+    /// `ln|det_2(I + T_N)| + Tr(T_exact) + Δ_tail^{(≥2)}(N)`.
+    pub log_abs_det_ratio_fredholm: f64,
+    /// Signed Fredholm-regularized determinant ratio `(-1)^{negative_modes} exp(log_abs_det_ratio_fredholm)`.
+    pub signed_det_ratio_fredholm: f64,
+}
+
+/// Verify that a potential perturbation `ΔW` sampled on `2N + 1` Lobatto nodes
+/// is consistent with midpoint samples `u_{m + 1/2} = (m + 0.5) / (2N)`.
+///
+/// An aliased perturbation such as `ΔW(u) ∝ sin²(2N π u)` vanishes on every
+/// Lobatto node `u_m = m / (2N)` while shifting the true continuum determinant
+/// by order one. Checking midpoint samples against the Lobatto interpolant
+/// rejects such Nyquist-aliased modes.
+pub fn verify_chirped_lobatto_aliasing(
+    lobatto_delta_w: &[Array2<f64>],
+    midpoint_delta_w: &[Array2<f64>],
+    tolerance: f64,
+) -> Result<f64, SaddleError> {
+    if lobatto_delta_w.len() < 3 || midpoint_delta_w.len() + 1 != lobatto_delta_w.len() {
+        return Err(SaddleError::Shape(
+            "midpoint aliasing check requires 2N midpoint blocks for 2N + 1 Lobatto blocks".into(),
+        ));
+    }
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(SaddleError::Invalid(
+            "aliasing tolerance must be finite and positive".into(),
+        ));
+    }
+    let mut max_discrepancy = 0.0_f64;
+    for m in 0..midpoint_delta_w.len() {
+        let left = &lobatto_delta_w[m];
+        let right = &lobatto_delta_w[m + 1];
+        let mid = &midpoint_delta_w[m];
+        if left.dim() != right.dim() || left.dim() != mid.dim() {
+            return Err(SaddleError::Shape(
+                "Lobatto and midpoint Hessian blocks must have identical dimensions".into(),
+            ));
+        }
+        for ((&l, &r), &c) in left.iter().zip(right.iter()).zip(mid.iter()) {
+            if !(l.is_finite() && r.is_finite() && c.is_finite()) {
+                return Err(SaddleError::NonFinite("aliasing Hessian sample"));
+            }
+            let interp = 0.5 * (l + r);
+            max_discrepancy = max_discrepancy.max((c - interp).abs());
+        }
+    }
+    if max_discrepancy > tolerance {
+        return Err(SaddleError::Invalid(format!(
+            "Nyquist aliasing detected on Lobatto grid: midpoint discrepancy {max_discrepancy:.3e} exceeds {tolerance:.3e}"
+        )));
+    }
+    Ok(max_discrepancy)
+}
+
+/// Assemble and diagonalize the chirped cosine/sine Hill fluctuation operator,
+/// returning its physical-time whitened spectrum and Fredholm-regularized
+/// determinant ratio.
+pub fn chirped_cosine_hill(
+    config: &ChirpedHillConfig,
+    hessians: &[Array2<f64>],
+    reference_hessian: ArrayView2<f64>,
+) -> Result<ChirpedHillResult, SaddleError> {
+    config.schedule.validate()?;
+    let n_modes = config.n_modes;
+    if n_modes < 2 {
+        return Err(SaddleError::Invalid(
+            "chirped cosine Hill operator requires at least 2 spectral modes".into(),
+        ));
+    }
+    let m_nodes = 2 * n_modes + 1;
+    if hessians.len() != m_nodes {
+        return Err(SaddleError::Shape(format!(
+            "chirped cosine Hill with N = {n_modes} requires 2N + 1 = {m_nodes} Lobatto Hessians, got {}",
+            hessians.len()
+        )));
+    }
+    let dof = reference_hessian.nrows();
+    if dof < 1 || reference_hessian.ncols() != dof {
+        return Err(SaddleError::Shape(
+            "reference_hessian must be a non-empty square matrix".into(),
+        ));
+    }
+    for (m, block) in hessians.iter().enumerate() {
+        if block.nrows() != dof || block.ncols() != dof {
+            return Err(SaddleError::Shape(format!(
+                "Hessian block at Lobatto node {m} does not match reference dimension {dof}"
+            )));
+        }
+        for r in 0..dof {
+            for c in 0..dof {
+                let v = block[(r, c)];
+                if !v.is_finite() {
+                    return Err(SaddleError::NonFinite("Lobatto Hessian entry"));
+                }
+                if (v - block[(c, r)]).abs() > 1e-10 * (1.0 + v.abs()) {
+                    return Err(SaddleError::Invalid(format!(
+                        "Hessian block at node {m} is not symmetric"
+                    )));
+                }
+            }
+        }
+    }
+    for r in 0..dof {
+        for c in 0..dof {
+            let v = reference_hessian[(r, c)];
+            if !v.is_finite() {
+                return Err(SaddleError::NonFinite("reference Hessian entry"));
+            }
+            if (v - reference_hessian[(c, r)]).abs() > 1e-10 * (1.0 + v.abs()) {
+                return Err(SaddleError::Invalid(
+                    "reference_hessian must be symmetric".into(),
+                ));
+            }
+        }
+    }
+
+    // Diagonalize reference Hessian W_ref = U diag(ω_{0,α}²) Uᵀ and check positive definiteness.
+    let (ref_evals, ref_evecs) = symmetric_eigh(reference_hessian)?;
+    for &ev in ref_evals.iter() {
+        if !(ev.is_finite() && ev > 0.0) {
+            return Err(SaddleError::Invalid(
+                "reference_hessian must be strictly positive definite".into(),
+            ));
+        }
+    }
+
+    let h = 1.0 / (2 * n_modes) as f64;
+    let pi = std::f64::consts::PI;
+    let sqrt2 = std::f64::consts::SQRT_2;
+
+    // Precompute Lobatto nodes, weights, Jacobians, and basis values φ_k(u_m), φ_k'(u_m).
+    let mut u_nodes = Vec::with_capacity(m_nodes);
+    let mut weights = Vec::with_capacity(m_nodes);
+    let mut jac_nodes = Vec::with_capacity(m_nodes);
+    let mut tau_nodes = Vec::with_capacity(m_nodes);
+    for m in 0..m_nodes {
+        let u = m as f64 * h;
+        let w = if m == 0 || m + 1 == m_nodes {
+            0.5 * h
+        } else {
+            h
+        };
+        let jac = config.schedule.jacobian(u);
+        let tau = config.schedule.tau(u);
+        if !(jac.is_finite() && jac > 0.0 && tau.is_finite()) {
+            return Err(SaddleError::Invalid(
+                "chirp schedule produced a non-positive or non-finite Jacobian".into(),
+            ));
+        }
+        u_nodes.push(u);
+        weights.push(w);
+        jac_nodes.push(jac);
+        tau_nodes.push(tau);
+    }
+
+    let mut phi = Array2::zeros((n_modes, m_nodes));
+    let mut dphi = Array2::zeros((n_modes, m_nodes));
+    for k in 0..n_modes {
+        for m in 0..m_nodes {
+            let u = u_nodes[m];
+            match config.sector {
+                HillSector::EvenNeumann => {
+                    if k == 0 {
+                        phi[(k, m)] = 1.0;
+                        dphi[(k, m)] = 0.0;
+                    } else {
+                        let kf = k as f64;
+                        phi[(k, m)] = sqrt2 * (kf * pi * u).cos();
+                        dphi[(k, m)] = -sqrt2 * kf * pi * (kf * pi * u).sin();
+                    }
+                }
+                HillSector::OddDirichlet => {
+                    let kf = (k + 1) as f64;
+                    phi[(k, m)] = sqrt2 * (kf * pi * u).sin();
+                    dphi[(k, m)] = sqrt2 * kf * pi * (kf * pi * u).cos();
+                }
+            }
+        }
+    }
+
+    // 1D kinetic matrix K_{kl} = ∫ (φ_k' φ_l' / J) du and physical-time L²(dτ) metric G_{kl} = ∫ J φ_k φ_l du.
+    let mut k_1d = Array2::zeros((n_modes, n_modes));
+    let mut g_1d = Array2::zeros((n_modes, n_modes));
+    for k in 0..n_modes {
+        for l in k..n_modes {
+            let mut k_sum = 0.0;
+            let mut g_sum = 0.0;
+            for m in 0..m_nodes {
+                k_sum += weights[m] * (dphi[(k, m)] * dphi[(l, m)]) / jac_nodes[m];
+                g_sum += weights[m] * jac_nodes[m] * phi[(k, m)] * phi[(l, m)];
+            }
+            k_1d[(k, l)] = k_sum;
+            k_1d[(l, k)] = k_sum;
+            g_1d[(k, l)] = g_sum;
+            g_1d[(l, k)] = g_sum;
+        }
+    }
+
+    // Verify G_{1D} is strictly positive definite and build G_{1D}^{−1/2}.
+    let (g_evals, g_evecs) = symmetric_eigh(g_1d.view())?;
+    let min_metric_eigenvalue = g_evals[0];
+    if !(min_metric_eigenvalue.is_finite() && min_metric_eigenvalue > 0.0) {
+        return Err(SaddleError::Invalid(
+            "physical-time metric G is not strictly positive definite".into(),
+        ));
+    }
+    let mut g_inv_sqrt = Array2::zeros((n_modes, n_modes));
+    for r in 0..n_modes {
+        for c in r..n_modes {
+            let mut acc = 0.0;
+            for j in 0..n_modes {
+                acc += g_evecs[(r, j)] * g_evecs[(c, j)] / g_evals[j].sqrt();
+            }
+            g_inv_sqrt[(r, c)] = acc;
+            g_inv_sqrt[(c, r)] = acc;
+        }
+    }
+
+    // Assemble full stiffness matrices A and A_0 of dimension (N · D) × (N · D).
+    let total_dim = n_modes * dof;
+    let mut a_mat = Array2::zeros((total_dim, total_dim));
+    let mut a0_mat = Array2::zeros((total_dim, total_dim));
+
+    for k in 0..n_modes {
+        for l in k..n_modes {
+            let k_val = k_1d[(k, l)];
+            let g_val = g_1d[(k, l)];
+            for alpha in 0..dof {
+                for beta in 0..dof {
+                    let mut v_sum = 0.0;
+                    for m in 0..m_nodes {
+                        v_sum += weights[m]
+                            * jac_nodes[m]
+                            * hessians[m][(alpha, beta)]
+                            * phi[(k, m)]
+                            * phi[(l, m)];
+                    }
+                    let kinetic = if alpha == beta { k_val } else { 0.0 };
+                    let a_entry = kinetic + v_sum;
+                    let a0_entry = kinetic + g_val * reference_hessian[(alpha, beta)];
+                    let row = k * dof + alpha;
+                    let col = l * dof + beta;
+                    a_mat[(row, col)] = a_entry;
+                    a_mat[(col, row)] = a_entry;
+                    a0_mat[(row, col)] = a0_entry;
+                    a0_mat[(col, row)] = a0_entry;
+                }
+            }
+        }
+    }
+
+    // Symmetrically whiten: H̃ = (G_{1D}^{−1/2} ⊗ I_D) A (G_{1D}^{−1/2} ⊗ I_D).
+    let mut temp = Array2::zeros((total_dim, total_dim));
+    for k in 0..n_modes {
+        for alpha in 0..dof {
+            let row = k * dof + alpha;
+            for col in 0..total_dim {
+                let mut s = 0.0;
+                for p in 0..n_modes {
+                    s += g_inv_sqrt[(k, p)] * a_mat[(p * dof + alpha, col)];
+                }
+                temp[(row, col)] = s;
+            }
+        }
+    }
+    let mut h_tilde = Array2::zeros((total_dim, total_dim));
+    for row in 0..total_dim {
+        for l in 0..n_modes {
+            for beta in 0..dof {
+                let col = l * dof + beta;
+                let mut s = 0.0;
+                for q in 0..n_modes {
+                    s += temp[(row, q * dof + beta)] * g_inv_sqrt[(q, l)];
+                }
+                h_tilde[(row, col)] = s;
+            }
+        }
+    }
+    for r in 0..total_dim {
+        for c in r + 1..total_dim {
+            let mean = 0.5 * (h_tilde[(r, c)] + h_tilde[(c, r)]);
+            h_tilde[(r, c)] = mean;
+            h_tilde[(c, r)] = mean;
+        }
+    }
+
+    let (eigenvalues, _) = symmetric_eigh(h_tilde.view())?;
+    let (stiffness_eigenvalues, _) = symmetric_eigh(a_mat.view())?;
+    let (a0_evals, a0_evecs) = symmetric_eigh(a0_mat.view())?;
+
+    for &ev in a0_evals.iter() {
+        if !(ev.is_finite() && ev > 0.0) {
+            return Err(SaddleError::Invalid(
+                "reference stiffness matrix A_0 is not strictly positive definite".into(),
+            ));
+        }
+    }
+    for &ev in eigenvalues.iter() {
+        if !ev.is_finite() || ev.abs() <= 1e-14 {
+            return Err(SaddleError::Invalid(
+                "chirped Hill operator has a vanishing or non-finite eigenvalue".into(),
+            ));
+        }
+    }
+
+    let neg_h = eigenvalues.iter().filter(|&&ev| ev < 0.0).count();
+    let neg_a = stiffness_eigenvalues.iter().filter(|&&ev| ev < 0.0).count();
+    if neg_h != neg_a {
+        return Err(SaddleError::Invalid(format!(
+            "Sylvester congruence violation: whitened H̃ has {neg_h} negative modes vs {neg_a} in A"
+        )));
+    }
+    if let Some(expected) = config.expected_negative_modes
+        && neg_h != expected
+    {
+        return Err(SaddleError::Invalid(format!(
+            "chirped Hill Morse index mismatch: expected {expected} negative modes, got {neg_h}"
+        )));
+    }
+
+    // Raw log|det A / det A_0|.
+    let mut log_abs_det_ratio_raw = 0.0;
+    for i in 0..total_dim {
+        log_abs_det_ratio_raw += stiffness_eigenvalues[i].abs().ln() - a0_evals[i].ln();
+    }
+
+    // Discrete truncated trace Tr(T_N) = Tr(A_0^{−1} (A − A_0)).
+    let delta_a = &a_mat - &a0_mat;
+    let mut trace_discrete = 0.0;
+    for i in 0..total_dim {
+        let col = a0_evecs.column(i);
+        let prod = delta_a.dot(&col);
+        trace_discrete += col.dot(&prod) / a0_evals[i];
+    }
+
+    // Continuum Green's function trace Tr(T_exact) via 6th-order Gregory / Euler–Maclaurin
+    // quadrature on the 2N + 1 Lobatto nodes.
+    let half_period = config.schedule.half_period();
+    let mut trace_continuum = 0.0;
+    for alpha in 0..dof {
+        let omega = ref_evals[alpha].sqrt();
+        let t_tot = omega * half_period;
+        let denom = 2.0 * omega * (1.0 - (-2.0 * t_tot).exp());
+        let mut integrand = vec![0.0; m_nodes];
+        let mut trap = 0.0;
+        for m in 0..m_nodes {
+            // Project ΔW(u_m) onto the α-th eigenvector of W_ref.
+            let mut dw_aa = 0.0;
+            for r in 0..dof {
+                for c in 0..dof {
+                    let dw_rc = hessians[m][(r, c)] - reference_hessian[(r, c)];
+                    dw_aa += ref_evecs[(r, alpha)] * dw_rc * ref_evecs[(c, alpha)];
+                }
+            }
+            let a = omega * tau_nodes[m];
+            let b = omega * (half_period - tau_nodes[m]).max(0.0);
+            let g0_diag = match config.sector {
+                HillSector::EvenNeumann => {
+                    (1.0 + (-2.0 * a).exp()) * (1.0 + (-2.0 * b).exp()) / denom
+                }
+                HillSector::OddDirichlet => {
+                    (1.0 - (-2.0 * a).exp()) * (1.0 - (-2.0 * b).exp()) / denom
+                }
+            };
+            let val = jac_nodes[m] * g0_diag * dw_aa;
+            integrand[m] = val;
+            trap += weights[m] * val;
+        }
+        // 6-point Euler–Maclaurin endpoint derivative correction for O(h^6) accuracy.
+        let em_correction = if m_nodes >= 6 {
+            let d1_0 = (-137.0 * integrand[0] + 300.0 * integrand[1] - 300.0 * integrand[2]
+                + 200.0 * integrand[3]
+                - 75.0 * integrand[4]
+                + 12.0 * integrand[5])
+                / (60.0 * h);
+            let d1_1 = -(-137.0 * integrand[m_nodes - 1] + 300.0 * integrand[m_nodes - 2]
+                - 300.0 * integrand[m_nodes - 3]
+                + 200.0 * integrand[m_nodes - 4]
+                - 75.0 * integrand[m_nodes - 5]
+                + 12.0 * integrand[m_nodes - 6])
+                / (60.0 * h);
+            let d3_0 = (-17.0 * integrand[0] + 71.0 * integrand[1] - 118.0 * integrand[2]
+                + 98.0 * integrand[3]
+                - 41.0 * integrand[4]
+                + 7.0 * integrand[5])
+                / (4.0 * h * h * h);
+            let d3_1 = -(-17.0 * integrand[m_nodes - 1] + 71.0 * integrand[m_nodes - 2]
+                - 118.0 * integrand[m_nodes - 3]
+                + 98.0 * integrand[m_nodes - 4]
+                - 41.0 * integrand[m_nodes - 5]
+                + 7.0 * integrand[m_nodes - 6])
+                / (4.0 * h * h * h);
+            -(h * h / 12.0) * (d1_1 - d1_0) + (h.powi(4) / 720.0) * (d3_1 - d3_0)
+        } else {
+            0.0
+        };
+        trace_continuum += trap + em_correction;
+    }
+
+    // Second-and-higher-order WKB symbol tail for modes k ≥ N:
+    // Δ_tail^{(≥2)}(N) = Σ_{k ≥ N} ∫_0^1 Tr[ln(I_D + σ_k(u)) − σ_k(u)] du.
+    let mut wkb_tail_order2 = 0.0;
+    if config.wkb_tail_modes > 0 {
+        let k_start = match config.sector {
+            HillSector::EvenNeumann => n_modes,
+            HillSector::OddDirichlet => n_modes + 1,
+        };
+        for m in 0..m_nodes {
+            let jac_sq = jac_nodes[m] * jac_nodes[m];
+            // Diagonalize ΔW(u_m) in the W_ref eigenbasis (exact in 1D and diagonal/weakly coupled D).
+            for alpha in 0..dof {
+                let mut dw_aa = 0.0;
+                for r in 0..dof {
+                    for c in 0..dof {
+                        let dw_rc = hessians[m][(r, c)] - reference_hessian[(r, c)];
+                        dw_aa += ref_evecs[(r, alpha)] * dw_rc * ref_evecs[(c, alpha)];
+                    }
+                }
+                let num = jac_sq * dw_aa;
+                let shift = jac_sq * ref_evals[alpha];
+                let mut mode_sum = 0.0;
+                for k in k_start..k_start + config.wkb_tail_modes {
+                    let k_pi_sq = (k as f64 * pi) * (k as f64 * pi);
+                    let sigma_k = num / (k_pi_sq + shift);
+                    if sigma_k > -0.99 {
+                        mode_sum += (1.0 + sigma_k).ln() - sigma_k;
+                    }
+                }
+                wkb_tail_order2 += weights[m] * mode_sum;
+            }
+        }
+    }
+
+    let log_det2 = log_abs_det_ratio_raw - trace_discrete;
+    let log_abs_det_ratio_fredholm = log_det2 + trace_continuum + wkb_tail_order2;
+    let sign = if neg_h % 2 == 1 { -1.0 } else { 1.0 };
+    let signed_det_ratio_fredholm = sign * log_abs_det_ratio_fredholm.exp();
+
+    Ok(ChirpedHillResult {
+        eigenvalues,
+        stiffness_eigenvalues,
+        negative_modes: neg_h,
+        min_metric_eigenvalue,
+        log_abs_det_ratio_raw,
+        trace_discrete,
+        trace_continuum,
+        wkb_tail_order2,
+        log_abs_det_ratio_fredholm,
+        signed_det_ratio_fredholm,
+    })
+}
+
+/// Self-contained Householder tridiagonalization + Wilkinson-shifted QL
+/// symmetric eigensolver (`tred2` + `tql2`), returning ascending eigenvalues
+/// and orthonormal eigenvector columns.
+pub(crate) fn symmetric_eigh(
+    matrix: ArrayView2<f64>,
+) -> Result<(Array1<f64>, Array2<f64>), SaddleError> {
+    let n = matrix.nrows();
+    if n == 0 || matrix.ncols() != n {
+        return Err(SaddleError::Shape(
+            "symmetric_eigh requires a non-empty square matrix".into(),
+        ));
+    }
+    let mut z = matrix.to_owned();
+    let mut d: Array1<f64> = Array1::zeros(n);
+    let mut e: Array1<f64> = Array1::zeros(n);
+
+    // Householder reduction to symmetric tridiagonal form.
+    for i in (1..n).rev() {
+        let l = i - 1;
+        let mut h = 0.0_f64;
+        let mut scale = 0.0_f64;
+        if l > 0 {
+            for k in 0..=l {
+                scale += z[(i, k)].abs();
+            }
+            if scale == 0.0 {
+                e[i] = z[(i, l)];
+            } else {
+                for k in 0..=l {
+                    z[(i, k)] /= scale;
+                    h += z[(i, k)] * z[(i, k)];
+                }
+                let f = z[(i, l)];
+                let g = if f >= 0.0 { -h.sqrt() } else { h.sqrt() };
+                e[i] = scale * g;
+                h -= f * g;
+                z[(i, l)] = f - g;
+                let mut f_acc = 0.0;
+                for j in 0..=l {
+                    z[(j, i)] = z[(i, j)] / h;
+                    let mut g_acc = 0.0;
+                    for k in 0..=j {
+                        g_acc += z[(j, k)] * z[(i, k)];
+                    }
+                    for k in (j + 1)..=l {
+                        g_acc += z[(k, j)] * z[(i, k)];
+                    }
+                    e[j] = g_acc / h;
+                    f_acc += e[j] * z[(i, j)];
+                }
+                let hh = f_acc / (h + h);
+                for j in 0..=l {
+                    let f_j = z[(i, j)];
+                    let g_j = e[j] - hh * f_j;
+                    e[j] = g_j;
+                    for k in 0..=j {
+                        z[(j, k)] -= f_j * e[k] + g_j * z[(i, k)];
+                    }
+                }
+            }
+        } else {
+            e[i] = z[(i, l)];
+        }
+        d[i] = h;
+    }
+    d[0] = 0.0;
+    e[0] = 0.0;
+    for i in 0..n {
+        let l = i;
+        if d[i] != 0.0 {
+            for j in 0..l {
+                let mut g = 0.0;
+                for k in 0..l {
+                    g += z[(i, k)] * z[(k, j)];
+                }
+                for k in 0..l {
+                    z[(k, j)] -= g * z[(k, i)];
+                }
+            }
+        }
+        d[i] = z[(i, i)];
+        z[(i, i)] = 1.0;
+        for j in 0..l {
+            z[(j, i)] = 0.0;
+            z[(i, j)] = 0.0;
+        }
+    }
+
+    // Implicit QL iteration with Wilkinson shift.
+    for i in 1..n {
+        e[i - 1] = e[i];
+    }
+    e[n - 1] = 0.0;
+
+    for l in 0..n {
+        let mut iter = 0usize;
+        loop {
+            let mut m = l;
+            while m + 1 < n {
+                let dd = d[m].abs() + d[m + 1].abs();
+                if e[m].abs() <= f64::EPSILON * dd {
+                    break;
+                }
+                m += 1;
+            }
+            if m == l {
+                break;
+            }
+            iter += 1;
+            if iter > 60 {
+                return Err(SaddleError::Stalled(
+                    "symmetric_eigh QL iteration exceeded 60 sweeps".into(),
+                ));
+            }
+            let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
+            let r = g.hypot(1.0);
+            let signed_r = if g >= 0.0 { r } else { -r };
+            g = d[m] - d[l] + e[l] / (g + signed_r);
+            let mut s = 1.0;
+            let mut c = 1.0;
+            let mut p = 0.0;
+            let mut underflow = false;
+            for i in (l..m).rev() {
+                let f = s * e[i];
+                let b = c * e[i];
+                let r_i = f.hypot(g);
+                e[i + 1] = r_i;
+                if r_i == 0.0 {
+                    d[i + 1] -= p;
+                    e[m] = 0.0;
+                    underflow = true;
+                    break;
+                }
+                s = f / r_i;
+                c = g / r_i;
+                g = d[i + 1] - p;
+                let r_d = (d[i] - g) * s + 2.0 * c * b;
+                p = s * r_d;
+                d[i + 1] = g + p;
+                g = c * r_d - b;
+                for k in 0..n {
+                    let f_vec = z[(k, i + 1)];
+                    z[(k, i + 1)] = s * z[(k, i)] + c * f_vec;
+                    z[(k, i)] = c * z[(k, i)] - s * f_vec;
+                }
+            }
+            if !underflow {
+                d[l] -= p;
+                e[l] = g;
+                e[m] = 0.0;
+            }
+        }
+    }
+
+    // Sort eigenvalues ascending and permute eigenvector columns accordingly.
+    for i in 0..n {
+        let mut p_idx = i;
+        let mut p_val = d[i];
+        for j in (i + 1)..n {
+            if d[j] < p_val {
+                p_idx = j;
+                p_val = d[j];
+            }
+        }
+        if p_idx != i {
+            d[p_idx] = d[i];
+            d[i] = p_val;
+            for k in 0..n {
+                let tmp = z[(k, i)];
+                z[(k, i)] = z[(k, p_idx)];
+                z[(k, p_idx)] = tmp;
+            }
+        }
+    }
+
+    Ok((d, z))
+}
+
+// ============================================================================
+// Goswami Factor for Fixed-Energy LI-NEB & Instanton Paths
+// ============================================================================
+
+/// Semiclassical orbit family classified by the Goswami factor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrbitFamily {
+    /// `E ≤ V_R`: below the reactant zero-point/electronic floor; closed channel.
+    BelowThreshold,
+    /// Deep-tunnelling regime (`E` near the reactant well bottom or large `S_0 / ℏ`).
+    DeepTunnelling,
+    /// Intermediate curved-barrier tunnelling governed by Dunham anharmonicity.
+    ShallowCurvedTunnelling,
+    /// Near-top barrier regime (`ΔE_‡ = V_‡ − E ≪ ΔV_‡`) where primitive WKB
+    /// overpredicts transmission by up to `2×` and Kemble+Dunham saturates smoothly.
+    NearTopThreshold,
+    /// `E ≥ V_‡`: above-barrier regime.
+    AboveBarrier,
+}
+
+/// Desingularized turning-point quadrature result on `[s_L, s_R]`.
+#[derive(Clone, Copy, Debug)]
+pub struct TurningQuadrature {
+    /// One-way abbreviated action `W(E) = ∫_{s_L}^{s_R} √(2(V(s) − E)) ds`.
+    pub one_way_action: f64,
+    /// Round-trip bounce action `S_0(E) = 2 W(E)`.
+    pub bounce_action: f64,
+    /// Half period `τ_half(E) = −∂W/∂E = ∫_{s_L}^{s_R} ds / √(2(V(s) − E))`.
+    pub half_period: f64,
+}
+
+/// Evaluate `W(E)` and `τ_half(E)` across a turning bracket `[s_left, s_right]`
+/// (`V(s_left) = V(s_right) = E`) using the midpoint trigonometric substitution
+/// `s(ϑ) = ½(s_L + s_R) − ½(s_R − s_L) cos ϑ`, `ds = ½(s_R − s_L) sin ϑ dϑ`,
+/// which analytically cancels the `1/√(V − E) ∝ 1/sin ϑ` turning-point singularity.
+pub fn desingularized_turning_quadrature(
+    s_left: f64,
+    s_right: f64,
+    energy: f64,
+    samples: usize,
+    potential: impl Fn(f64) -> f64,
+) -> Result<TurningQuadrature, SaddleError> {
+    if !(s_left.is_finite() && s_right.is_finite() && s_right > s_left && energy.is_finite()) {
+        return Err(SaddleError::Invalid(
+            "desingularized_turning_quadrature requires finite s_right > s_left and energy".into(),
+        ));
+    }
+    if samples < 4 {
+        return Err(SaddleError::Invalid(
+            "desingularized_turning_quadrature requires at least 4 quadrature nodes".into(),
+        ));
+    }
+    let mid = 0.5 * (s_left + s_right);
+    let half_span = 0.5 * (s_right - s_left);
+    let dtheta = std::f64::consts::PI / samples as f64;
+    let mut w_sum = 0.0;
+    let mut tau_sum = 0.0;
+    for j in 0..samples {
+        let theta = (j as f64 + 0.5) * dtheta;
+        let s = mid - half_span * theta.cos();
+        let ds_dtheta = half_span * theta.sin();
+        let v = potential(s);
+        if !v.is_finite() {
+            return Err(SaddleError::NonFinite("turning quadrature potential"));
+        }
+        let gap = v - energy;
+        if gap <= 0.0 {
+            return Err(SaddleError::Invalid(
+                "potential fell at or below E inside the open turning bracket".into(),
+            ));
+        }
+        let sigma = (2.0 * gap).sqrt();
+        w_sum += sigma * ds_dtheta * dtheta;
+        tau_sum += (ds_dtheta / sigma) * dtheta;
+    }
+    Ok(TurningQuadrature {
+        one_way_action: w_sum,
+        bounce_action: 2.0 * w_sum,
+        half_period: tau_sum,
+    })
+}
+
+/// Analytical regularized action and half-period tail `(ΔW_tail, Δτ_half_tail)`
+/// for an endpoint that terminates at `V_end > E` (e.g. near a deep-tunnelling
+/// well bottom or finite-tolerance endpoint).
+///
+/// Exact on a linear turning ramp (`ΔW = √2 / (3 |g_∥|) δV^{3/2}`,
+/// `Δτ_half = √(2 δV) / |g_∥|`) and smoothly bounded when `|g_∥| → 0` at a
+/// stationary reactant minimum via `g_eff = √(g_∥² + (4/9) κ_well δV + g_floor²)`.
+pub fn deep_tunnelling_endpoint_tail(
+    end_energy_gap: f64,
+    parallel_force: f64,
+    well_curvature: f64,
+    floor_gradient: f64,
+) -> Result<(f64, f64), SaddleError> {
+    if !(end_energy_gap.is_finite()
+        && parallel_force.is_finite()
+        && well_curvature.is_finite()
+        && floor_gradient.is_finite()
+        && floor_gradient >= 0.0)
+    {
+        return Err(SaddleError::Invalid(
+            "endpoint tail parameters must be finite with non-negative floor_gradient".into(),
+        ));
+    }
+    if end_energy_gap <= 0.0 {
+        return Ok((0.0, 0.0));
+    }
+    let curv_term = (4.0 / 9.0) * well_curvature.max(0.0) * end_energy_gap;
+    let g_eff = (parallel_force * parallel_force + curv_term + floor_gradient * floor_gradient)
+        .sqrt();
+    if !(g_eff.is_finite() && g_eff > 0.0) {
+        return Err(SaddleError::Invalid(
+            "effective endpoint slope vanishes without a positive floor or curvature".into(),
+        ));
+    }
+    let dw_tail = (2.0_f64.sqrt() / 3.0) * end_energy_gap.powf(1.5) / g_eff;
+    let dtau_tail = (2.0 * end_energy_gap).sqrt() / g_eff;
+    Ok((dw_tail, dtau_tail))
+}
+
+/// Inputs to [`goswami_factor`].
+#[derive(Clone, Copy, Debug)]
+pub struct GoswamiInput {
+    /// Tunnelling energy `E`.
+    pub energy: f64,
+    /// Barrier top (saddle) energy `V_‡`.
+    pub barrier_energy: f64,
+    /// Reactant well minimum energy `V_R`.
+    pub reactant_energy: f64,
+    /// Measured one-way abbreviated action `W_raw(E) = ∫ √(2(V − E)) ds`.
+    pub one_way_action: f64,
+    /// Measured half period `τ_half_raw(E) = −∂W/∂E`.
+    pub half_period: f64,
+    /// Reduced Planck constant `ℏ`.
+    pub hbar: f64,
+    /// Optional endpoint energy gaps `δV_end = max(V_end − E, 0)` at the two ends.
+    pub endpoint_gaps: [f64; 2],
+    /// Parallel gradient magnitudes `|g_∥|` at the two ends.
+    pub endpoint_parallel_forces: [f64; 2],
+    /// Local well curvatures `κ_well` at the two ends.
+    pub endpoint_curvatures: [f64; 2],
+    /// Deep-tunnelling gradient floor `g_floor = 0.1 |f_neighbour|`.
+    pub floor_gradient: f64,
+}
+
+impl GoswamiInput {
+    pub fn new(
+        energy: f64,
+        barrier_energy: f64,
+        reactant_energy: f64,
+        one_way_action: f64,
+        half_period: f64,
+        hbar: f64,
+    ) -> Self {
+        Self {
+            energy,
+            barrier_energy,
+            reactant_energy,
+            one_way_action,
+            half_period,
+            hbar,
+            endpoint_gaps: [0.0; 2],
+            endpoint_parallel_forces: [1.0; 2],
+            endpoint_curvatures: [0.0; 2],
+            floor_gradient: 0.0,
+        }
+    }
+
+    pub fn with_endpoint_tails(
+        mut self,
+        endpoint_gaps: [f64; 2],
+        endpoint_parallel_forces: [f64; 2],
+        endpoint_curvatures: [f64; 2],
+        floor_gradient: f64,
+    ) -> Self {
+        self.endpoint_gaps = endpoint_gaps;
+        self.endpoint_parallel_forces = endpoint_parallel_forces;
+        self.endpoint_curvatures = endpoint_curvatures;
+        self.floor_gradient = floor_gradient;
+        self
+    }
+}
+
+/// Non-parametric Goswami factor `G(E) = exp(ln G(E))` and associated invariants.
+///
+/// Multiplying the primitive WKB transmission `exp(−2 W_raw(E) / ℏ)` by `G(E)`
+/// gives the uniform anharmonic transmission probability
+/// `P_Goswami(E) = exp(−2 W_raw(E) / ℏ) · G(E) = 1 / (1 + exp(σ_eff(E)))`.
+#[derive(Clone, Copy, Debug)]
+pub struct GoswamiFactor {
+    /// Dimensionless log correction `ln G(E) = S_0^raw / ℏ − ln(1 + exp(σ_eff))`.
+    pub log_g: f64,
+    /// Multiplicative Goswami factor `G(E) = exp(ln G(E))`.
+    pub g: f64,
+    /// Uniform anharmonic transmission probability `P_Goswami(E) = 1 / (1 + exp(σ_eff))`.
+    pub transmission: f64,
+    /// Primitive WKB transmission `exp(−S_0^raw / ℏ)`.
+    pub primitive_wkb: f64,
+    /// Raw round-trip bounce action `S_0^raw = 2 W_raw`.
+    pub bounce_action_raw: f64,
+    /// Endpoint-tail-corrected round-trip bounce action `S_0^corr = 2 (W_raw + ΔW_tail)`.
+    pub bounce_action_corrected: f64,
+    /// Endpoint-tail-corrected half period `τ_half^corr = τ_half_raw + Δτ_tail`.
+    pub half_period_corrected: f64,
+    /// Dimensionless shape invariant `η_shape = S_0^corr / (2 ΔE_‡ τ_half^corr)`
+    /// (`1/2` for a parabolic top, `< 1/2` for softening barriers such as Eckart/Gaussian).
+    pub eta_shape: f64,
+    /// Effective barrier shape exponent `p_eff = 2 η_shape / (1 − η_shape)`.
+    pub effective_exponent: f64,
+    /// Derivative-free anharmonicity weight `w_anh ∈ [0, 1]` (`0` on a parabola,
+    /// `1` on an Eckart barrier, `3/4` on a Gaussian barrier near the top).
+    pub anharmonic_weight: f64,
+    /// Dunham / Eckart exponent shift `Δσ_Dunham(E)`.
+    pub delta_sigma_dunham: f64,
+    /// Effective reduced barrier action `σ_eff(E) = S_0^corr / ℏ + Δσ_Dunham(E)`.
+    pub sigma_eff: f64,
+    /// Classified semiclassical orbit family.
+    pub orbit_family: OrbitFamily,
+    /// Whether `action_consistency` passed all Legendre and convexity bounds.
+    pub action_consistency: bool,
+}
+
+/// Compute the Goswami factor `G(E) = exp(ln G(E))` and verify `action_consistency`.
+pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError> {
+    if !(input.energy.is_finite()
+        && input.barrier_energy.is_finite()
+        && input.reactant_energy.is_finite()
+        && input.one_way_action.is_finite()
+        && input.half_period.is_finite()
+        && input.hbar.is_finite()
+        && input.hbar > 0.0)
+    {
+        return Err(SaddleError::Invalid(
+            "goswami_factor requires finite energies, action, half_period, and positive hbar"
+                .into(),
+        ));
+    }
+    let delta_v_barrier = input.barrier_energy - input.reactant_energy;
+    if !(delta_v_barrier > 0.0) {
+        return Err(SaddleError::Invalid(
+            "goswami_factor requires barrier_energy > reactant_energy".into(),
+        ));
+    }
+    if input.one_way_action < 0.0 || input.half_period <= 0.0 {
+        return Err(SaddleError::Invalid(
+            "goswami action_consistency failed: negative action or non-positive half_period".into(),
+        ));
+    }
+
+    // Handle closed channel (E ≤ V_R) and above-barrier (E ≥ V_‡) limits cleanly.
+    if input.energy <= input.reactant_energy {
+        return Err(SaddleError::Invalid(
+            "goswami action_consistency failed: energy lies at or below reactant_energy".into(),
+        ));
+    }
+    if input.energy >= input.barrier_energy {
+        return Err(SaddleError::Invalid(
+            "goswami action_consistency failed: sub-barrier path requires energy < barrier_energy"
+                .into(),
+        ));
+    }
+
+    let mut dw_tail_total = 0.0;
+    let mut dtau_tail_total = 0.0;
+    for end in 0..2 {
+        if input.endpoint_gaps[end] > 0.0 {
+            let (dw, dt) = deep_tunnelling_endpoint_tail(
+                input.endpoint_gaps[end],
+                input.endpoint_parallel_forces[end],
+                input.endpoint_curvatures[end],
+                input.floor_gradient,
+            )?;
+            dw_tail_total += dw;
+            dtau_tail_total += dt;
+        }
+    }
+
+    let bounce_action_raw = 2.0 * input.one_way_action;
+    let bounce_action_corrected = 2.0 * (input.one_way_action + dw_tail_total);
+    let half_period_corrected = input.half_period + dtau_tail_total;
+    let delta_e_top = input.barrier_energy - input.energy;
+    let delta_e_reactant = input.energy - input.reactant_energy;
+
+    // Dimensionless shape index η_shape = S_0 / (2 ΔE_‡ τ_full) = W / (2 ΔE_‡ τ_half).
+    let eta_shape =
+        bounce_action_corrected / (4.0 * delta_e_top * half_period_corrected);
+    // By Cauchy–Schwarz and barrier convexity, η_shape ∈ (0, 1) for any single-peaked barrier.
+    if !(eta_shape.is_finite() && eta_shape > 0.05 && eta_shape < 0.98) {
+        return Err(SaddleError::Invalid(format!(
+            "goswami action_consistency failed: shape invariant eta_shape = {eta_shape:.4} is outside the physical convexity window (0.05, 0.98)"
+        )));
+    }
+    let effective_exponent = 2.0 * eta_shape / (1.0 - eta_shape);
+
+    // Derivative-free Dunham / Eckart invariants (with full bounce period τ_full = 2 τ_half):
+    // r = √(ΔE_R / ΔV_‡), α_E = ΔE_R τ_full / ℏ = 2 ΔE_R τ_half / ℏ, B_0 = S_0 / (2ℏ) + α_E.
+    let r = (delta_e_reactant / delta_v_barrier).clamp(0.0, 1.0).sqrt();
+    let alpha_e = 2.0 * delta_e_reactant * half_period_corrected / input.hbar;
+    let b0 = 0.5 * bounce_action_corrected / input.hbar + alpha_e;
+
+    // Anharmonicity weight w_anh: identically 0 on a parabola (η_shape = 1/2),
+    // identically 1 on an Eckart barrier (1 − 2 η_shape = (1 − r)/(1 + r)),
+    // and 3/4 near the top of a Gaussian barrier.
+    let anharmonic_weight = if 1.0 - r > 1e-9 {
+        (((1.0 - 2.0 * eta_shape) * (1.0 + r)) / (1.0 - r)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let delta_sigma_dunham = if alpha_e > 1e-12 && anharmonic_weight > 0.0 {
+        let d_eff = (4.0 * b0 * b0 - std::f64::consts::PI * std::f64::consts::PI)
+            .max(0.0)
+            .sqrt();
+        let one_minus_exp = 1.0 - (-2.0 * alpha_e).exp();
+        if one_minus_exp > 0.0 {
+            let cosh_tail = 2.0 * (-d_eff).exp().ln_1p();
+            anharmonic_weight * (d_eff - 2.0 * b0 + cosh_tail - 2.0 * one_minus_exp.ln())
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let s0_raw_over_hbar = bounce_action_raw / input.hbar;
+    let s0_corr_over_hbar = bounce_action_corrected / input.hbar;
+    let sigma_eff = s0_corr_over_hbar + delta_sigma_dunham;
+
+    // Stable evaluation of ln(1 + exp(σ_eff)):
+    let log_one_plus_exp = if sigma_eff > 40.0 {
+        sigma_eff + (-sigma_eff).exp()
+    } else if sigma_eff < -40.0 {
+        sigma_eff.exp()
+    } else {
+        sigma_eff.exp().ln_1p()
+    };
+
+    let log_g = s0_raw_over_hbar - log_one_plus_exp;
+    let g = log_g.exp();
+    let transmission = (-log_one_plus_exp).exp();
+    let primitive_wkb = (-s0_raw_over_hbar).exp();
+
+    let orbit_family = if delta_e_top <= 0.1 * delta_v_barrier || sigma_eff <= 1.5 {
+        OrbitFamily::NearTopThreshold
+    } else if delta_e_reactant <= 0.15 * delta_v_barrier
+        || dw_tail_total > 0.0
+        || sigma_eff >= 12.0
+    {
+        OrbitFamily::DeepTunnelling
+    } else {
+        OrbitFamily::ShallowCurvedTunnelling
+    };
+
+    Ok(GoswamiFactor {
+        log_g,
+        g,
+        transmission,
+        primitive_wkb,
+        bounce_action_raw,
+        bounce_action_corrected,
+        half_period_corrected,
+        eta_shape,
+        effective_exponent,
+        anharmonic_weight,
+        delta_sigma_dunham,
+        sigma_eff,
+        orbit_family,
+        action_consistency: true,
+    })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+
+    #[test]
+    fn chirped_cosine_hill_matches_cubic_bounce_gelfand_yaglom_and_spectrum() {
+        // 1D cubic bounce V(x) = ½ x² − ⅓ x³, bounce q_B(τ) = (3/2) sech²(τ/2),
+        // W(τ) = 1 − 3 sech²(τ/2), W_ref = [1], β = 160 (T_half = 80), N = 64 (129 Lobatto nodes).
+        // Exact continuum spectrum of −d²/dτ² + 1 − 3 sech²(τ/2) in the even sector:
+        //   λ_0 = −5/4 = −1.25,  λ_1 = +3/4 = +0.75.
+        // Exact Gel'fand–Yaglom Neumann determinant ratio: −1/8 = −0.125.
+        // Exact continuum trace: −12 + 12 ln 2 ≈ −3.682233833280657.
+        let schedule = ChirpSchedule::BarrierSinh {
+            half_period: 80.0,
+            alpha: 5.0,
+        };
+        let n_modes = 64;
+        let m_nodes = 2 * n_modes + 1;
+        let mut hessians = Vec::with_capacity(m_nodes);
+        for m in 0..m_nodes {
+            let u = m as f64 / (2 * n_modes) as f64;
+            let tau = schedule.tau(u);
+            let sech = 1.0 / (0.5 * tau).cosh();
+            let w = 1.0 - 3.0 * sech * sech;
+            hessians.push(Array2::from_elem((1, 1), w));
+        }
+        let w_ref = Array2::from_elem((1, 1), 1.0);
+        let cfg = ChirpedHillConfig::new(schedule, HillSector::EvenNeumann, n_modes);
+        let result = chirped_cosine_hill(&cfg, &hessians, w_ref.view()).unwrap();
+
+        assert_eq!(result.negative_modes, 1);
+        assert!(result.min_metric_eigenvalue > 0.0);
+        assert!(
+            (result.eigenvalues[0] - (-1.25)).abs() < 1e-11,
+            "lambda_0 = {}",
+            result.eigenvalues[0]
+        );
+        assert!(
+            (result.eigenvalues[1] - 0.75).abs() < 1e-11,
+            "lambda_1 = {}",
+            result.eigenvalues[1]
+        );
+        let exact_trace = -12.0 + 12.0 * std::f64::consts::LN_2;
+        assert!(
+            (result.trace_continuum - exact_trace).abs() < 1e-8,
+            "trace_continuum {} vs exact {exact_trace}",
+            result.trace_continuum
+        );
+        let exact_det = -0.125_f64;
+        let rel_err = (result.signed_det_ratio_fredholm - exact_det).abs() / exact_det.abs();
+        let rate_prefactor_rel_err = (result.signed_det_ratio_fredholm.abs().powf(-0.5)
+            - exact_det.abs().powf(-0.5))
+        .abs()
+            / exact_det.abs().powf(-0.5);
+        assert!(
+            rel_err < 1.5e-7 && rate_prefactor_rel_err < 1e-7,
+            "Fredholm det {} vs exact {exact_det} (rel_err {rel_err:.3e}, rate_err {rate_prefactor_rel_err:.3e})",
+            result.signed_det_ratio_fredholm
+        );
+        // Verify Fredholm regularization improves over raw truncated determinant by > 1000x.
+        let raw_det = -result.log_abs_det_ratio_raw.exp();
+        let raw_rel_err = (raw_det - exact_det).abs() / exact_det.abs();
+        assert!(rel_err * 1000.0 < raw_rel_err);
+    }
+
+    #[test]
+    fn chirped_euler_lagrange_residual_includes_chirp_drift_and_vanishes_on_bounce() {
+        let schedule = ChirpSchedule::BarrierSinh {
+            half_period: 40.0,
+            alpha: 4.5,
+        };
+        let m_nodes = 129;
+        let mut path = Array2::zeros((m_nodes, 1));
+        let mut energies = Array1::zeros(m_nodes);
+        let mut grads = Array2::zeros((m_nodes, 1));
+        for m in 0..m_nodes {
+            let u = m as f64 / (m_nodes - 1) as f64;
+            let tau = schedule.tau(u);
+            let sech = 1.0 / (0.5 * tau).cosh();
+            let q = 1.5 * sech * sech;
+            path[(m, 0)] = q;
+            energies[m] = 0.5 * q * q - (q * q * q) / 3.0;
+            grads[(m, 0)] = q - q * q;
+        }
+        let res = chirped_euler_lagrange_residual(
+            schedule,
+            path.view(),
+            energies.view(),
+            grads.view(),
+        )
+        .unwrap();
+        // Exact half-period Euclidean action of the unit-frequency cubic bounce is 3/5 = 0.6
+        // (half of the full-period bounce action S_B = 6/5 = 1.2).
+        assert!(
+            (res.half_action - 0.6).abs() < 1e-5,
+            "half_action = {}",
+            res.half_action
+        );
+        assert!(
+            res.max_interior_residual_tau < 2e-3,
+            "max_interior_residual_tau = {}",
+            res.max_interior_residual_tau
+        );
+    }
+
+    #[test]
+    fn chirped_cosine_hill_refuses_aliased_grid_and_wrong_morse_index() {
+        let n_modes = 16;
+        let m_nodes = 2 * n_modes + 1;
+        let pi = std::f64::consts::PI;
+        // Aliased perturbation ΔW(u) = sin²(2N π u) vanishes at all Lobatto nodes u_m = m/(2N)
+        // but equals 1 at every midpoint u_{m + 1/2} = (m + 0.5)/(2N).
+        let lobatto: Vec<Array2<f64>> = (0..m_nodes)
+            .map(|m| {
+                let u = m as f64 / (2 * n_modes) as f64;
+                let v = (2.0 * n_modes as f64 * pi * u).sin().powi(2);
+                Array2::from_elem((1, 1), v)
+            })
+            .collect();
+        let midpoints: Vec<Array2<f64>> = (0..2 * n_modes)
+            .map(|m| {
+                let u = (m as f64 + 0.5) / (2 * n_modes) as f64;
+                let v = (2.0 * n_modes as f64 * pi * u).sin().powi(2);
+                Array2::from_elem((1, 1), v)
+            })
+            .collect();
+        let err = verify_chirped_lobatto_aliasing(&lobatto, &midpoints, 1e-2).unwrap_err();
+        assert!(matches!(err, SaddleError::Invalid(_)), "{err}");
+
+        // Wrong expected Morse index must also be refused.
+        let schedule = ChirpSchedule::Uniform { half_period: 10.0 };
+        let w_ref = Array2::from_elem((1, 1), 1.0);
+        let pos_hessians = vec![Array2::from_elem((1, 1), 1.0); m_nodes];
+        let cfg = ChirpedHillConfig::new(schedule, HillSector::EvenNeumann, n_modes)
+            .with_expected_negative_modes(Some(1));
+        let err = chirped_cosine_hill(&cfg, &pos_hessians, w_ref.view()).unwrap_err();
+        assert!(matches!(err, SaddleError::Invalid(_)), "{err}");
+    }
+
+    #[test]
+    fn goswami_factor_is_exact_on_parabola_and_eckart_and_improves_gaussian_barrier() {
+        // 1. Parabolic barrier V(s) = V_‡ − ½ ω_‡² s²: η_shape = 1/2, w_anh = 0,
+        //    and P_Goswami matches the exact Kemble / Hill–Wheeler transmission 1/(1 + exp(2π ΔE_‡ / ℏω_‡)).
+        let v_top = 1.0_f64;
+        let v_react = 0.0_f64;
+        let e = 0.75_f64;
+        let s_turn = (2.0 * (v_top - e)).sqrt();
+        let quad = desingularized_turning_quadrature(-s_turn, s_turn, e, 64, |s| {
+            v_top - 0.5 * s * s
+        })
+        .unwrap();
+        let gf_par = goswami_factor(&GoswamiInput::new(
+            e,
+            v_top,
+            v_react,
+            quad.one_way_action,
+            quad.half_period,
+            1.0,
+        ))
+        .unwrap();
+        assert!((gf_par.eta_shape - 0.5).abs() < 1e-13);
+        assert!(gf_par.anharmonic_weight < 1e-12);
+        let exact_kemble = 1.0 / (1.0 + (2.0 * std::f64::consts::PI * (v_top - e)).exp());
+        assert!((gf_par.transmission - exact_kemble).abs() < 1e-13);
+
+        // 2. Symmetric Eckart barrier V(x) = V_0 sech²(x/a) with V_0 = 0.5, a = 1.5, m = 1, ℏ = 1:
+        //    Goswami transmission matches the exact quantum Eckart formula to < 1e-12!
+        let v0 = 0.5_f64;
+        let a = 1.5_f64;
+        let e_eck = 0.35_f64;
+        let x_turn = a * ((v0 / e_eck).sqrt()).acosh();
+        let quad_eck = desingularized_turning_quadrature(-x_turn, x_turn, e_eck, 96, |x| {
+            let c = (x / a).cosh();
+            v0 / (c * c)
+        })
+        .unwrap();
+        let gf_eck = goswami_factor(&GoswamiInput::new(
+            e_eck,
+            v0,
+            0.0,
+            quad_eck.one_way_action,
+            quad_eck.half_period,
+            1.0,
+        ))
+        .unwrap();
+        assert!((gf_eck.anharmonic_weight - 1.0).abs() < 1e-12);
+        let alpha_exact = std::f64::consts::PI * a * (2.0 * e_eck).sqrt();
+        let d_exact = (8.0 * v0 * a * a - 1.0).sqrt() * std::f64::consts::PI;
+        let p_eck_exact = (alpha_exact.sinh().powi(2))
+            / (alpha_exact.sinh().powi(2) + (0.5 * d_exact).cosh().powi(2));
+        // Exact to machine precision on the full quantum Eckart transmission:
+        assert!(
+            (gf_eck.transmission - p_eck_exact).abs() < 1e-13,
+            "goswami {} vs exact Eckart {p_eck_exact}",
+            gf_eck.transmission
+        );
+
+        // 3. Gaussian barrier V(x) = V_0 exp(−x²/L²): anharmonic weight approaches 3/4 near the top.
+        let e_gauss = 0.495_f64;
+        let x_g = ((v0 / e_gauss).ln()).sqrt();
+        let quad_g = desingularized_turning_quadrature(-x_g, x_g, e_gauss, 96, |x| {
+            v0 * (-x * x).exp()
+        })
+        .unwrap();
+        let gf_g = goswami_factor(&GoswamiInput::new(
+            e_gauss,
+            v0,
+            0.0,
+            quad_g.one_way_action,
+            quad_g.half_period,
+            1.0,
+        ))
+        .unwrap();
+        assert!(
+            (gf_g.anharmonic_weight - 0.75).abs() < 0.02,
+            "Gaussian anharmonic_weight = {}",
+            gf_g.anharmonic_weight
+        );
+    }
+
+    #[test]
+    fn goswami_factor_rejects_inconsistent_action_period_pairs() {
+        // Violating convexity (η_shape > 1) must be rejected by action_consistency.
+        let bad = GoswamiInput::new(0.5, 1.0, 0.0, 5.0, 1.0, 1.0);
+        let err = goswami_factor(&bad).unwrap_err();
+        assert!(matches!(err, SaddleError::Invalid(_)), "{err}");
+    }
+}
