@@ -105,6 +105,68 @@ Under `τ = τ(u)` with `J(u) = dτ/du > 0`:
   in `ChirpedHillConfig`) removes the physical-metric zero mode of `H̃` using
   `ln det H̃_0 = ln det A_0 − D ln det G_{1D}`.
 
+## Chirped GP kernels, DLPack interchange, and HPC scaling (`chirped_kernel.rs`, `dlpack.rs`, `hpc.rs`)
+
+### 1. Goswami–Warren chirped GP kernels (`chirped_kernel.rs` and `gpridge.instanton.chirped_kernel`)
+
+- **`ChirpedPathHessianKernel` (Rust) / `ChirpedPathHessianGP` (Python `gpridge.instanton`)**:
+  Replaces the uniform circle cosine coordinate `cos(2π τ / β)` in `PathHessianGP`
+  with the Goswami–Warren chirped coordinate `ξ(τ) = cos(π u(τ))` where
+  `u(τ) = τ⁻¹(τ)` is the inverse of `ChirpSchedule::goswami_warren`. Because
+  `ξ(τ)` stretches the `O(τ_0)` barrier kink into an `O(1)` interval on
+  `ξ ∈ [−1, 1]` while preserving exact bounce reflection symmetry, the GP
+  covariance remains stationary across the kink at arbitrarily low temperature.
+  On the `T_half = 18.0` (`β = 36`, `ω_ref = 2`) Pöschl–Teller bounce kink
+  `W(τ) = 4 − 6 sech²(τ)` with only `11` training nodes:
+  - Uniform cosine kernel: `max |W_GP(τ) − W(τ)| = 3.9320 × 10⁰` (misses the barrier kink).
+  - Goswami–Warren chirped kernel: `max |W_GP(τ) − W(τ)| = 3.1061 × 10⁻⁵` (`1.266 × 10⁵×` accuracy improvement).
+- **`ChirpedPhaseSpaceKernel` and `ChirpedGpPes<O>`**:
+  Kink-anisotropic metric-warped joint Energy–Gradient–Hessian SE cokriging
+  kernel with exact 2nd-, 3rd-, and 4th-order Fréchet polynomial blocks
+  (`cov_e_hform`, `cov_grad_hform`, `cov_hh_form`), analytical 4th-order
+  trace-curvature variance `Var[Tr(A H(q))]`, and closed-form Bayesian
+  quadrature `chirped_action_bayesian_quadrature` for the posterior mean and
+  variance of the chirped potential half-action
+  `S_V = ∫_0^1 J(u) V(Q(u)) du`, yielding a metric-weighted active-learning
+  acquisition score `w_m J(u_m) √Var[V(Q(u_m))]`.
+
+### 2. Zero-copy DLPack (`dlpk`) and `scimap` ecosystem bridges (`dlpack.rs`)
+
+- Zero-copy `dlpk::DLPackTensor` (`DLManagedTensorVersioned`, DLPack 1.0 ABI)
+  export and view import for `PesDeriv` (`PesDerivDlpack`), chirped Lobatto
+  trajectories (`ChirpedOrbitDlpack`), and `readcon_core::types::ConFrame`
+  atomistic trajectories (`con_frames_to_dlpack` / `dlpack_to_con_frames`).
+- Minimum-image periodic unwrapping and spatial neighbor sparsity via
+  `minimage::Cell`, `linkcell::pairs_within`, and `rgsaddle::SparsityPattern`
+  (`chirped_periodic_sparsity`).
+- Direct `eindir_core::{Objective, Gradient, DifferentiableObjective}` and
+  `rgmin::Solver` (`L-BFGS`, `FIRE 2.0`, `Newton-PCG`) bridges for the chirped
+  Euclidean half-action (`ChirpedActionObjective`, `chirped_action_solver_step`).
+
+### 3. Hybrid `MPI + OpenMP + Rayon` strong and weak scaling (`hpc.rs`, `si-hpc-scaling`)
+
+`chirped_cosine_hill_hpc` and `chirped_temperature_ladder_hpc` combine runtime
+`MPI` (`libmpi.so` OpenMPI/MPICH or deterministic in-process multi-rank execution)
+with `OpenMP` (`omp_set_num_threads`) and scoped `Rayon` thread pools while
+preserving `THREAD_POLICY = "serial"` when `ranks == 1 && threads == 1` and
+guaranteeing bit-exact IEEE-754 reproducibility (`max_abs_diff_from_serial = 0.0`)
+via canonical node/mode reduction order.
+
+Measured on `rg.terra` via Slurm (`si-hpc-scaling`, `D = 6`, `N = 36`, `M = 73`
+Lobatto nodes, `N_WKB = 32768`, coupled 6D bounce + `ChirpedPhaseSpaceKernel`
+surrogate):
+
+| MPI ranks | OpenMP/Rayon threads | Total workers | Policy | Strong wall (s) | Strong speedup | Max abs diff vs serial | Weak rungs (`2/worker`) | Weak wall (s) | Weak efficiency |
+|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 1 | `serial` | 0.1485 | 1.00× | `0.0` | 2 | 0.0359 | 100.0% |
+| 1 | 2 | 2 | `openmp+rayon(threads=2)` | 0.0842 | 1.76× | `0.0` | 4 | 0.0374 | 96.0% |
+| 2 | 2 | 4 | `mpi+openmp+rayon(ranks=2,threads=2)` | 0.0563 | 2.64× | `0.0` | 8 | 0.0379 | 94.6% |
+| 2 | 4 | 8 | `mpi+openmp+rayon(ranks=2,threads=4)` | 0.0476 | 3.12× | `0.0` | 16 | 0.0906 | 39.6% |
+| 4 | 2 | 8 | `mpi+openmp+rayon(ranks=4,threads=2)` | 0.0501 | 2.96× | `0.0` | 16 | 0.0787 | 45.6% |
+
+Multi-process OpenMPI verification (`OMP_NUM_THREADS=2 RAYON_NUM_THREADS=2 mpirun -np 4 ./target/release/si-hpc-scaling`):
+`MPI_COMM_WORLD (openmpi) size=4 threads/rank=2: strong_sec=0.068858 log_det_ratio=-9.990353513975 weak_rungs=16 weak_sec=0.138828`.
+
 ## Truncation bar
 
 `TruncationBar::total` is the sum of `quadrature_action`,

@@ -328,6 +328,42 @@ type ModelNObservations = unsafe extern "C" fn(*mut c_void) -> c_int;
 type AbiVersion = unsafe extern "C" fn(*mut c_int, *mut c_int);
 type AbiCheck = unsafe extern "C" fn(c_int, c_int) -> c_int;
 type LastError = unsafe extern "C" fn() -> *const c_char;
+type ModelMeanHessianBatchChecked = unsafe extern "C" fn(
+    *mut c_void,
+    *const f64,
+    usize,
+    *mut f64,
+    usize,
+    c_int,
+    c_int,
+) -> c_int;
+type ModelHessianTraceVarianceChecked = unsafe extern "C" fn(
+    *mut c_void,
+    *const f64,
+    usize,
+    *const f64,
+    usize,
+    c_int,
+    *mut f64,
+) -> c_int;
+type BackendName = unsafe extern "C" fn(c_int) -> *const c_char;
+type MpiInitialized = unsafe extern "C" fn() -> c_int;
+type MpiWorldRank = unsafe extern "C" fn() -> c_int;
+type MpiWorldSize = unsafe extern "C" fn() -> c_int;
+type OmpMaxThreads = unsafe extern "C" fn() -> c_int;
+
+/// Runtime OpenMP / MPI / linear-algebra backend capabilities reported by a
+/// loaded `libgpridge` shared library (ABI 1.20+).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GprRuntimeInfo {
+    pub mpi_initialized: bool,
+    pub mpi_world_rank: i32,
+    pub mpi_world_size: i32,
+    pub omp_max_threads: i32,
+    pub default_backend: String,
+    pub has_batch_hessian: bool,
+    pub has_trace_variance: bool,
+}
 
 /// The calls of [`RefitPolicy::Judged`], looked up after the ABI gate.
 #[derive(Clone, Copy)]
@@ -367,6 +403,13 @@ struct Capi {
     model_predict_variance_checked: Option<ModelPredictVarianceChecked>,
     model_predict_batch: ModelPredictBatch,
     model_predict_batch_checked: ModelPredictBatchChecked,
+    model_mean_hessian_batch_checked: Option<ModelMeanHessianBatchChecked>,
+    model_hessian_trace_variance_checked: Option<ModelHessianTraceVarianceChecked>,
+    backend_name: Option<BackendName>,
+    mpi_initialized: Option<MpiInitialized>,
+    mpi_world_rank: Option<MpiWorldRank>,
+    mpi_world_size: Option<MpiWorldSize>,
+    omp_max_threads: Option<OmpMaxThreads>,
     judge: Option<JudgeApi>,
     last_error: LastError,
 }
@@ -414,6 +457,21 @@ impl Capi {
                     .ok(),
                 model_predict_batch: sym(&lib, b"gpr_model_predict_batch\0")?,
                 model_predict_batch_checked: sym(&lib, b"gpr_model_predict_batch_checked\0")?,
+                model_mean_hessian_batch_checked: sym(
+                    &lib,
+                    b"gpr_model_mean_hessian_batch_checked\0",
+                )
+                .ok(),
+                model_hessian_trace_variance_checked: sym(
+                    &lib,
+                    b"gpr_model_hessian_trace_variance_checked\0",
+                )
+                .ok(),
+                backend_name: sym(&lib, b"gpr_backend_name\0").ok(),
+                mpi_initialized: sym(&lib, b"gpr_mpi_initialized\0").ok(),
+                mpi_world_rank: sym(&lib, b"gpr_mpi_world_rank\0").ok(),
+                mpi_world_size: sym(&lib, b"gpr_mpi_world_size\0").ok(),
+                omp_max_threads: sym(&lib, b"gpr_omp_max_threads\0").ok(),
                 judge: None,
                 last_error,
                 _lib: lib,
@@ -1613,6 +1671,164 @@ impl<O: Pes> GpCurvaturePes<O> {
         Ok(h)
     }
 
+    /// Query the runtime OpenMP / MPI / linear-algebra backend capabilities of
+    /// the loaded `libgpridge` shared library.
+    pub fn runtime_info(&self) -> GprRuntimeInfo {
+        let mpi_initialized = self
+            .capi
+            .mpi_initialized
+            .map(|f| unsafe { f() != 0 })
+            .unwrap_or(false);
+        let mpi_world_rank = self
+            .capi
+            .mpi_world_rank
+            .map(|f| unsafe { f() })
+            .unwrap_or(0);
+        let mpi_world_size = self
+            .capi
+            .mpi_world_size
+            .map(|f| unsafe { f().max(1) })
+            .unwrap_or(1);
+        let omp_max_threads = self
+            .capi
+            .omp_max_threads
+            .map(|f| unsafe { f().max(1) })
+            .unwrap_or(1);
+        let default_backend = self
+            .capi
+            .backend_name
+            .map(|f| unsafe {
+                let p = f(0);
+                if p.is_null() {
+                    "unknown".to_string()
+                } else {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
+            })
+            .unwrap_or_else(|| "eigen_cpu".to_string());
+        GprRuntimeInfo {
+            mpi_initialized,
+            mpi_world_rank,
+            mpi_world_size,
+            omp_max_threads,
+            default_backend,
+            has_batch_hessian: self.capi.model_mean_hessian_batch_checked.is_some(),
+            has_trace_variance: self.capi.model_hessian_trace_variance_checked.is_some(),
+        }
+    }
+
+    /// Batched posterior-mean Hessian plus the saddle Hessian across `n` geometries.
+    /// Uses `gpr_model_mean_hessian_batch_checked` (ABI 1.20, OpenMP-parallel in C++)
+    /// when present and `gp_dof == n_dof`, falling back to per-point `hessian()`.
+    pub fn hessian_batch(&mut self, xs: &[f64], n: usize) -> Result<Vec<f64>, SiError> {
+        let d = self.n_dof;
+        if xs.len() != n * d {
+            return Err(SiError::value("hessian_batch coordinate length mismatch"));
+        }
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if let (true, true, Some(batch_fn)) = (
+            self.has_saddle_hessian,
+            self.gp_dof == d && !self.rows_e.is_empty(),
+            self.capi.model_mean_hessian_batch_checked,
+        ) {
+            if xs.iter().any(|v| !v.is_finite()) {
+                return Err(SiError::value("hessian_batch received non-finite coordinate"));
+            }
+            self.fit()?;
+            let n_c = checked_c_int(n, "n_points")?;
+            let d_c = checked_c_int(d, "n_dof")?;
+            let mut h = vec![0.0; n * d * d];
+            let started = Instant::now();
+            let rc = unsafe {
+                batch_fn(
+                    self.model,
+                    xs.as_ptr(),
+                    xs.len(),
+                    h.as_mut_ptr(),
+                    h.len(),
+                    n_c,
+                    d_c,
+                )
+            };
+            self.timers.curvature += started.elapsed();
+            if rc == GPR_SUCCESS {
+                if h.iter().any(|v| !v.is_finite()) {
+                    return Err(SiError::NonFiniteCurvature);
+                }
+                for m in 0..n {
+                    for (v, s) in h[m * d * d..(m + 1) * d * d]
+                        .iter_mut()
+                        .zip(&self.saddle.h)
+                    {
+                        *v += s;
+                    }
+                }
+                if h.iter().any(|v| !v.is_finite()) {
+                    return Err(SiError::NonFiniteCurvature);
+                }
+                self.stats.gp_hessians += n as u64;
+                return Ok(h);
+            }
+        }
+        let mut h = Vec::with_capacity(n * d * d);
+        for i in 0..n {
+            h.extend_from_slice(&self.hessian(&xs[i * d..(i + 1) * d])?);
+        }
+        Ok(h)
+    }
+
+    /// Exact analytical posterior variance $\operatorname{Var}[\operatorname{tr}(A\,dH(x))]$
+    /// from `gpr_model_hessian_trace_variance_checked` (ABI 1.20).
+    pub fn hessian_trace_variance(
+        &mut self,
+        x: &[f64],
+        weight_matrix: &[f64],
+    ) -> Result<f64, SiError> {
+        let d = self.n_dof;
+        if x.len() != d
+            || weight_matrix.len() != d * d
+            || x.iter().chain(weight_matrix).any(|v| !v.is_finite())
+        {
+            return Err(SiError::value(
+                "hessian_trace_variance invalid geometry or weight_matrix",
+            ));
+        }
+        self.fit()?;
+        let trace_fn = self
+            .capi
+            .model_hessian_trace_variance_checked
+            .ok_or_else(|| {
+                SiError::runtime(
+                    "gpr_model_hessian_trace_variance_checked is absent from this gpridge library",
+                )
+            })?;
+        let d_c = checked_c_int(d, "n_dof")?;
+        let mut out_var = 0.0_f64;
+        let started = Instant::now();
+        let rc = unsafe {
+            trace_fn(
+                self.model,
+                x.as_ptr(),
+                x.len(),
+                weight_matrix.as_ptr(),
+                weight_matrix.len(),
+                d_c,
+                &mut out_var,
+            )
+        };
+        self.timers.variance += started.elapsed();
+        if rc != GPR_SUCCESS {
+            return Err(SiError::runtime(format!(
+                "gpr_model_hessian_trace_variance_checked: {}",
+                self.capi.error()
+            )));
+        }
+        refuse_unusable_predictive_variance(std::iter::once(&out_var))?;
+        Ok(out_var)
+    }
+
     /// Surrogate energies and gradients: the saddle quadratic plus the
     /// posterior mean of the residual, for `n` geometries.
     pub fn predict(&mut self, xs: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
@@ -1732,14 +1948,9 @@ impl<O: Pes> GpCurvaturePes<O> {
 
     /// Surrogate values, gradients and curvature, no true call.
     fn surrogate_batch(&mut self, xs: &[f64], n: usize, deriv: u8) -> Result<PesDeriv, SiError> {
-        let d = self.n_dof;
         let (energy, gradient) = self.predict(xs, n)?;
         let hessian = if deriv >= 2 {
-            let mut h = Vec::with_capacity(n * d * d);
-            for i in 0..n {
-                h.extend_from_slice(&self.hessian(&xs[i * d..(i + 1) * d])?);
-            }
-            Some(h)
+            Some(self.hessian_batch(xs, n)?)
         } else {
             None
         };
@@ -1761,11 +1972,7 @@ impl<O: Pes> GpCurvaturePes<O> {
             SiError::runtime("the true surface answered deriv 1 without a gradient")
         })?;
         self.try_learn(xs, n, &got.energy, &gradient)?;
-        let mut hessian = Vec::with_capacity(n * d * d);
-        for i in 0..n {
-            let h = self.hessian(&xs[i * d..(i + 1) * d])?;
-            hessian.extend_from_slice(&h);
-        }
+        let hessian = self.hessian_batch(xs, n)?;
         Ok(PesDeriv {
             energy: got.energy,
             gradient: Some(gradient),
@@ -2221,6 +2428,13 @@ mod tests {
             model_predict_variance_checked: Some(point),
             model_predict_batch: stub_batch,
             model_predict_batch_checked: batch,
+            model_mean_hessian_batch_checked: None,
+            model_hessian_trace_variance_checked: None,
+            backend_name: None,
+            mpi_initialized: None,
+            mpi_world_rank: None,
+            mpi_world_size: None,
+            omp_max_threads: None,
             judge: None,
             last_error: stub_last_error,
         };
