@@ -142,6 +142,22 @@ impl ChirpSchedule {
         Ok(schedule)
     }
 
+    /// Construct an undeformed `BarrierSinh` schedule (`δ_1 = δ_2 = 0`) matched
+    /// to the same instanton barrier-core width `J(0) = τ_core = π √3 / ω_ref`.
+    pub fn barrier_sinh_matched(half_period: f64, omega_ref: f64) -> Result<Self, SaddleError> {
+        if !(half_period.is_finite() && half_period > 0.0 && omega_ref.is_finite() && omega_ref > 0.0)
+        {
+            return Err(SaddleError::Invalid(
+                "barrier_sinh_matched requires positive half_period and omega_ref".into(),
+            ));
+        }
+        let tau_core = std::f64::consts::PI * 3.0_f64.sqrt() / omega_ref;
+        let alpha = solve_sinh_over_alpha(half_period / tau_core);
+        let schedule = Self::BarrierSinh { half_period, alpha };
+        schedule.validate()?;
+        Ok(schedule)
+    }
+
     /// Evaluate the deformed-cosine intermediate domain coordinate `(θ(u), θ'(u), θ''(u))`.
     pub fn deformed_cosine_phase(u: f64, delta1: f64, delta2: f64) -> (f64, f64, f64) {
         let pi = std::f64::consts::PI;
@@ -344,6 +360,21 @@ impl ChirpSchedule {
             }
         }
     }
+
+    /// Ratio `J_max / J_min` of the maximum to minimum Jacobian `dτ/du` across `u ∈ [0, 1]`.
+    #[must_use]
+    pub fn jacobian_aspect_ratio(&self, samples: usize) -> f64 {
+        let n = samples.max(2);
+        let mut j_min = f64::INFINITY;
+        let mut j_max = 0.0_f64;
+        for i in 0..=n {
+            let u = i as f64 / n as f64;
+            let j = self.jacobian(u);
+            j_min = j_min.min(j);
+            j_max = j_max.max(j);
+        }
+        j_max / j_min
+    }
 }
 
 /// Boundary-condition sector on the half-period interval `u ∈ [0, 1]`.
@@ -361,8 +392,18 @@ pub enum HillSector {
 /// along a chirped half-period trajectory `Q(u_m) = q(τ(u_m))`.
 #[derive(Clone, Debug)]
 pub struct ChirpedActionResidual {
-    /// Half-period Euclidean action `S_half[Q] = ∫_0^1 [|Q'|²/(2J) + J V(Q)] du`.
+    /// Half-period Euclidean action `S_half[Q] = T_kin[Q] + V_pot[Q]`.
     pub half_action: f64,
+    /// Kinetic half-period action `T_kin[Q] = ∫_0^1 |Q'(u)|² / (2 J(u)) du`.
+    pub kinetic_half_action: f64,
+    /// Potential half-period action `V_pot[Q] = ∫_0^1 J(u) V(Q(u)) du`.
+    pub potential_half_action: f64,
+    /// Virial / Legendre half-period imbalance `V_pot[Q] − T_kin[Q] = ½ β (∂S/∂β)|_{Q(u)}`
+    /// (vanishes on a zero-energy bounce and equals `T_half · E` at turning-point energy `E`).
+    pub virial_half_imbalance: f64,
+    /// Abbreviated half-period action `W_half[Q] = 2 T_kin[Q] = ∫_0^1 |Q'(u)|² / J(u) du = ½ B`,
+    /// which also equals the physical `L²(dτ)` norm squared of the translation zero mode `q̇ = Q'/J`.
+    pub abbreviated_half_action: f64,
     /// Euler–Lagrange residual in the chirped coordinate `u`:
     /// `R_u(u) = −Q''(u)/J(u) + (J'(u)/J(u)²) Q'(u) + J(u) ∇_MW V(Q(u))`.
     pub residual_u: Array2<f64>,
@@ -370,6 +411,9 @@ pub struct ChirpedActionResidual {
     pub residual_tau: Array2<f64>,
     /// Maximum Euclidean norm of `R_τ(u_m)` across all interior Lobatto nodes.
     pub max_interior_residual_tau: f64,
+    /// Maximum Euclidean norm in physical time of the Christoffel chirp drift force
+    /// `+(J'(u_m)/J(u_m)³) Q'(u_m)` across all interior Lobatto nodes.
+    pub max_interior_drift_force_tau: f64,
 }
 
 /// Evaluate the chirped half-period Euclidean action and Euler–Lagrange
@@ -444,10 +488,12 @@ pub fn chirped_euler_lagrange_residual(
         }
     }
 
-    let mut half_action = 0.0;
+    let mut kinetic_half_action = 0.0;
+    let mut potential_half_action = 0.0;
     let mut residual_u = Array2::zeros((m_nodes, dof));
     let mut residual_tau = Array2::zeros((m_nodes, dof));
     let mut max_interior_residual_tau = 0.0_f64;
+    let mut max_interior_drift_force_tau = 0.0_f64;
 
     for m in 0..m_nodes {
         let u = m as f64 * h;
@@ -469,31 +515,47 @@ pub fn chirped_euler_lagrange_residual(
         if !v.is_finite() {
             return Err(SaddleError::NonFinite("chirped path energy"));
         }
-        half_action += w * (0.5 * kinetic_sq / jac + jac * v);
+        kinetic_half_action += w * (0.5 * kinetic_sq / jac);
+        potential_half_action += w * (jac * v);
 
+        let mut res_sq_tau = 0.0_f64;
+        let mut drift_sq_tau = 0.0_f64;
         for k in 0..dof {
             let g_mw = weighted_gradients[(m, k)];
             if !g_mw.is_finite() {
                 return Err(SaddleError::NonFinite("chirped path gradient"));
             }
-            let r_u = -q_second[(m, k)] / jac
-                + (jac_p / (jac * jac)) * q_prime[(m, k)]
-                + jac * g_mw;
+            let drift_u = (jac_p / (jac * jac)) * q_prime[(m, k)];
+            let drift_tau = drift_u / jac;
+            drift_sq_tau += drift_tau * drift_tau;
+            let r_u = -q_second[(m, k)] / jac + drift_u + jac * g_mw;
             let r_tau = r_u / jac;
+            res_sq_tau += r_tau * r_tau;
             residual_u[(m, k)] = r_u;
             residual_tau[(m, k)] = r_tau;
         }
         if m > 1 && m + 2 < m_nodes {
             max_interior_residual_tau =
-                max_interior_residual_tau.max(l2(residual_tau.row(m)));
+                max_interior_residual_tau.max(res_sq_tau.sqrt());
+            max_interior_drift_force_tau =
+                max_interior_drift_force_tau.max(drift_sq_tau.sqrt());
         }
     }
 
+    let half_action = kinetic_half_action + potential_half_action;
+    let virial_half_imbalance = potential_half_action - kinetic_half_action;
+    let abbreviated_half_action = 2.0 * kinetic_half_action;
+
     Ok(ChirpedActionResidual {
         half_action,
+        kinetic_half_action,
+        potential_half_action,
+        virial_half_imbalance,
+        abbreviated_half_action,
         residual_u,
         residual_tau,
         max_interior_residual_tau,
+        max_interior_drift_force_tau,
     })
 }
 
@@ -511,6 +573,10 @@ pub struct ChirpedHillConfig {
     /// verification (`Some(1)` for an undeflated bounce even sector, `Some(0)`
     /// for the odd sector).
     pub expected_negative_modes: Option<usize>,
+    /// Number of smallest-magnitude physical-metric eigenvalues of `H̃` to
+    /// deflate as zero modes (e.g. `1` for the time-translation mode `q̇ = Q'/J`
+    /// in `OddDirichlet`).
+    pub deflate_zero_modes: usize,
     /// Number of high-frequency modes summed in the WKB symbol tail `k ∈ [N, N + wkb_tail_modes)`.
     pub wkb_tail_modes: usize,
 }
@@ -526,12 +592,18 @@ impl ChirpedHillConfig {
             sector,
             n_modes,
             expected_negative_modes,
+            deflate_zero_modes: 0,
             wkb_tail_modes: 2048,
         }
     }
 
     pub fn with_expected_negative_modes(mut self, expected: Option<usize>) -> Self {
         self.expected_negative_modes = expected;
+        self
+    }
+
+    pub fn with_deflate_zero_modes(mut self, deflate_zero_modes: usize) -> Self {
+        self.deflate_zero_modes = deflate_zero_modes;
         self
     }
 }
@@ -856,33 +928,79 @@ pub fn chirped_cosine_hill(
             ));
         }
     }
+    if config.deflate_zero_modes >= total_dim {
+        return Err(SaddleError::Invalid(
+            "deflate_zero_modes must be strictly less than total_dim".into(),
+        ));
+    }
     for &ev in eigenvalues.iter() {
-        if !ev.is_finite() || ev.abs() <= 1e-14 {
-            return Err(SaddleError::Invalid(
-                "chirped Hill operator has a vanishing or non-finite eigenvalue".into(),
-            ));
+        if !ev.is_finite() {
+            return Err(SaddleError::NonFinite("chirped Hill eigenvalue"));
         }
     }
 
-    let neg_h = eigenvalues.iter().filter(|&&ev| ev < 0.0).count();
-    let neg_a = stiffness_eigenvalues.iter().filter(|&&ev| ev < 0.0).count();
-    if neg_h != neg_a {
-        return Err(SaddleError::Invalid(format!(
-            "Sylvester congruence violation: whitened H̃ has {neg_h} negative modes vs {neg_a} in A"
-        )));
-    }
-    if let Some(expected) = config.expected_negative_modes
-        && neg_h != expected
-    {
-        return Err(SaddleError::Invalid(format!(
-            "chirped Hill Morse index mismatch: expected {expected} negative modes, got {neg_h}"
-        )));
+    // Identify the `deflate_zero_modes` smallest-magnitude physical-metric eigenvalues of `H̃`.
+    let mut order: Vec<usize> = (0..total_dim).collect();
+    order.sort_by(|&i, &j| {
+        eigenvalues[i]
+            .abs()
+            .partial_cmp(&eigenvalues[j].abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut is_deflated = vec![false; total_dim];
+    for &idx in order.iter().take(config.deflate_zero_modes) {
+        is_deflated[idx] = true;
     }
 
-    // Raw log|det A / det A_0|.
-    let mut log_abs_det_ratio_raw = 0.0;
+    let mut neg_h = 0usize;
     for i in 0..total_dim {
-        log_abs_det_ratio_raw += stiffness_eigenvalues[i].abs().ln() - a0_evals[i].ln();
+        if is_deflated[i] {
+            continue;
+        }
+        let ev = eigenvalues[i];
+        if ev.abs() <= 1e-14 {
+            return Err(SaddleError::Invalid(
+                "chirped Hill operator has a vanishing retained eigenvalue".into(),
+            ));
+        }
+        if ev < 0.0 {
+            neg_h += 1;
+        }
+    }
+
+    if config.deflate_zero_modes == 0 {
+        let neg_a = stiffness_eigenvalues.iter().filter(|&&ev| ev < 0.0).count();
+        if neg_h != neg_a {
+            return Err(SaddleError::Invalid(format!(
+                "Sylvester congruence violation: whitened H̃ has {neg_h} negative modes vs {neg_a} in A"
+            )));
+        }
+    }
+    if let Some(expected) = config.expected_negative_modes {
+        if neg_h != expected {
+            return Err(SaddleError::Invalid(format!(
+                "chirped Hill Morse index mismatch: expected {expected} negative modes, got {neg_h}"
+            )));
+        }
+    }
+
+    // Raw log|det' H̃ / det H̃_0|.
+    // When `deflate_zero_modes == 0`, det H̃ / det H̃_0 = det A / det A_0 identically.
+    // When `deflate_zero_modes > 0`, deflating in the physical L²(dτ) metric uses
+    // ln det H̃_0 = ln det A_0 − D ln det G_{1D} and the kept eigenvalues of H̃.
+    let mut log_abs_det_ratio_raw = 0.0;
+    if config.deflate_zero_modes == 0 {
+        for i in 0..total_dim {
+            log_abs_det_ratio_raw += stiffness_eigenvalues[i].abs().ln() - a0_evals[i].ln();
+        }
+    } else {
+        let log_det_g1d: f64 = g_evals.iter().map(|&g| g.ln()).sum();
+        let log_det_h0: f64 = a0_evals.iter().map(|&a| a.ln()).sum::<f64>() - (dof as f64) * log_det_g1d;
+        let log_det_h_kept: f64 = (0..total_dim)
+            .filter(|&i| !is_deflated[i])
+            .map(|i| eigenvalues[i].abs().ln())
+            .sum();
+        log_abs_det_ratio_raw = log_det_h_kept - log_det_h0;
     }
 
     // Discrete truncated trace Tr(T_N) = Tr(A_0^{−1} (A − A_0)).
@@ -1789,5 +1907,137 @@ mod tests {
         let bad = GoswamiInput::new(0.5, 1.0, 0.0, 5.0, 1.0, 1.0);
         let err = goswami_factor(&bad).unwrap_err();
         assert!(matches!(err, SaddleError::Invalid(_)), "{err}");
+    }
+
+    #[test]
+    fn goswami_warren_deformed_cosine_outperforms_uniform_and_undeformed_sinh_on_bounce() {
+        // Compare on the 1D cubic bounce V(x) = ½ x² − ⅓ x³, q_B(τ) = (3/2) sech²(τ/2),
+        // at T_half = 80 (β = 160) with a compact spectral basis N = 24 (M = 49 Lobatto nodes):
+        //   1. Uniform schedule (exact cosine in physical τ),
+        //   2. Undeformed BarrierSinh matched to J(0) = τ_core = π√3 / ω_ref,
+        //   3. Goswami–Warren DeformedCosineSinh matched to the same J(0) = τ_core with
+        //      (δ_1, δ_2) = (0.35, 0.10).
+        let half_period = 80.0;
+        let omega_ref = 1.0;
+        let n_modes = 24;
+        let m_nodes = 2 * n_modes + 1;
+
+        let sched_uniform = ChirpSchedule::Uniform { half_period };
+        let sched_sinh = ChirpSchedule::barrier_sinh_matched(half_period, omega_ref).unwrap();
+        let sched_gw = ChirpSchedule::goswami_warren(half_period, omega_ref, 0.35, 0.10).unwrap();
+        let sched_gw_sym =
+            ChirpSchedule::goswami_warren(half_period, omega_ref, 0.10, 0.25).unwrap();
+
+        // All chirped schedules match the exact same barrier core timescale J(0) = τ_core,
+        // while the Goswami–Warren deformed cosine uses a smaller hyperbolic exponent α.
+        // Moreover, when δ_2 > δ_1 (compressing both turning points u = 0 and u = 1 relative
+        // to the mid-transit inflection u = 1/2), J_max / J_min is strictly smaller than
+        // undeformed BarrierSinh.
+        assert!((sched_sinh.jacobian(0.0) - sched_gw.jacobian(0.0)).abs() < 1e-12);
+        assert!((sched_sinh.jacobian(0.0) - sched_gw_sym.jacobian(0.0)).abs() < 1e-12);
+        let (alpha_sinh, alpha_gw) = match (sched_sinh, sched_gw) {
+            (
+                ChirpSchedule::BarrierSinh { alpha: a0, .. },
+                ChirpSchedule::DeformedCosineSinh { alpha: a1, .. },
+            ) => (a0, a1),
+            _ => unreachable!(),
+        };
+        assert!(alpha_gw < alpha_sinh, "alpha_gw {alpha_gw} vs alpha_sinh {alpha_sinh}");
+        assert!(
+            sched_gw_sym.jacobian_aspect_ratio(512) < sched_sinh.jacobian_aspect_ratio(512),
+            "GW sym aspect {} vs sinh aspect {}",
+            sched_gw_sym.jacobian_aspect_ratio(512),
+            sched_sinh.jacobian_aspect_ratio(512)
+        );
+
+        let eval_bounce = |sched: ChirpSchedule| {
+            let mut path = Array2::zeros((m_nodes, 1));
+            let mut energies = Array1::zeros(m_nodes);
+            let mut grads = Array2::zeros((m_nodes, 1));
+            let mut hessians = Vec::with_capacity(m_nodes);
+            for m in 0..m_nodes {
+                let u = m as f64 / (m_nodes - 1) as f64;
+                let tau = sched.tau(u);
+                let sech = 1.0 / (0.5 * tau).cosh();
+                let q = 1.5 * sech * sech;
+                path[(m, 0)] = q;
+                energies[m] = 0.5 * q * q - (q * q * q) / 3.0;
+                grads[(m, 0)] = q - q * q;
+                hessians.push(Array2::from_elem((1, 1), 1.0 - 2.0 * q));
+            }
+            let act = chirped_euler_lagrange_residual(
+                sched,
+                path.view(),
+                energies.view(),
+                grads.view(),
+            )
+            .unwrap();
+            let w_ref = Array2::from_elem((1, 1), 1.0);
+            let cfg_even = ChirpedHillConfig::new(sched, HillSector::EvenNeumann, n_modes);
+            let hill_even = chirped_cosine_hill(&cfg_even, &hessians, w_ref.view()).unwrap();
+            (act, hill_even, hessians)
+        };
+
+        let (act_uni, hill_uni, _) = eval_bounce(sched_uniform);
+        let (act_gw, hill_gw, hess_gw) = eval_bounce(sched_gw);
+
+        // Exact half-period bounce action S_half = 3/5 = 0.6, kinetic = potential = 0.3,
+        // virial imbalance V_pot − T_kin = 0, abbreviated action W_half = B/2 = 0.6.
+        let err_s_uni = (act_uni.half_action - 0.6).abs();
+        let err_s_gw = (act_gw.half_action - 0.6).abs();
+        assert!(
+            err_s_gw < 2e-5 && err_s_uni > 5e-2 && err_s_uni / err_s_gw > 5_000.0,
+            "err_s_gw = {err_s_gw:.3e}, err_s_uni = {err_s_uni:.3e}"
+        );
+        assert!(act_gw.virial_half_imbalance.abs() < 2e-5);
+        assert!((act_gw.abbreviated_half_action - 0.6).abs() < 4e-5);
+        // The Christoffel chirp drift force +(J'/J³) Q' is O(1) in physical time, while
+        // the total physical Euler–Lagrange residual cancels to O(h⁴).
+        assert!(act_gw.max_interior_drift_force_tau > 0.15);
+        assert!(act_gw.max_interior_residual_tau < 3e-3);
+
+        // Even-sector Pöschl–Teller eigenvalues (λ_0 = −1.25, λ_1 = +0.75) and Fredholm det (−0.125):
+        let err_l0_uni = (hill_uni.eigenvalues[0] - (-1.25)).abs();
+        let err_l0_gw = (hill_gw.eigenvalues[0] - (-1.25)).abs();
+        assert!(
+            err_l0_gw < 5e-7 && err_l0_uni > 0.2,
+            "err_l0_gw = {err_l0_gw:.3e}, err_l0_uni = {err_l0_uni:.3e}"
+        );
+        let err_det_uni = (hill_uni.signed_det_ratio_fredholm - (-0.125)).abs() / 0.125;
+        let err_det_gw = (hill_gw.signed_det_ratio_fredholm - (-0.125)).abs() / 0.125;
+        assert!(
+            err_det_gw < 1e-5 && err_det_uni > 0.3 && err_det_uni / err_det_gw > 50_000.0,
+            "err_det_gw = {err_det_gw:.3e}, err_det_uni = {err_det_uni:.3e}"
+        );
+
+        // Odd Dirichlet sector with 1 deflated zero mode (the time-translation velocity mode q̇_B):
+        // Exact half-period reduced Dirichlet ratio is R_o = 2/15, so the combined
+        // even × odd bounce determinant ratio is |R_e · R_o| = (1/8)(2/15) = 1/60
+        // (the exact Callan–Coleman / Caldeira–Leggett prefactor).
+        let w_ref = Array2::from_elem((1, 1), 1.0);
+        let cfg_odd = ChirpedHillConfig::new(sched_gw, HillSector::OddDirichlet, n_modes)
+            .with_deflate_zero_modes(1);
+        let hill_odd = chirped_cosine_hill(&cfg_odd, &hess_gw, w_ref.view()).unwrap();
+        assert_eq!(hill_odd.negative_modes, 0);
+        assert!(
+            hill_odd.eigenvalues[0].abs() < 1e-6,
+            "odd translation eigenvalue = {:.3e}",
+            hill_odd.eigenvalues[0]
+        );
+        let exact_odd_ratio = 2.0 / 15.0;
+        let err_odd =
+            (hill_odd.signed_det_ratio_fredholm - exact_odd_ratio).abs() / exact_odd_ratio;
+        assert!(
+            err_odd < 2e-5,
+            "odd Fredholm det {} vs exact {exact_odd_ratio} (rel_err {err_odd:.3e})",
+            hill_odd.signed_det_ratio_fredholm
+        );
+        let combined_bounce_det =
+            -hill_gw.signed_det_ratio_fredholm * hill_odd.signed_det_ratio_fredholm;
+        let exact_combined = 1.0 / 60.0;
+        assert!(
+            ((combined_bounce_det - exact_combined) / exact_combined).abs() < 2e-5,
+            "combined bounce det {combined_bounce_det} vs 1/60"
+        );
     }
 }
