@@ -1053,8 +1053,8 @@ pub fn chirped_hill_matvec_ad<P: Pes + Clone + Send + Sync>(
         jac_nodes.push(config.schedule.jacobian(u));
     }
 
-    let mut phi = Array2::zeros((n_modes, m_nodes));
-    let mut dphi = Array2::zeros((n_modes, m_nodes));
+    let mut phi = Array2::<f64>::zeros((n_modes, m_nodes));
+    let mut dphi = Array2::<f64>::zeros((n_modes, m_nodes));
     for k in 0..n_modes {
         for m in 0..m_nodes {
             let u = u_nodes[m];
@@ -1121,7 +1121,7 @@ pub fn chirped_hill_matvec_ad<P: Pes + Clone + Send + Sync>(
     comm.allreduce_sum_f64_in_place(&mut hvp_weighted)?;
 
     // Assemble kinetic 1D stiffness K_{1D}
-    let mut k_1d = Array2::zeros((n_modes, n_modes));
+    let mut k_1d = Array2::<f64>::zeros((n_modes, n_modes));
     for k in 0..n_modes {
         for l in k..n_modes {
             let mut k_sum = 0.0;
@@ -1175,7 +1175,7 @@ pub fn chirped_whitened_hill_matvec_ad<P: Pes + Clone + Send + Sync>(
     let h = 1.0 / (2 * n_modes) as f64;
     let pi = std::f64::consts::PI;
     let sqrt2 = std::f64::consts::SQRT_2;
-    let mut g_1d = Array2::zeros((n_modes, n_modes));
+    let mut g_1d = Array2::<f64>::zeros((n_modes, n_modes));
     for m in 0..m_nodes {
         let u = m as f64 * h;
         let w = if m == 0 || m + 1 == m_nodes {
@@ -1217,7 +1217,7 @@ pub fn chirped_whitened_hill_matvec_ad<P: Pes + Clone + Send + Sync>(
     }
     let (g_evals, g_evecs) =
         symmetric_eigh(g_1d.view()).map_err(|e| SiError::runtime(e.to_string()))?;
-    let mut g_inv_sqrt = Array2::zeros((n_modes, n_modes));
+    let mut g_inv_sqrt = Array2::<f64>::zeros((n_modes, n_modes));
     for r in 0..n_modes {
         for c in r..n_modes {
             let mut s = 0.0;
@@ -1459,6 +1459,509 @@ pub fn goswami_schedule_ad_sensitivities(
     }
 }
 
+// ============================================================================
+// 8. Implicit & Adjoint Differentiation of the Chirped Spectral Instanton
+//    (Analytical KIEs, Action Curvature, and 3rd-Order AD Fluctuation Adjoint)
+// ============================================================================
+
+/// Result of implicit/adjoint differentiation of a stationary chirped instanton
+/// orbit $c^*(m)$ and its Hill fluctuation determinant with respect to the
+/// coordinate masses $m_0, \ldots, m_{D-1}$.
+#[derive(Debug, Clone)]
+pub struct ImplicitInstantonMassSensitivities {
+    /// Stationary unweighted chirped cosine coefficients $c^* \in \mathbb{R}^{N D}$.
+    pub c_star: Vec<f64>,
+    /// Infinity-norm of the Euler–Lagrange stationarity residual $\|R(c^*; m)\|_\infty$.
+    pub residual_inf_norm: f64,
+    /// Stationary half-action $S_{\mathrm{half}}(c^*; m)$.
+    pub half_action: f64,
+    /// Raw fluctuation log-determinant ratio $L(c^*, m) = \ln|\det A(c^*, m) / \det A_0(m)|$.
+    pub log_abs_det_ratio: f64,
+    /// Semiclassical log-rate contribution $\ln\kappa_{\mathrm{sc}} = -2 S_{\mathrm{half}} - \frac{1}{2} L$.
+    pub ln_kappa_semiclassical: f64,
+    /// Exact first derivatives $d S_{\mathrm{half}} / d m_a$ ($a = 0, \ldots, D-1$)
+    /// via the variational envelope theorem ($R(c^*) = 0$).
+    pub d_half_action_d_mass: Vec<f64>,
+    /// Exact second derivatives $d^2 S_{\mathrm{half}} / (d m_a\, d m_b)$ ($D \times D$)
+    /// via the implicit orbit tangent $d c^* / d m_a = -H_S^{-1} (\partial R / \partial m_a)$.
+    pub d2_half_action_d_mass2: Array2<f64>,
+    /// Implicit orbit tangents $d c^* / d m_a \in \mathbb{R}^{N D}$ for each coordinate $a$.
+    pub dc_star_d_mass: Vec<Vec<f64>>,
+    /// Adjoint vector $\mu_{\mathrm{adj}} = H_S^{-1} \nabla_c \ln|\det H_S| \in \mathbb{R}^{N D}$
+    /// computed from 3rd-order AD directional contractions $D^3 V(x(u_m))[\psi^{(r)}, \psi^{(r)}]$.
+    pub fluctuation_adjoint: Vec<f64>,
+    /// Direct partial derivative $\partial L / \partial m_a|_{c^*}$ at fixed orbit.
+    pub d_log_det_ratio_d_mass_direct: Vec<f64>,
+    /// Implicit orbit-relaxation contribution $-\mu_{\mathrm{adj}}^{\mathsf T} (\partial R / \partial m_a)$
+    /// to $d L / d m_a$.
+    pub d_log_det_ratio_d_mass_implicit: Vec<f64>,
+    /// Total derivative $d L / d m_a = \partial L / \partial m_a|_{c^*} - \mu_{\mathrm{adj}}^{\mathsf T} (\partial R / \partial m_a)$.
+    pub d_log_det_ratio_d_mass: Vec<f64>,
+    /// Total derivative of the semiclassical tunneling factor
+    /// $d \ln\kappa_{\mathrm{sc}} / d m_a = -2 (d S_{\mathrm{half}} / d m_a) - \frac{1}{2} (d L / d m_a)$.
+    pub d_ln_kappa_d_mass: Vec<f64>,
+}
+
+/// Assemble the unweighted chirped half-action $S_{\mathrm{half}}(c; m)$,
+/// Euler–Lagrange Galerkin residual $R(c; m) = \nabla_c S_{\mathrm{half}}$,
+/// and second-variation stiffness matrix $H_S(c; m) = \nabla_c^2 S_{\mathrm{half}}$
+/// using exact AD Hessians from `pes`.
+fn assemble_unweighted_chirped_system<P: Pes>(
+    config: &ChirpedHillConfig,
+    c_modes: &[f64],
+    masses: &[f64],
+    pes: &mut P,
+) -> Result<(f64, Vec<f64>, Array2<f64>, Array2<f64>, Array2<f64>), SiError> {
+    let d = masses.len();
+    let n_modes = config.n_modes;
+    let total_dim = n_modes * d;
+    if d == 0 || n_modes < 2 || c_modes.len() != total_dim {
+        return Err(SiError::value(
+            "assemble_unweighted_chirped_system: invalid dimensions",
+        ));
+    }
+    let m_nodes = 2 * n_modes + 1;
+    let h = 1.0 / (2 * n_modes) as f64;
+    let pi = std::f64::consts::PI;
+    let sqrt2 = std::f64::consts::SQRT_2;
+
+    let mut u_nodes = Vec::with_capacity(m_nodes);
+    let mut weights = Vec::with_capacity(m_nodes);
+    let mut jac_nodes = Vec::with_capacity(m_nodes);
+    for m in 0..m_nodes {
+        let u = m as f64 * h;
+        let w = if m == 0 || m + 1 == m_nodes {
+            0.5 * h
+        } else {
+            h
+        };
+        let jac = config.schedule.jacobian(u);
+        u_nodes.push(u);
+        weights.push(w);
+        jac_nodes.push(jac);
+    }
+
+    let mut phi = Array2::<f64>::zeros((n_modes, m_nodes));
+    let mut dphi = Array2::<f64>::zeros((n_modes, m_nodes));
+    for k in 0..n_modes {
+        for m in 0..m_nodes {
+            let u = u_nodes[m];
+            match config.sector {
+                HillSector::EvenNeumann => {
+                    if k == 0 {
+                        phi[(k, m)] = 1.0;
+                        dphi[(k, m)] = 0.0;
+                    } else {
+                        let kf = k as f64;
+                        phi[(k, m)] = sqrt2 * (kf * pi * u).cos();
+                        dphi[(k, m)] = -sqrt2 * kf * pi * (kf * pi * u).sin();
+                    }
+                }
+                HillSector::OddDirichlet => {
+                    let kf = (k + 1) as f64;
+                    phi[(k, m)] = sqrt2 * (kf * pi * u).sin();
+                    dphi[(k, m)] = sqrt2 * kf * pi * (kf * pi * u).cos();
+                }
+            }
+        }
+    }
+
+    // 1D kinetic matrix K_{nk} = sum_m (w_m / J(u_m)) dphi_n(u_m) dphi_k(u_m)
+    // and 1D Gram matrix G_{1D, nk} = sum_m w_m J(u_m) phi_n(u_m) phi_k(u_m)
+    let mut k_1d = Array2::<f64>::zeros((n_modes, n_modes));
+    let mut g_1d = Array2::<f64>::zeros((n_modes, n_modes));
+    for r in 0..n_modes {
+        for c in r..n_modes {
+            let mut ks = 0.0;
+            let mut gs = 0.0;
+            for m in 0..m_nodes {
+                ks += (weights[m] / jac_nodes[m]) * dphi[(r, m)] * dphi[(c, m)];
+                gs += weights[m] * jac_nodes[m] * phi[(r, m)] * phi[(c, m)];
+            }
+            k_1d[(r, c)] = ks;
+            k_1d[(c, r)] = ks;
+            g_1d[(r, c)] = gs;
+            g_1d[(c, r)] = gs;
+        }
+    }
+
+    let mut half_action = 0.0;
+    let mut residual = vec![0.0; total_dim];
+    let mut h_s = Array2::<f64>::zeros((total_dim, total_dim));
+
+    for r in 0..n_modes {
+        for c in 0..n_modes {
+            let kval = k_1d[(r, c)];
+            for a in 0..d {
+                h_s[(r * d + a, c * d + a)] = masses[a] * kval;
+            }
+        }
+    }
+
+    for m in 0..m_nodes {
+        let mut x_m = vec![0.0; d];
+        let mut dx_m = vec![0.0; d];
+        for k in 0..n_modes {
+            let pk = phi[(k, m)];
+            let dpk = dphi[(k, m)];
+            for a in 0..d {
+                let cka = c_modes[k * d + a];
+                x_m[a] += cka * pk;
+                dx_m[a] += cka * dpk;
+            }
+        }
+        let wm = weights[m];
+        let jm = jac_nodes[m];
+        let w_over_j = wm / jm;
+        let w_times_j = wm * jm;
+
+        let mut kin_m = 0.0;
+        for a in 0..d {
+            kin_m += 0.5 * masses[a] * dx_m[a] * dx_m[a] / jm;
+        }
+        let ev = pes.evaluate(&x_m, 1, d, 2);
+        let v_m = ev.energy[0];
+        let g_m = ev
+            .gradient
+            .ok_or_else(|| SiError::value("missing gradient in assemble_unweighted_chirped_system"))?;
+        let hess_m = ev
+            .hessian
+            .ok_or_else(|| SiError::value("missing hessian in assemble_unweighted_chirped_system"))?;
+
+        half_action += wm * (kin_m + jm * v_m);
+
+        for n in 0..n_modes {
+            let pn = phi[(n, m)];
+            let dpn = dphi[(n, m)];
+            for a in 0..d {
+                residual[n * d + a] +=
+                    w_over_j * masses[a] * dx_m[a] * dpn + w_times_j * g_m[a] * pn;
+            }
+        }
+
+        for r in 0..n_modes {
+            let pr = phi[(r, m)];
+            for c in r..n_modes {
+                let w_rc = w_times_j * pr * phi[(c, m)];
+                for a in 0..d {
+                    for b in 0..d {
+                        let v_ab = w_rc * hess_m[a * d + b];
+                        h_s[(r * d + a, c * d + b)] += v_ab;
+                        if r != c {
+                            h_s[(c * d + b, r * d + a)] += v_ab;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for r in 0..total_dim {
+        for c in (r + 1)..total_dim {
+            let avg = 0.5 * (h_s[(r, c)] + h_s[(c, r)]);
+            h_s[(r, c)] = avg;
+            h_s[(c, r)] = avg;
+        }
+    }
+
+    Ok((half_action, residual, h_s, k_1d, g_1d))
+}
+
+/// Solve the stationary chirped instanton equations $R(c^*; m) = \nabla_c S_{\mathrm{half}}(c^*; m) = 0$
+/// to high precision using exact AD Hessians and Newton–Raphson iteration.
+pub fn solve_chirped_instanton_ad<P: Pes>(
+    config: &ChirpedHillConfig,
+    c_seed: &[f64],
+    masses: &[f64],
+    pes: &mut P,
+    tol: f64,
+    max_iter: usize,
+) -> Result<Vec<f64>, SiError> {
+    let mut c = c_seed.to_vec();
+    let total_dim = c.len();
+    for _iter in 0..max_iter {
+        let (_, residual, h_s, _, _) =
+            assemble_unweighted_chirped_system(config, &c, masses, pes)?;
+        let res_inf = residual
+            .iter()
+            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        if res_inf <= tol {
+            return Ok(c);
+        }
+        let (evals, evecs) = symmetric_eigh(h_s.view())
+            .map_err(|e: SaddleError| SiError::value(e.to_string()))?;
+        let mut step = vec![0.0; total_dim];
+        for r in 0..total_dim {
+            let lam = evals[r];
+            if lam.abs() <= 1e-13 {
+                return Err(SiError::value(
+                    "solve_chirped_instanton_ad encountered singular Hessian mode",
+                ));
+            }
+            let mut proj = 0.0;
+            for i in 0..total_dim {
+                proj += evecs[(i, r)] * residual[i];
+            }
+            let coeff = -proj / lam;
+            for i in 0..total_dim {
+                step[i] += coeff * evecs[(i, r)];
+            }
+        }
+        for i in 0..total_dim {
+            c[i] += step[i];
+        }
+    }
+    Err(SiError::value(
+        "solve_chirped_instanton_ad did not converge within max_iter",
+    ))
+}
+
+/// Compute exact implicit and adjoint sensitivities of a stationary chirped
+/// instanton orbit $c^*(m)$, its half-action $S_{\mathrm{half}}(m)$, its second
+/// derivative matrix $d^2 S_{\mathrm{half}} / (d m_a\,d m_b)$, and its Hill
+/// fluctuation log-determinant ratio $L(m) = \ln|\det A(c^*(m), m) / \det A_0(m)|$
+/// with respect to the coordinate masses $m_0, \ldots, m_{D-1}$.
+///
+/// The orbit-relaxation sensitivity of $\ln|\det A|$ is obtained from a single
+/// adjoint solve $H_S \mu_{\mathrm{adj}} = \nabla_c \ln|\det H_S|$ where
+/// $\nabla_c \ln|\det H_S|$ contracts the inverse eigenmodes of $H_S$ against
+/// exact 3rd-order AD directional derivatives $D^3 V(x(u_m))[\psi^{(r)}(u_m), \psi^{(r)}(u_m)]$.
+pub fn chirped_instanton_implicit_mass_sensitivities<P: Pes>(
+    config: &ChirpedHillConfig,
+    c_star: &[f64],
+    masses: &[f64],
+    reference_potential_hessian: &Array2<f64>,
+    pes: &mut P,
+) -> Result<ImplicitInstantonMassSensitivities, SiError> {
+    let d = masses.len();
+    let n_modes = config.n_modes;
+    let total_dim = n_modes * d;
+    if reference_potential_hessian.nrows() != d || reference_potential_hessian.ncols() != d {
+        return Err(SiError::value(
+            "reference_potential_hessian must have shape (D, D)",
+        ));
+    }
+
+    let (half_action, residual, h_s, k_1d, g_1d) =
+        assemble_unweighted_chirped_system(config, c_star, masses, pes)?;
+    let residual_inf_norm = residual
+        .iter()
+        .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+
+    // Assemble unweighted reference matrix H_{S,0} = diag(m) (x) K_{1D} + V''_ref (x) G_{1D}
+    let mut h_s0 = Array2::<f64>::zeros((total_dim, total_dim));
+    for r in 0..n_modes {
+        for c in 0..n_modes {
+            let kval = k_1d[(r, c)];
+            let gval = g_1d[(r, c)];
+            for a in 0..d {
+                h_s0[(r * d + a, c * d + a)] += masses[a] * kval;
+                for b in 0..d {
+                    h_s0[(r * d + a, c * d + b)] += reference_potential_hessian[(a, b)] * gval;
+                }
+            }
+        }
+    }
+
+    let (evals, evecs) = symmetric_eigh(h_s.view())
+        .map_err(|e: SaddleError| SiError::value(e.to_string()))?;
+    let (evals0, evecs0) = symmetric_eigh(h_s0.view())
+        .map_err(|e: SaddleError| SiError::value(e.to_string()))?;
+
+    let mut log_abs_det_ratio = 0.0;
+    for r in 0..total_dim {
+        if evals[r].abs() <= 1e-13 || evals0[r] <= 0.0 {
+            return Err(SiError::value(
+                "singular H_S or non-positive H_{S,0} in chirped_instanton_implicit_mass_sensitivities",
+            ));
+        }
+        log_abs_det_ratio += evals[r].abs().ln() - evals0[r].ln();
+    }
+    let ln_kappa_semiclassical = -2.0 * half_action - 0.5 * log_abs_det_ratio;
+
+    // 1. Partial derivatives dR/dm_a and variational dS_half/dm_a
+    let mut dr_dm: Vec<Vec<f64>> = vec![vec![0.0; total_dim]; d];
+    let mut d_half_action_d_mass = vec![0.0; d];
+    for a in 0..d {
+        let mut s_kin_a = 0.0;
+        for r in 0..n_modes {
+            let mut kc_r = 0.0;
+            for c in 0..n_modes {
+                kc_r += k_1d[(r, c)] * c_star[c * d + a];
+            }
+            dr_dm[a][r * d + a] = kc_r;
+            s_kin_a += 0.5 * c_star[r * d + a] * kc_r;
+        }
+        d_half_action_d_mass[a] = s_kin_a;
+    }
+
+    // 2. Implicit orbit tangents dc^*/dm_a = -H_S^{-1} (dR/dm_a)
+    let mut dc_star_d_mass: Vec<Vec<f64>> = vec![vec![0.0; total_dim]; d];
+    for a in 0..d {
+        for r in 0..total_dim {
+            let mut proj = 0.0;
+            for i in 0..total_dim {
+                proj += evecs[(i, r)] * dr_dm[a][i];
+            }
+            let coeff = -proj / evals[r];
+            for i in 0..total_dim {
+                dc_star_d_mass[a][i] += coeff * evecs[(i, r)];
+            }
+        }
+    }
+
+    // 3. Second derivatives d^2 S_half / (dm_a dm_b) = (dR/dm_a)^T (dc^*/dm_b)
+    let mut d2_half_action_d_mass2 = Array2::<f64>::zeros((d, d));
+    for a in 0..d {
+        for b in 0..d {
+            let mut s = 0.0;
+            for i in 0..total_dim {
+                s += dr_dm[a][i] * dc_star_d_mass[b][i];
+            }
+            d2_half_action_d_mass2[(a, b)] = s;
+        }
+    }
+
+    // 4. Direct partial derivative dL/dm_a|_{c^*} = Tr(H_S^{-1} dH_S/dm_a - H_{S,0}^{-1} dH_{S,0}/dm_a)
+    // Build H_S^{-1} and H_{S,0}^{-1}
+    let mut h_s_inv = Array2::<f64>::zeros((total_dim, total_dim));
+    let mut h_s0_inv = Array2::<f64>::zeros((total_dim, total_dim));
+    for r in 0..total_dim {
+        let inv_l = 1.0 / evals[r];
+        let inv_l0 = 1.0 / evals0[r];
+        for i in 0..total_dim {
+            let vi = evecs[(i, r)];
+            let v0i = evecs0[(i, r)];
+            for j in i..total_dim {
+                let add = inv_l * vi * evecs[(j, r)];
+                let add0 = inv_l0 * v0i * evecs0[(j, r)];
+                h_s_inv[(i, j)] += add;
+                h_s0_inv[(i, j)] += add0;
+                if i != j {
+                    h_s_inv[(j, i)] += add;
+                    h_s0_inv[(j, i)] += add0;
+                }
+            }
+        }
+    }
+
+    let mut d_log_det_ratio_d_mass_direct = vec![0.0; d];
+    for a in 0..d {
+        let mut tr_diff = 0.0;
+        for r in 0..n_modes {
+            for c in 0..n_modes {
+                let kval = k_1d[(r, c)];
+                tr_diff += kval * (h_s_inv[(r * d + a, c * d + a)] - h_s0_inv[(r * d + a, c * d + a)]);
+            }
+        }
+        d_log_det_ratio_d_mass_direct[a] = tr_diff;
+    }
+
+    // 5. Gradient of log|det H_S| with respect to c via 3rd-order AD directional contractions:
+    //    (grad_c L)_{n, b} = sum_m w_m J(u_m) phi_n(u_m) sum_r (1 / evals[r]) D^3 V(x(u_m))[psi^{(r)}(u_m), psi^{(r)}(u_m)]_b
+    let m_nodes = 2 * n_modes + 1;
+    let h = 1.0 / (2 * n_modes) as f64;
+    let pi = std::f64::consts::PI;
+    let sqrt2 = std::f64::consts::SQRT_2;
+
+    let mut grad_c_log_det = vec![0.0; total_dim];
+    for m in 0..m_nodes {
+        let u = m as f64 * h;
+        let wm = if m == 0 || m + 1 == m_nodes {
+            0.5 * h
+        } else {
+            h
+        };
+        let jm = config.schedule.jacobian(u);
+        let w_times_j = wm * jm;
+
+        let mut phi_m = vec![0.0; n_modes];
+        for k in 0..n_modes {
+            phi_m[k] = match config.sector {
+                HillSector::EvenNeumann => {
+                    if k == 0 {
+                        1.0
+                    } else {
+                        sqrt2 * ((k as f64) * pi * u).cos()
+                    }
+                }
+                HillSector::OddDirichlet => sqrt2 * (((k + 1) as f64) * pi * u).sin(),
+            };
+        }
+
+        let mut x_m = vec![0.0; d];
+        for k in 0..n_modes {
+            let pk = phi_m[k];
+            for a in 0..d {
+                x_m[a] += c_star[k * d + a] * pk;
+            }
+        }
+
+        let mut node_d3_sum = vec![0.0; d];
+        for r in 0..total_dim {
+            let mut psi_r_m = vec![0.0; d];
+            for k in 0..n_modes {
+                let pk = phi_m[k];
+                for a in 0..d {
+                    psi_r_m[a] += evecs[(k * d + a, r)] * pk;
+                }
+            }
+            let d3 = pes.directional(&x_m, &psi_r_m)?;
+            let inv_lam = 1.0 / evals[r];
+            for a in 0..d {
+                node_d3_sum[a] += inv_lam * d3.cubic[a];
+            }
+        }
+
+        for n in 0..n_modes {
+            let w_phi = w_times_j * phi_m[n];
+            for a in 0..d {
+                grad_c_log_det[n * d + a] += w_phi * node_d3_sum[a];
+            }
+        }
+    }
+
+    // 6. Single adjoint solve H_S * mu_adj = grad_c_log_det
+    let mut fluctuation_adjoint = vec![0.0; total_dim];
+    for i in 0..total_dim {
+        let mut s = 0.0;
+        for j in 0..total_dim {
+            s += h_s_inv[(i, j)] * grad_c_log_det[j];
+        }
+        fluctuation_adjoint[i] = s;
+    }
+
+    let mut d_log_det_ratio_d_mass_implicit = vec![0.0; d];
+    let mut d_log_det_ratio_d_mass = vec![0.0; d];
+    let mut d_ln_kappa_d_mass = vec![0.0; d];
+    for a in 0..d {
+        let mut imp = 0.0;
+        for i in 0..total_dim {
+            imp -= fluctuation_adjoint[i] * dr_dm[a][i];
+        }
+        d_log_det_ratio_d_mass_implicit[a] = imp;
+        let tot_dl = d_log_det_ratio_d_mass_direct[a] + imp;
+        d_log_det_ratio_d_mass[a] = tot_dl;
+        d_ln_kappa_d_mass[a] = -2.0 * d_half_action_d_mass[a] - 0.5 * tot_dl;
+    }
+
+    Ok(ImplicitInstantonMassSensitivities {
+        c_star: c_star.to_vec(),
+        residual_inf_norm,
+        half_action,
+        log_abs_det_ratio,
+        ln_kappa_semiclassical,
+        d_half_action_d_mass,
+        d2_half_action_d_mass2,
+        dc_star_d_mass,
+        fluctuation_adjoint,
+        d_log_det_ratio_d_mass_direct,
+        d_log_det_ratio_d_mass_implicit,
+        d_log_det_ratio_d_mass,
+        d_ln_kappa_d_mass,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1490,7 +1993,7 @@ mod tests {
 
         fn reference_hessian(&self) -> Array2<f64> {
             let d = self.d;
-            let mut h = Array2::zeros((d, d));
+            let mut h = Array2::<f64>::zeros((d, d));
             let mut h00 = 4.0;
             for a in 1..d {
                 let w2 = self.omegas[a] * self.omegas[a];
@@ -1655,7 +2158,7 @@ mod tests {
         }
 
         // Compute dense reference Hill result
-        let mut weighted_path = Array2::zeros((m_nodes, d));
+        let mut weighted_path = Array2::<f64>::zeros((m_nodes, d));
         let mut hessians = Vec::with_capacity(m_nodes);
         for m in 0..m_nodes {
             let u = m as f64 * h;
@@ -1780,5 +2283,224 @@ mod tests {
         let fd_djac_da = (s_ap.jacobian(u) - s_am.jacobian(u)) / (2.0 * eps);
         assert!((sens.dtau_dalpha - fd_dtau_da).abs() < 1e-10);
         assert!((sens.djac_dalpha - fd_djac_da).abs() < 1e-9);
+    }
+
+    /// Multidimensional coupled cubic bounce + harmonic bath implementing
+    /// [`DifferentiableTaylorField`]:
+    /// $V(x) = \frac{1}{2} x_0^2 - \frac{1}{3} x_0^3 + \frac{1}{2} \sum_{a=1}^{D-1} \omega_a^2 (x_a - \frac{c_a}{\omega_a^2} x_0)^2$.
+    #[derive(Clone, Debug)]
+    struct CoupledCubicBounceTaylorField {
+        d: usize,
+        omegas: Vec<f64>,
+        couplings: Vec<f64>,
+    }
+
+    impl CoupledCubicBounceTaylorField {
+        fn new(d: usize) -> Self {
+            let mut omegas = vec![1.0; d];
+            let mut couplings = vec![0.0; d];
+            for a in 1..d {
+                omegas[a] = 1.6 + 0.4 * (a as f64);
+                couplings[a] = 0.25 * ((-1.0_f64).powi(a as i32));
+            }
+            Self {
+                d,
+                omegas,
+                couplings,
+            }
+        }
+
+        fn reference_hessian(&self) -> Array2<f64> {
+            let d = self.d;
+            let mut h = Array2::<f64>::zeros((d, d));
+            let mut h00 = 1.0;
+            for a in 1..d {
+                let w2 = self.omegas[a] * self.omegas[a];
+                let ca = self.couplings[a];
+                h00 += (ca * ca) / w2;
+                h[(a, a)] = w2;
+                h[(0, a)] = -ca;
+                h[(a, 0)] = -ca;
+            }
+            h[(0, 0)] = h00;
+            h
+        }
+    }
+
+    impl DifferentiableTaylorField for CoupledCubicBounceTaylorField {
+        fn dof(&self) -> usize {
+            self.d
+        }
+
+        fn eval_energy_grad_jet<const K: usize>(
+            &self,
+            x: &[TaylorJet<K>],
+        ) -> (TaylorJet<K>, Vec<TaylorJet<K>>) {
+            let d = self.d;
+            let half = TaylorJet::<K>::constant(0.5);
+            let third = TaylorJet::<K>::constant(1.0 / 3.0);
+            let q0 = x[0];
+            let q0_sq = q0 * q0;
+            let mut energy = half * q0_sq - third * q0_sq * q0;
+            let mut grad = vec![TaylorJet::<K>::constant(0.0); d];
+            grad[0] = q0 - q0_sq;
+
+            for a in 1..d {
+                let w2 = self.omegas[a] * self.omegas[a];
+                let ca = self.couplings[a];
+                let w2_j = TaylorJet::<K>::constant(w2);
+                let ca_j = TaylorJet::<K>::constant(ca);
+                let ratio = TaylorJet::<K>::constant(ca / w2);
+                let disp = x[a] - ratio * q0;
+                energy = energy + half * w2_j * disp * disp;
+                let ga = w2_j * disp;
+                grad[a] = ga;
+                grad[0] = grad[0] - ca_j * disp;
+            }
+            (energy, grad)
+        }
+
+        fn eval_interval_energy_grad_jet<const K: usize>(
+            &self,
+            x: &[IntervalTaylorJet<K>],
+        ) -> (IntervalTaylorJet<K>, Vec<IntervalTaylorJet<K>>) {
+            let d = self.d;
+            let half = IntervalTaylorJet::<K>::exact_real(0.5);
+            let third = IntervalTaylorJet::<K>::exact_real(1.0 / 3.0);
+            let q0 = x[0];
+            let q0_sq = q0 * q0;
+            let mut energy = half * q0_sq - third * q0_sq * q0;
+            let mut grad = vec![IntervalTaylorJet::<K>::exact_real(0.0); d];
+            grad[0] = q0 - q0_sq;
+
+            for a in 1..d {
+                let w2 = self.omegas[a] * self.omegas[a];
+                let ca = self.couplings[a];
+                let w2_j = IntervalTaylorJet::<K>::exact_real(w2);
+                let ca_j = IntervalTaylorJet::<K>::exact_real(ca);
+                let ratio = IntervalTaylorJet::<K>::exact_real(ca / w2);
+                let disp = x[a] - ratio * q0;
+                energy = energy + half * w2_j * disp * disp;
+                let ga = w2_j * disp;
+                grad[a] = ga;
+                grad[0] = grad[0] - ca_j * disp;
+            }
+            (energy, grad)
+        }
+    }
+
+    #[test]
+    fn implicit_adjoint_instanton_mass_sensitivities_match_reoptimized_finite_differences() {
+        let d = 3;
+        let n_modes = 14;
+        let m_nodes = 2 * n_modes + 1;
+        let half_period = 14.0;
+        let omega_ref = 1.0;
+        let masses = vec![1.0, 1.25, 0.85];
+        let sched = ChirpSchedule::goswami(half_period, omega_ref, 0.25, 0.05).unwrap();
+        let cfg = ChirpedHillConfig::new(sched, HillSector::EvenNeumann, n_modes);
+
+        let field = CoupledCubicBounceTaylorField::new(d);
+        let ref_h = field.reference_hessian();
+        let mut ad_pes = EnzymeTaylorPes::new(field.clone());
+
+        // Project initial bounce seed x_0(tau) = 1.5 sech^2(tau / 2) onto Goswami chirped cosine basis
+        let h = 1.0 / (2 * n_modes) as f64;
+        let pi = std::f64::consts::PI;
+        let sqrt2 = std::f64::consts::SQRT_2;
+        let mut c_seed = vec![0.0; n_modes * d];
+        for n in 0..n_modes {
+            for m in 0..m_nodes {
+                let u = m as f64 * h;
+                let wu = if m == 0 || m + 1 == m_nodes { 0.5 * h } else { h };
+                let tau = sched.tau(u);
+                let sech = 1.0 / (0.5 * tau).cosh();
+                let x0 = 1.5 * sech * sech;
+                let phi = if n == 0 {
+                    1.0
+                } else {
+                    sqrt2 * ((n as f64) * pi * u).cos()
+                };
+                c_seed[n * d] += wu * x0 * phi;
+                for a in 1..d {
+                    let w2 = field.omegas[a] * field.omegas[a];
+                    let xa = (field.couplings[a] / w2) * x0;
+                    c_seed[n * d + a] += wu * xa * phi;
+                }
+            }
+        }
+
+        // Solve stationary chirped instanton R(c^*; m) = 0 to 1e-13
+        let c_star = solve_chirped_instanton_ad(&cfg, &c_seed, &masses, &mut ad_pes, 1e-13, 25).unwrap();
+        let sens = chirped_instanton_implicit_mass_sensitivities(
+            &cfg,
+            &c_star,
+            &masses,
+            &ref_h,
+            &mut ad_pes,
+        )
+        .unwrap();
+        assert!(sens.residual_inf_norm < 1e-13);
+
+        // Verify against full re-optimization at m_a +- eps for every coordinate a = 0..D
+        let eps = 1e-5;
+        for a in 0..d {
+            let mut m_plus = masses.clone();
+            let mut m_minus = masses.clone();
+            m_plus[a] += eps;
+            m_minus[a] -= eps;
+
+            let c_plus = solve_chirped_instanton_ad(&cfg, &c_star, &m_plus, &mut ad_pes, 1e-13, 20).unwrap();
+            let c_minus = solve_chirped_instanton_ad(&cfg, &c_star, &m_minus, &mut ad_pes, 1e-13, 20).unwrap();
+
+            let s_plus = chirped_instanton_implicit_mass_sensitivities(
+                &cfg,
+                &c_plus,
+                &m_plus,
+                &ref_h,
+                &mut ad_pes,
+            )
+            .unwrap();
+            let s_minus = chirped_instanton_implicit_mass_sensitivities(
+                &cfg,
+                &c_minus,
+                &m_minus,
+                &ref_h,
+                &mut ad_pes,
+            )
+            .unwrap();
+
+            let fd_ds = (s_plus.half_action - s_minus.half_action) / (2.0 * eps);
+            let fd_d2s = (s_plus.d_half_action_d_mass[a] - s_minus.d_half_action_d_mass[a]) / (2.0 * eps);
+            let fd_dl = (s_plus.log_abs_det_ratio - s_minus.log_abs_det_ratio) / (2.0 * eps);
+            let fd_dkappa = (s_plus.ln_kappa_semiclassical - s_minus.ln_kappa_semiclassical) / (2.0 * eps);
+
+            assert!(
+                (sens.d_half_action_d_mass[a] - fd_ds).abs() < 1e-10,
+                "coord {a}: dS/dm={} vs fd={}",
+                sens.d_half_action_d_mass[a],
+                fd_ds
+            );
+            assert!(
+                (sens.d2_half_action_d_mass2[(a, a)] - fd_d2s).abs() < 1e-9,
+                "coord {a}: d2S/dm2={} vs fd={}",
+                sens.d2_half_action_d_mass2[(a, a)],
+                fd_d2s
+            );
+            assert!(
+                (sens.d_log_det_ratio_d_mass[a] - fd_dl).abs() < 1e-8,
+                "coord {a}: dL/dm={} (direct={}, implicit={}) vs fd={}",
+                sens.d_log_det_ratio_d_mass[a],
+                sens.d_log_det_ratio_d_mass_direct[a],
+                sens.d_log_det_ratio_d_mass_implicit[a],
+                fd_dl
+            );
+            assert!(
+                (sens.d_ln_kappa_d_mass[a] - fd_dkappa).abs() < 1e-8,
+                "coord {a}: d(ln kappa)/dm={} vs fd={}",
+                sens.d_ln_kappa_d_mass[a],
+                fd_dkappa
+            );
+        }
     }
 }

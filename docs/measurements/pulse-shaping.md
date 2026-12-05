@@ -192,6 +192,13 @@ Multi-process OpenMPI verification (`OMP_NUM_THREADS=2 RAYON_NUM_THREADS=2 mpiru
   `O(1/M)` midpoint-node finite-difference Hessian defect.
   `goswami_schedule_ad_sensitivities` computes exact forward-mode derivatives of
   the Goswami schedule `τ(u; α, δ_1, δ_2)` and Jacobian `J(u; α, δ_1, δ_2)`.
+- **Implicit & adjoint instanton differentiation (`solve_chirped_instanton_ad`, `chirped_instanton_implicit_mass_sensitivities`)**:
+  Combines the variational envelope theorem, the implicit orbit tangent
+  `dc*/dm_a = −H_S⁻¹ (∂R/∂m_a)`, and a single adjoint solve
+  `H_S μ_adj = ∇_c ln|det H_S|` contracted against 3rd-order AD directional
+  derivatives `D³V(x(u_m))[ψ^(r)(u_m), ψ^(r)(u_m)]` to compute exact single-shot
+  mass sensitivities `dS_half/dm_a`, `d²S_half/(dm_a dm_b)`, `d ln|det A / det A_0|/dm_a`,
+  and `d ln κ_sc / dm_a` without re-optimizing the instanton at perturbed masses.
 
 ## Truncation bar
 
