@@ -37,8 +37,9 @@ use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use rayon::prelude::*;
 
 use crate::chirped_hill::{
-    chirped_euler_lagrange_residual, symmetric_eigh, ChirpSchedule, ChirpedActionResidual,
-    ChirpedHillConfig, ChirpedHillResult, HillSector, SaddleError,
+    chirped_euler_lagrange_residual, euler_maclaurin_wkb_tail, euler_maclaurin_wkb_tail_order3,
+    symmetric_eigh, ChirpSchedule, ChirpedActionResidual, ChirpedHillConfig, ChirpedHillResult,
+    HillSector, SaddleError,
 };
 use crate::chirped_kernel::{ChirpedActionQuadrature, ChirpedPhaseSpaceKernel};
 use crate::error::SiError;
@@ -1247,21 +1248,36 @@ pub fn chirped_cosine_hill_hpc<P: Pes + Clone + Send + Sync>(
         log_det_h_kept - log_det_h0
     };
 
-    // Parallel discrete trace Tr(A_0^{-1} (A - A_0)) summed in canonical i = 0..total_dim order
+    // Parallel discrete traces Tr(T_N) and Tr(T_N²) summed in canonical i = 0..total_dim order
     let delta_a = &a_mat - &a0_mat;
-    let trace_terms: Vec<f64> = pool.install(|| {
+    let da_v0 = delta_a.dot(&a0_evecs);
+    let tilde_da = a0_evecs.t().dot(&da_v0);
+    let trace_terms: Vec<(f64, f64)> = pool.install(|| {
         (0..total_dim)
             .into_par_iter()
             .map(|i| {
-                let col: ArrayView1<f64> = a0_evecs.column(i);
-                let prod = delta_a.dot(&col);
-                col.dot(&prod) / a0_evals[i]
+                let t1 = tilde_da[(i, i)] / a0_evals[i];
+                let mut t2 = 0.0;
+                for j in 0..total_dim {
+                    let v = tilde_da[(i, j)];
+                    t2 += (v * v) / (a0_evals[i] * a0_evals[j]);
+                }
+                (t1, t2)
             })
             .collect()
     });
     let mut trace_discrete = 0.0;
-    for t in trace_terms {
-        trace_discrete += t;
+    let mut trace_sq_discrete = 0.0;
+    for (t1, t2) in trace_terms {
+        trace_discrete += t1;
+        trace_sq_discrete += t2;
+    }
+
+    let mut dw_proj: Vec<Array2<f64>> = Vec::with_capacity(m_nodes);
+    for m in 0..m_nodes {
+        let dw_m = &hessians[m] - &reference_hessian;
+        let tmp = dw_m.dot(&ref_evecs);
+        dw_proj.push(ref_evecs.t().dot(&tmp));
     }
 
     // Continuum Green's function trace
@@ -1274,13 +1290,7 @@ pub fn chirped_cosine_hill_hpc<P: Pes + Clone + Send + Sync>(
         let mut integrand = vec![0.0; m_nodes];
         let mut trap = 0.0;
         for m in 0..m_nodes {
-            let mut dw_aa = 0.0;
-            for r in 0..dof {
-                for c in 0..dof {
-                    let dw_rc = hessians[m][(r, c)] - reference_hessian[(r, c)];
-                    dw_aa += ref_evecs[(r, alpha)] * dw_rc * ref_evecs[(c, alpha)];
-                }
-            }
+            let dw_aa = dw_proj[m][(alpha, alpha)];
             let a = omega * tau_nodes[m];
             let b = omega * (half_period - tau_nodes[m]).max(0.0);
             let g0_diag = match config.sector {
@@ -1325,8 +1335,54 @@ pub fn chirped_cosine_hill_hpc<P: Pes + Clone + Send + Sync>(
         trace_continuum += trap + em_correction;
     }
 
-    // Distributed + OpenMP/Rayon WKB symbol tail across Lobatto nodes m in 0..m_nodes
+    let eval_g0 = |omega: f64, t1: f64, t2: f64| -> f64 {
+        let t_min = t1.min(t2);
+        let t_max = t1.max(t2);
+        let a = omega * t_min;
+        let b = omega * (half_period - t_max).max(0.0);
+        let t_tot = omega * half_period;
+        let denom = 2.0 * omega * (1.0 - (-2.0 * t_tot).exp());
+        let diff = omega * (t_max - t_min);
+        match config.sector {
+            HillSector::EvenNeumann => {
+                (-diff).exp() * (1.0 + (-2.0 * a).exp()) * (1.0 + (-2.0 * b).exp()) / denom
+            }
+            HillSector::OddDirichlet => {
+                (-diff).exp() * (1.0 - (-2.0 * a).exp()) * (1.0 - (-2.0 * b).exp()) / denom
+            }
+        }
+    };
+    let mut trace_sq_continuum = 0.0;
+    for alpha in 0..dof {
+        let omega_a = ref_evals[alpha].sqrt();
+        for beta in 0..dof {
+            let omega_b = ref_evals[beta].sqrt();
+            for m in 0..m_nodes {
+                let dw_ab_m = dw_proj[m][(alpha, beta)];
+                let mut inner_trap = 0.0;
+                for n in 0..m_nodes {
+                    let g_a = eval_g0(omega_a, tau_nodes[m], tau_nodes[n]);
+                    let g_b = eval_g0(omega_b, tau_nodes[m], tau_nodes[n]);
+                    let dw_ba_n = dw_proj[n][(beta, alpha)];
+                    let val = jac_nodes[m] * jac_nodes[n] * g_a * g_b * dw_ab_m * dw_ba_n;
+                    inner_trap += weights[n] * val;
+                }
+                if m > 0 && m + 1 < m_nodes {
+                    let g_a_diag = eval_g0(omega_a, tau_nodes[m], tau_nodes[m]);
+                    let g_b_diag = eval_g0(omega_b, tau_nodes[m], tau_nodes[m]);
+                    let cusp_jump = (g_a_diag + g_b_diag)
+                        * jac_nodes[m].powi(3)
+                        * (dw_ab_m * dw_ab_m);
+                    inner_trap -= (h * h / 12.0) * cusp_jump;
+                }
+                trace_sq_continuum += weights[m] * inner_trap;
+            }
+        }
+    }
+
+    // Distributed + OpenMP/Rayon O(1) Euler–Maclaurin WKB symbol tails across Lobatto nodes m in 0..m_nodes
     let mut wkb_tail_order2 = 0.0;
+    let mut wkb_tail_order3 = 0.0;
     if config.wkb_tail_modes > 0 {
         let k_start = match config.sector {
             HillSector::EvenNeumann => n_modes,
@@ -1334,41 +1390,35 @@ pub fn chirped_cosine_hill_hpc<P: Pes + Clone + Send + Sync>(
         };
         let node_alpha_count = m_nodes * dof;
         let na_range = block_range(node_alpha_count, comm.size(), comm.rank());
-        let local_na: Vec<(usize, f64)> = pool.install(|| {
+        let local_na: Vec<(usize, f64, f64)> = pool.install(|| {
             (na_range.start..na_range.end)
                 .into_par_iter()
                 .map(|na_idx| {
                     let m = na_idx / dof;
                     let alpha = na_idx % dof;
                     let jac_sq = jac_nodes[m] * jac_nodes[m];
-                    let mut dw_aa = 0.0;
-                    for r in 0..dof {
-                        for c in 0..dof {
-                            let dw_rc = hessians[m][(r, c)] - reference_hessian[(r, c)];
-                            dw_aa += ref_evecs[(r, alpha)] * dw_rc * ref_evecs[(c, alpha)];
-                        }
-                    }
+                    let dw_aa = dw_proj[m][(alpha, alpha)];
                     let num = jac_sq * dw_aa;
                     let shift = jac_sq * ref_evals[alpha];
-                    let mut mode_sum = 0.0;
-                    for k in k_start..k_start + config.wkb_tail_modes {
-                        let k_pi_sq = (k as f64 * pi) * (k as f64 * pi);
-                        let sigma_k = num / (k_pi_sq + shift);
-                        if sigma_k > -0.99 {
-                            mode_sum += (1.0 + sigma_k).ln() - sigma_k;
-                        }
-                    }
-                    (na_idx, weights[m] * mode_sum)
+                    let o2 = weights[m] * euler_maclaurin_wkb_tail(k_start, num, shift);
+                    let o3 = weights[m] * euler_maclaurin_wkb_tail_order3(k_start, num, shift);
+                    (na_idx, o2, o3)
                 })
                 .collect()
         });
-        let mut na_contribs = vec![0.0; node_alpha_count];
-        for (na_idx, val) in local_na {
-            na_contribs[na_idx] = val;
+        let mut na_contribs_o2 = vec![0.0; node_alpha_count];
+        let mut na_contribs_o3 = vec![0.0; node_alpha_count];
+        for (na_idx, o2, o3) in local_na {
+            na_contribs_o2[na_idx] = o2;
+            na_contribs_o3[na_idx] = o3;
         }
-        comm.allreduce_sum_f64_in_place(&mut na_contribs)?;
-        for val in na_contribs {
+        comm.allreduce_sum_f64_in_place(&mut na_contribs_o2)?;
+        comm.allreduce_sum_f64_in_place(&mut na_contribs_o3)?;
+        for val in na_contribs_o2 {
             wkb_tail_order2 += val;
+        }
+        for val in na_contribs_o3 {
+            wkb_tail_order3 += val;
         }
     }
     let eigensolve_and_tail_seconds = eig_start.elapsed().as_secs_f64();
@@ -1378,6 +1428,11 @@ pub fn chirped_cosine_hill_hpc<P: Pes + Clone + Send + Sync>(
     let log_abs_det_ratio_fredholm = log_det2 + trace_continuum + wkb_tail_order2;
     let sign = if neg_h % 2 == 1 { -1.0 } else { 1.0 };
     let signed_det_ratio_fredholm = sign * log_abs_det_ratio_fredholm.exp();
+
+    let log_det3 = log_det2 + 0.5 * trace_sq_discrete;
+    let log_abs_det_ratio_fredholm_det3 =
+        log_det3 + trace_continuum - 0.5 * trace_sq_continuum + wkb_tail_order3;
+    let signed_det_ratio_fredholm_det3 = sign * log_abs_det_ratio_fredholm_det3.exp();
 
     let hill = ChirpedHillResult {
         eigenvalues,
@@ -1390,6 +1445,11 @@ pub fn chirped_cosine_hill_hpc<P: Pes + Clone + Send + Sync>(
         wkb_tail_order2,
         log_abs_det_ratio_fredholm,
         signed_det_ratio_fredholm,
+        trace_sq_discrete,
+        trace_sq_continuum,
+        wkb_tail_order3,
+        log_abs_det_ratio_fredholm_det3,
+        signed_det_ratio_fredholm_det3,
     };
 
     Ok(ChirpedHpcResult {
