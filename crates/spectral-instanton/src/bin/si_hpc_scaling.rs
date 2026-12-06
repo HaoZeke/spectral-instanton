@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use clap::Parser;
 use ndarray::Array2;
 use serde::Serialize;
 use spectral_instanton::chirped_hill::{ChirpSchedule, ChirpedHillConfig, HillSector};
@@ -445,6 +446,72 @@ fn build_ta_h_system(
     Ok((pes, ref_h, c_modes, cfg, barrier_ha))
 }
 
+#[derive(Debug, Parser)]
+#[command(name = "si-hpc-scaling", about = "Strong and weak HPC scaling benchmark for chirped spectral instantons")]
+struct Cli {
+    /// Comma-separated RxT worker topologies for standalone single-point strong scaling (e.g. 1x1,1x2,2x2,2x4,4x4)
+    #[arg(long, default_value = "1x1,1x2,2x2,2x4,4x4")]
+    configs: String,
+
+    /// Optional comma-separated RxT worker topologies for standalone ladder strong & weak scaling (defaults to --configs)
+    #[arg(long)]
+    ladder_configs: Option<String>,
+
+    /// Number of inverse-temperature rungs in each real-system ladder strong-scaling benchmark
+    #[arg(long, default_value_t = 16)]
+    ladder_rungs: usize,
+
+    /// Rungs per total worker in the weak-scaling sweep
+    #[arg(long, default_value_t = 2)]
+    weak_rungs_per_worker: usize,
+
+    /// Spectral modes N for the 51-DOF H/Ta(110) single-point Hill operator (matrix dim = 51 * N)
+    #[arg(long, default_value_t = 24)]
+    ta_h_modes: usize,
+
+    /// Median-of-N timed trials per single-point configuration
+    #[arg(long, default_value_t = 3)]
+    trials: usize,
+
+    /// Optional path to write JSON report (in addition to stdout on rank 0)
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+fn parse_configs(spec: &str) -> Result<Vec<(usize, usize)>, SiError> {
+    let mut out = Vec::new();
+    for tok in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (r_s, t_s) = tok
+            .split_once('x')
+            .ok_or_else(|| SiError::value(format!("invalid RxT config token: {tok}")))?;
+        let r: usize = r_s
+            .parse()
+            .map_err(|_| SiError::value(format!("invalid rank count in {tok}")))?;
+        let t: usize = t_s
+            .parse()
+            .map_err(|_| SiError::value(format!("invalid thread count in {tok}")))?;
+        if r == 0 || t == 0 {
+            return Err(SiError::value(format!("zero rank or thread in {tok}")));
+        }
+        out.push((r, t));
+    }
+    if out.is_empty() {
+        return Err(SiError::value("configs list must not be empty"));
+    }
+    Ok(out)
+}
+
+fn host_provenance() -> (String, Option<String>, Option<String>, Option<String>) {
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_string())
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "unknown".to_string());
+    let job_id = std::env::var("SLURM_JOB_ID").ok();
+    let partition = std::env::var("SLURM_JOB_PARTITION").ok();
+    let nnodes = std::env::var("SLURM_JOB_NUM_NODES").ok();
+    (host, job_id, partition, nnodes)
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct StrongScalingRow {
     mpi_ranks: usize,
@@ -480,12 +547,17 @@ struct RealSystemScalingReport {
     n_modes: usize,
     hill_matrix_dim: usize,
     barrier_energy_ha: f64,
+    ladder_rungs: usize,
     strong_scaling: Vec<StrongScalingRow>,
-    ladder_16_rungs_strong_scaling: Vec<StrongScalingRow>,
+    ladder_strong_scaling: Vec<StrongScalingRow>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct HpcScalingReport {
+    hostname: String,
+    slurm_job_id: Option<String>,
+    slurm_partition: Option<String>,
+    slurm_nnodes: Option<String>,
     mpi_world_backend: String,
     mpi_world_size: usize,
     mpi_world_rank: usize,
@@ -499,6 +571,43 @@ struct HpcScalingReport {
     real_systems: Vec<RealSystemScalingReport>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct MpiSystemRunRow {
+    system_name: String,
+    dof: usize,
+    n_modes: usize,
+    hill_matrix_dim: usize,
+    barrier_energy_ha: f64,
+    single_point_wall_seconds: f64,
+    half_action: f64,
+    log_abs_det_ratio_fredholm: f64,
+    log_abs_det_ratio_fredholm_det3: f64,
+    negative_modes: usize,
+    ladder_rungs: usize,
+    ladder_wall_seconds: f64,
+    ladder_last_rung_log_det_ratio: f64,
+    ladder_last_rung_gp_action_std: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MpiWorldReport {
+    hostname: String,
+    slurm_job_id: Option<String>,
+    slurm_partition: Option<String>,
+    slurm_nnodes: Option<String>,
+    mpi_world_backend: String,
+    mpi_world_size: usize,
+    omp_threads_per_rank: usize,
+    total_workers: usize,
+    thread_policy: String,
+    bounce_single_point_wall_seconds: f64,
+    bounce_log_abs_det_ratio_fredholm: f64,
+    bounce_log_abs_det_ratio_fredholm_det3: f64,
+    weak_rungs: usize,
+    weak_wall_seconds: f64,
+    real_systems: Vec<MpiSystemRunRow>,
+}
+
 fn run_strong_scaling_sweep(
     cfg: &ChirpedHillConfig,
     c_modes: &[f64],
@@ -506,22 +615,24 @@ fn run_strong_scaling_sweep(
     ref_h: &Array2<f64>,
     base_pes: &CoupledBouncePes,
     configs: &[(usize, usize)],
+    trials: usize,
 ) -> Result<Vec<StrongScalingRow>, SiError> {
+    let trials = trials.max(1);
     let mut strong_rows = Vec::new();
     let mut base_wall = 0.0;
     let mut base_action = 0.0;
     let mut base_logdet2 = 0.0;
     let mut base_logdet3 = 0.0;
 
-    for &(ranks, threads) in configs {
+    for (idx, &(ranks, threads)) in configs.iter().enumerate() {
         let results = MpiComm::run_in_process_ranks(ranks, |comm| {
             let pool = HpcThreadPool::new(threads)?;
             let mut pes = base_pes.clone();
             // Warm up thread pool latches before timed trials
             let _ = chirped_cosine_hill_hpc(cfg, c_modes, masses, ref_h.view(), &mut pes, &comm, &pool)?;
-            let mut times = Vec::with_capacity(3);
+            let mut times = Vec::with_capacity(trials);
             let mut last_res = None;
-            for _ in 0..3 {
+            for _ in 0..trials {
                 comm.barrier()?;
                 let t0 = Instant::now();
                 let res = chirped_cosine_hill_hpc(
@@ -538,21 +649,22 @@ fn run_strong_scaling_sweep(
                 last_res = Some(res);
             }
             times.sort_by(|a, b| a.total_cmp(b));
-            Ok((last_res.unwrap(), times[1]))
+            Ok((last_res.unwrap(), times[times.len() / 2]))
         })?;
         let wall = results[0].1;
         let sample_action = results[0].0.action_residual.half_action;
         let sample_logdet2 = results[0].0.hill.log_abs_det_ratio_fredholm;
         let sample_logdet3 = results[0].0.hill.log_abs_det_ratio_fredholm_det3;
-        if ranks == 1 && threads == 1 {
+        if idx == 0 {
             base_wall = wall;
             base_action = sample_action;
             base_logdet2 = sample_logdet2;
             base_logdet3 = sample_logdet3;
         }
         let workers = ranks * threads;
+        let base_workers = configs[0].0 * configs[0].1;
         let speedup = base_wall / wall;
-        let efficiency = speedup / (workers as f64);
+        let efficiency = speedup / ((workers as f64) / (base_workers as f64));
         let diff = (sample_action - base_action)
             .abs()
             .max((sample_logdet2 - base_logdet2).abs())
@@ -582,19 +694,22 @@ fn run_ladder_strong_scaling_sweep(
     ref_h: &Array2<f64>,
     base_pes: &CoupledBouncePes,
     configs: &[(usize, usize)],
+    n_rungs: usize,
 ) -> Result<Vec<StrongScalingRow>, SiError> {
-    let half_periods: Vec<f64> = (0..16).map(|r| 8.0 + 0.8 * (r as f64)).collect();
+    let half_periods: Vec<f64> = (0..n_rungs)
+        .map(|r| 8.0 + 12.8 * (r as f64) / (n_rungs.max(1) as f64))
+        .collect();
     let mut rows = Vec::new();
     let mut base_wall = 0.0;
     let mut base_action = 0.0;
     let mut base_logdet2 = 0.0;
 
-    for &(ranks, threads) in configs {
+    for (idx, &(ranks, threads)) in configs.iter().enumerate() {
         let ladders = MpiComm::run_in_process_ranks(ranks, |comm| {
             let pool = HpcThreadPool::new(threads)?;
             // Warm up thread pool
             let _ = chirped_temperature_ladder_hpc(
-                &half_periods[0..2],
+                &half_periods[0..2.min(half_periods.len())],
                 omega_ref,
                 n_modes,
                 masses,
@@ -627,14 +742,15 @@ fn run_ladder_strong_scaling_sweep(
         })?;
         let wall = ladders[0].1;
         let last = ladders[0].0.last().unwrap();
-        if ranks == 1 && threads == 1 {
+        if idx == 0 {
             base_wall = wall;
             base_action = last.half_action;
             base_logdet2 = last.log_abs_det_ratio_fredholm;
         }
         let workers = ranks * threads;
+        let base_workers = configs[0].0 * configs[0].1;
         let speedup = base_wall / wall;
-        let efficiency = speedup / (workers as f64);
+        let efficiency = speedup / ((workers as f64) / (base_workers as f64));
         let diff = (last.half_action - base_action)
             .abs()
             .max((last.log_abs_det_ratio_fredholm - base_logdet2).abs());
@@ -655,8 +771,25 @@ fn run_ladder_strong_scaling_sweep(
     Ok(rows)
 }
 
+fn write_json_output(out_path: &Option<PathBuf>, json: &str) -> Result<(), SiError> {
+    if let Some(p) = out_path {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| SiError::runtime(format!("mkdir {:?}: {e}", parent)))?;
+            }
+        }
+        std::fs::write(p, format!("{json}\n"))
+            .map_err(|e| SiError::runtime(format!("write {:?}: {e}", p)))?;
+    }
+    println!("{json}");
+    Ok(())
+}
+
 fn main() -> Result<(), SiError> {
+    let cli = Cli::parse();
     let world = MpiComm::world();
+    let (hostname, slurm_job_id, slurm_partition, slurm_nnodes) = host_provenance();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let d = 6;
     let n_modes = 36;
@@ -695,13 +828,18 @@ fn main() -> Result<(), SiError> {
     let bq = gp_kernel.chirped_action_bayesian_quadrature(&cfg, path_slice, &vec![0.0; m_nodes])?;
     let base_pes = base_pes.with_gp_surrogate(Arc::new(gp_kernel));
 
-    // If launched under multi-rank mpirun/srun, execute the live MPI_COMM_WORLD benchmark first
+    // If launched under multi-rank mpirun/srun, execute the live MPI_COMM_WORLD benchmark across
+    // the 6-DOF bounce and all three real polyatomic / condensed-phase chemical systems.
     if world.size() > 1 {
         let omp_threads = omp_max_threads();
+        let total_workers = world.size() * omp_threads;
         let pool = HpcThreadPool::new(omp_threads)?;
+
+        // Warm-up + timed 6-DOF bounce single-point
+        let mut pes = base_pes.clone();
+        let _ = chirped_cosine_hill_hpc(&cfg, &c_modes, &masses, ref_h.view(), &mut pes, &world, &pool)?;
         world.barrier()?;
         let t0 = Instant::now();
-        let mut pes = base_pes.clone();
         let live_strong = chirped_cosine_hill_hpc(
             &cfg,
             &c_modes,
@@ -714,21 +852,21 @@ fn main() -> Result<(), SiError> {
         world.barrier()?;
         let live_strong_sec = t0.elapsed().as_secs_f64();
 
-        let rungs_per_rank = 4;
-        let total_rungs = world.size() * rungs_per_rank;
+        // Weak scaling ladder: weak_rungs_per_worker * total_workers rungs
+        let total_rungs = total_workers * cli.weak_rungs_per_worker.max(1);
         let half_periods: Vec<f64> = (0..total_rungs)
-            .map(|r| 8.0 + 1.5 * (r as f64))
+            .map(|r| 8.0 + 16.0 * (r as f64) / (total_rungs.max(1) as f64))
             .collect();
         world.barrier()?;
         let t_weak = Instant::now();
         let live_ladder = chirped_temperature_ladder_hpc(
             &half_periods,
             omega_ref,
-            24,
+            20,
             &masses,
             ref_h.view(),
             |_idx, _hp, sc| {
-                let c = project_coupled_kink(d, 24, sc, &base_pes);
+                let c = project_coupled_kink(d, 20, sc, &base_pes);
                 Ok((c, base_pes.clone()))
             },
             &world,
@@ -737,44 +875,166 @@ fn main() -> Result<(), SiError> {
         world.barrier()?;
         let live_weak_sec = t_weak.elapsed().as_secs_f64();
 
+        // Real chemical systems under live MPI_COMM_WORLD
+        let mut mpi_real = Vec::new();
+        let ladder_hps: Vec<f64> = (0..cli.ladder_rungs)
+            .map(|r| 8.0 + 12.8 * (r as f64) / (cli.ladder_rungs.max(1) as f64))
+            .collect();
+
+        let specs: Vec<(
+            &str,
+            usize,
+            usize,
+            usize,
+            Result<(CoupledBouncePes, Array2<f64>, Vec<f64>, ChirpedHillConfig, f64), SiError>,
+        )> = vec![
+            (
+                "H + CH4 -> H2 + CH3 (CBE 18-DOF)",
+                18,
+                36,
+                24,
+                build_h_ch4_cbe_system(&root, 36, 14.0, 2.0),
+            ),
+            (
+                "Malonaldehyde C3H4O2 proton transfer (27-DOF)",
+                27,
+                32,
+                20,
+                build_malonaldehyde_system(&root, 32, 14.0, 2.0),
+            ),
+            (
+                "H/Ta(110) BCC Tantalum diffusion (51-DOF)",
+                51,
+                cli.ta_h_modes,
+                16,
+                build_ta_h_system(&root, cli.ta_h_modes, 14.0, 2.0),
+            ),
+        ];
+
+        for (name, dof_s, sp_modes, lad_modes, built) in specs {
+            if let Ok((sys_pes, sys_ref_h, sys_c, sys_cfg, sys_bar)) = built {
+                let sys_masses = vec![1.0; dof_s];
+                let mut sp_pes = sys_pes.clone();
+                let _ = chirped_cosine_hill_hpc(
+                    &sys_cfg,
+                    &sys_c,
+                    &sys_masses,
+                    sys_ref_h.view(),
+                    &mut sp_pes,
+                    &world,
+                    &pool,
+                )?;
+                let mut sp_times = Vec::with_capacity(cli.trials.max(1));
+                let mut sp_res = None;
+                for _ in 0..cli.trials.max(1) {
+                    world.barrier()?;
+                    let ts = Instant::now();
+                    let r = chirped_cosine_hill_hpc(
+                        &sys_cfg,
+                        &sys_c,
+                        &sys_masses,
+                        sys_ref_h.view(),
+                        &mut sp_pes,
+                        &world,
+                        &pool,
+                    )?;
+                    world.barrier()?;
+                    sp_times.push(ts.elapsed().as_secs_f64());
+                    sp_res = Some(r);
+                }
+                sp_times.sort_by(|a, b| a.total_cmp(b));
+                let sp = sp_res.unwrap();
+
+                world.barrier()?;
+                let tl = Instant::now();
+                let lad = chirped_temperature_ladder_hpc(
+                    &ladder_hps,
+                    omega_ref,
+                    lad_modes,
+                    &sys_masses,
+                    sys_ref_h.view(),
+                    |_idx, _hp, sc| {
+                        let c = project_coupled_kink(dof_s, lad_modes, sc, &sys_pes);
+                        Ok((c, sys_pes.clone()))
+                    },
+                    &world,
+                    &pool,
+                )?;
+                world.barrier()?;
+                let lad_sec = tl.elapsed().as_secs_f64();
+                let last_r = lad.last().unwrap();
+
+                mpi_real.push(MpiSystemRunRow {
+                    system_name: name.to_string(),
+                    dof: dof_s,
+                    n_modes: sp_modes,
+                    hill_matrix_dim: sp_modes * dof_s,
+                    barrier_energy_ha: sys_bar,
+                    single_point_wall_seconds: sp_times[sp_times.len() / 2],
+                    half_action: sp.action_residual.half_action,
+                    log_abs_det_ratio_fredholm: sp.hill.log_abs_det_ratio_fredholm,
+                    log_abs_det_ratio_fredholm_det3: sp.hill.log_abs_det_ratio_fredholm_det3,
+                    negative_modes: sp.hill.negative_modes,
+                    ladder_rungs: lad.len(),
+                    ladder_wall_seconds: lad_sec,
+                    ladder_last_rung_log_det_ratio: last_r.log_abs_det_ratio_fredholm,
+                    ladder_last_rung_gp_action_std: last_r.gp_action_quadrature.potential_half_action_std,
+                });
+            }
+        }
+
         if world.rank() == 0 {
-            println!(
-                "MPI_COMM_WORLD ({}) size={} threads/rank={} policy={}: strong_sec={:.6} log_det_ratio={:.12} log_det3={:.12} weak_rungs={} weak_sec={:.6}",
-                world.backend_kind(),
-                world.size(),
-                omp_threads,
-                active_thread_policy(world.size(), omp_threads),
-                live_strong_sec,
-                live_strong.hill.log_abs_det_ratio_fredholm,
-                live_strong.hill.log_abs_det_ratio_fredholm_det3,
-                live_ladder.len(),
-                live_weak_sec
-            );
+            let report = MpiWorldReport {
+                hostname,
+                slurm_job_id,
+                slurm_partition,
+                slurm_nnodes,
+                mpi_world_backend: world.backend_kind().to_string(),
+                mpi_world_size: world.size(),
+                omp_threads_per_rank: omp_threads,
+                total_workers,
+                thread_policy: active_thread_policy(world.size(), omp_threads),
+                bounce_single_point_wall_seconds: live_strong_sec,
+                bounce_log_abs_det_ratio_fredholm: live_strong.hill.log_abs_det_ratio_fredholm,
+                bounce_log_abs_det_ratio_fredholm_det3: live_strong
+                    .hill
+                    .log_abs_det_ratio_fredholm_det3,
+                weak_rungs: live_ladder.len(),
+                weak_wall_seconds: live_weak_sec,
+                real_systems: mpi_real,
+            };
+            let json = serde_json::to_string_pretty(&report).unwrap();
+            write_json_output(&cli.out, &json)?;
         }
         world.barrier()?;
         world.finalize();
         return Ok(());
     }
 
-    // Standalone sweep over (mpi_ranks, omp_rayon_threads) for 1, 2, 4, 8, 16 workers
-    let configs = [(1usize, 1usize), (1, 2), (2, 2), (2, 4), (4, 4)];
-    let strong_rows = run_strong_scaling_sweep(&cfg, &c_modes, &masses, &ref_h, &base_pes, &configs)?;
+    // Standalone sweep over configured (mpi_ranks, omp_rayon_threads) topologies
+    let configs = parse_configs(&cli.configs)?;
+    let ladder_configs = match &cli.ladder_configs {
+        Some(spec) => parse_configs(spec)?,
+        None => configs.clone(),
+    };
+    let strong_rows =
+        run_strong_scaling_sweep(&cfg, &c_modes, &masses, &ref_h, &base_pes, &configs, cli.trials)?;
 
-    // Weak scaling sweep: 2 temperature rungs per total worker (so 2, 4, 8, 16, 32 rungs)
-    let rungs_per_worker = 2usize;
+    // Weak scaling sweep: weak_rungs_per_worker temperature rungs per total worker
+    let rungs_per_worker = cli.weak_rungs_per_worker.max(1);
     let mut weak_rows = Vec::new();
     let mut weak_base_wall = 0.0;
-    for &(ranks, threads) in &configs {
+    for (idx, &(ranks, threads)) in ladder_configs.iter().enumerate() {
         let workers = ranks * threads;
         let total_rungs = workers * rungs_per_worker;
         let half_periods: Vec<f64> = (0..total_rungs)
-            .map(|r| 8.0 + 1.0 * (r as f64))
+            .map(|r| 8.0 + 16.0 * (r as f64) / (total_rungs.max(1) as f64))
             .collect();
         let ladders = MpiComm::run_in_process_ranks(ranks, |comm| {
             let pool = HpcThreadPool::new(threads)?;
             // Warm up thread pool
             let _ = chirped_temperature_ladder_hpc(
-                &half_periods[0..2],
+                &half_periods[0..2.min(half_periods.len())],
                 omega_ref,
                 20,
                 &masses,
@@ -806,7 +1066,7 @@ fn main() -> Result<(), SiError> {
             Ok((lad, elapsed))
         })?;
         let wall = ladders[0].1;
-        if workers == 1 {
+        if idx == 0 {
             weak_base_wall = wall;
         }
         let ladder = &ladders[0].0;
@@ -842,6 +1102,7 @@ fn main() -> Result<(), SiError> {
             &cbe_ref_h,
             &cbe_pes,
             &configs,
+            cli.trials,
         )?;
         let ladder_18 = run_ladder_strong_scaling_sweep(
             18,
@@ -850,7 +1111,8 @@ fn main() -> Result<(), SiError> {
             &masses_18,
             &cbe_ref_h,
             &cbe_pes,
-            &configs,
+            &ladder_configs,
+            cli.ladder_rungs,
         )?;
         real_systems.push(RealSystemScalingReport {
             system_name: "H + CH4 -> H2 + CH3 (CBE 18-DOF)".to_string(),
@@ -858,8 +1120,9 @@ fn main() -> Result<(), SiError> {
             n_modes: 36,
             hill_matrix_dim: 36 * 18,
             barrier_energy_ha: cbe_bar,
+            ladder_rungs: cli.ladder_rungs,
             strong_scaling: strong_18,
-            ladder_16_rungs_strong_scaling: ladder_18,
+            ladder_strong_scaling: ladder_18,
         });
     }
 
@@ -874,6 +1137,7 @@ fn main() -> Result<(), SiError> {
             &malo_ref_h,
             &malo_pes,
             &configs,
+            cli.trials,
         )?;
         let ladder_27 = run_ladder_strong_scaling_sweep(
             27,
@@ -882,7 +1146,8 @@ fn main() -> Result<(), SiError> {
             &masses_27,
             &malo_ref_h,
             &malo_pes,
-            &configs,
+            &ladder_configs,
+            cli.ladder_rungs,
         )?;
         real_systems.push(RealSystemScalingReport {
             system_name: "Malonaldehyde C3H4O2 proton transfer (27-DOF)".to_string(),
@@ -890,13 +1155,14 @@ fn main() -> Result<(), SiError> {
             n_modes: 32,
             hill_matrix_dim: 32 * 27,
             barrier_energy_ha: malo_bar,
+            ladder_rungs: cli.ladder_rungs,
             strong_scaling: strong_27,
-            ladder_16_rungs_strong_scaling: ladder_27,
+            ladder_strong_scaling: ladder_27,
         });
     }
 
     if let Ok((tah_pes, tah_ref_h, tah_c, tah_cfg, tah_bar)) =
-        build_ta_h_system(&root, 24, 14.0, 2.0)
+        build_ta_h_system(&root, cli.ta_h_modes, 14.0, 2.0)
     {
         let masses_51 = vec![1.0; 51];
         let strong_51 = run_strong_scaling_sweep(
@@ -906,6 +1172,7 @@ fn main() -> Result<(), SiError> {
             &tah_ref_h,
             &tah_pes,
             &configs,
+            cli.trials,
         )?;
         let ladder_51 = run_ladder_strong_scaling_sweep(
             51,
@@ -914,20 +1181,26 @@ fn main() -> Result<(), SiError> {
             &masses_51,
             &tah_ref_h,
             &tah_pes,
-            &configs,
+            &ladder_configs,
+            cli.ladder_rungs,
         )?;
         real_systems.push(RealSystemScalingReport {
             system_name: "H/Ta(110) BCC Tantalum diffusion (51-DOF)".to_string(),
             dof: 51,
-            n_modes: 24,
-            hill_matrix_dim: 24 * 51,
+            n_modes: cli.ta_h_modes,
+            hill_matrix_dim: cli.ta_h_modes * 51,
             barrier_energy_ha: tah_bar,
+            ladder_rungs: cli.ladder_rungs,
             strong_scaling: strong_51,
-            ladder_16_rungs_strong_scaling: ladder_51,
+            ladder_strong_scaling: ladder_51,
         });
     }
 
     let report = HpcScalingReport {
+        hostname,
+        slurm_job_id,
+        slurm_partition,
+        slurm_nnodes,
         mpi_world_backend: world.backend_kind().to_string(),
         mpi_world_size: world.size(),
         mpi_world_rank: world.rank(),
@@ -941,6 +1214,7 @@ fn main() -> Result<(), SiError> {
         real_systems,
     };
 
-    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    let json = serde_json::to_string_pretty(&report).unwrap();
+    write_json_output(&cli.out, &json)?;
     Ok(())
 }

@@ -154,17 +154,6 @@ impl ChirpSchedule {
         Ok(schedule)
     }
 
-    /// Alias for [`Self::goswami`].
-    #[inline]
-    pub fn goswami_warren(
-        half_period: f64,
-        omega_ref: f64,
-        delta1: f64,
-        delta2: f64,
-    ) -> Result<Self, SaddleError> {
-        Self::goswami(half_period, omega_ref, delta1, delta2)
-    }
-
     /// Construct a 3-harmonic Goswami `DeformedCosineSinh3` schedule matched to
     /// the instanton barrier-core width `J(0) = τ_core = π √3 / ω_ref`.
     pub fn goswami_harmonic3(
@@ -201,18 +190,6 @@ impl ChirpSchedule {
         };
         schedule.validate()?;
         Ok(schedule)
-    }
-
-    /// Construct a 3-harmonic `DeformedCosineSinh3` schedule matched to
-    /// the instanton barrier-core width `J(0) = τ_core = π √3 / ω_ref`.
-    pub fn deformed_cosine_harmonic3(
-        half_period: f64,
-        omega_ref: f64,
-        delta1: f64,
-        delta2: f64,
-        delta3: f64,
-    ) -> Result<Self, SaddleError> {
-        Self::goswami_harmonic3(half_period, omega_ref, delta1, delta2, delta3)
     }
 
     /// Construct an undeformed `BarrierSinh` schedule (`δ_1 = δ_2 = 0`) matched
@@ -2292,31 +2269,6 @@ pub fn goswami_factor_two_moment(
     );
     goswami_factor(&input)
 }
-
-/// Descriptive alias for [`GoswamiInput`].
-pub type ConformalAbelDunhamInput = GoswamiInput;
-
-/// Descriptive alias for [`GoswamiFactor`].
-pub type ConformalAbelDunhamFactor = GoswamiFactor;
-
-/// Descriptive alias for [`goswami_factor`].
-pub fn conformal_abel_dunham_factor(
-    input: &ConformalAbelDunhamInput,
-) -> Result<ConformalAbelDunhamFactor, SaddleError> {
-    goswami_factor(input)
-}
-
-/// Descriptive alias for [`goswami_factor_two_moment`].
-pub fn conformal_abel_dunham_factor_two_moment(
-    energy: f64,
-    barrier_energy: f64,
-    reactant_energy: f64,
-    quad: &TurningQuadrature,
-    hbar: f64,
-) -> Result<ConformalAbelDunhamFactor, SaddleError> {
-    goswami_factor_two_moment(energy, barrier_energy, reactant_energy, quad, hbar)
-}
-
 
 #[cfg(test)]
 mod tests {
