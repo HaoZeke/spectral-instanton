@@ -45,6 +45,7 @@ use std::fmt;
 
 use crate::counter::CallCounter;
 use crate::error::{Acc1xRefusal, SiError, TwoLoopRefusal};
+use crate::golden::gauss_legendre;
 use crate::hill::{action_tolerance, LN_KAPPA_CERTIFICATION_BAR};
 use crate::linalg;
 use crate::next_order::{
@@ -52,7 +53,7 @@ use crate::next_order::{
 };
 use crate::orbit::{solve_orbit, OrbitFrame, OrbitSeed};
 use crate::pes::Pes;
-use crate::quantum_rate::Eckart;
+use crate::quantum_rate::{AsymmetricEckart, Eckart};
 use crate::spectral::{cosine_path, ExternalMotion, PI};
 use crate::twoloop::{two_loop, AsymmetricEckart as TwoLoopAsymmetric};
 
@@ -1147,6 +1148,158 @@ pub fn converged_symmetric_scattering(
         ln_kappa: base.ln_kappa,
         bar,
     })
+}
+
+fn log_sum_exp(terms: &[f64]) -> Result<f64, SiError> {
+    let mut max_v = f64::NEG_INFINITY;
+    for &t in terms {
+        if t.is_finite() && t > max_v {
+            max_v = t;
+        }
+    }
+    if !max_v.is_finite() {
+        return Err(SiError::value("empty or non-finite log_sum_exp"));
+    }
+    let s: f64 = terms
+        .iter()
+        .filter(|t| t.is_finite())
+        .map(|&t| (t - max_v).exp())
+        .sum();
+    if !(s > 0.0) || !s.is_finite() {
+        return Err(SiError::value("non-positive log_sum_exp sum"));
+    }
+    Ok(max_v + s.ln())
+}
+
+fn gl_thermal_ln_kappa<P>(
+    transmission: &P,
+    beta: f64,
+    v_min: f64,
+    v_ts: f64,
+    panels_below: usize,
+    panels_above: usize,
+) -> Result<f64, SiError>
+where
+    P: Fn(f64) -> Result<f64, SiError>,
+{
+    let quad = gauss_legendre(12)?;
+    let e_hi = v_ts + 32.0 / beta;
+    let mut terms = Vec::with_capacity((panels_below + panels_above) * quad.phi.len());
+    let mut integrate_span = |a: f64, b: f64, panels: usize| -> Result<(), SiError> {
+        if !(b > a) || panels == 0 {
+            return Ok(());
+        }
+        let step = (b - a) / panels as f64;
+        for p in 0..panels {
+            let lo = a + p as f64 * step;
+            for (&xi, &wi) in quad.phi.iter().zip(quad.weight.iter()) {
+                let e = lo + step * xi;
+                let prob = transmission(e)?;
+                if prob > 0.0 {
+                    terms.push((step * wi).ln() - beta * (e - v_ts) + prob.ln());
+                }
+            }
+        }
+        Ok(())
+    };
+    integrate_span(v_min, v_ts, panels_below)?;
+    integrate_span(v_ts, e_hi, panels_above)?;
+    Ok(beta.ln() + log_sum_exp(&terms)?)
+}
+
+/// Converged 1D quantum scattering tunneling factor `ln κ` via the Riccati
+/// log-derivative propagator and composite Gauss-Legendre energy quadrature in
+/// log-space, returning step + range + quadrature error bar.
+pub fn converged_1d_scattering<F>(
+    potential: &F,
+    mass: f64,
+    beta: f64,
+    v_left: f64,
+    v_right: f64,
+    v_ts: f64,
+    xmax: f64,
+) -> Result<ScatteringRate, SiError>
+where
+    F: Fn(f64) -> f64,
+{
+    let v_min = v_left.max(v_right);
+    if !(beta > 0.0) || !(mass > 0.0) || !(v_ts > v_min) || !(xmax > 2.0) {
+        return Err(SiError::value("converged_1d_scattering arguments"));
+    }
+    let k_typ = (2.0 * mass * (v_ts - v_left.min(v_right) + 8.0 / beta)).sqrt().max(1.0);
+    let h_base = (0.025 / k_typ).clamp(0.002, 0.012);
+    let eval = |h_step: f64, xm: f64, pb: usize, pa: usize| -> Result<f64, SiError> {
+        let tx = |e: f64| {
+            transmit_scalar(
+                e,
+                potential,
+                mass,
+                v_left,
+                v_right,
+                h_step,
+                h_step * 1.25,
+                xm,
+            )
+        };
+        gl_thermal_ln_kappa(&tx, beta, v_min, v_ts, pb, pa)
+    };
+    let fine = eval(h_base, xmax, 16, 12)?;
+    let coarse_h = eval(2.0 * h_base, xmax, 16, 12)?;
+    let coarse_x = eval(h_base, 0.80 * xmax, 16, 12)?;
+    let coarse_q = eval(h_base, xmax, 8, 6)?;
+    let bar = sum_abs(&[fine - coarse_h, fine - coarse_x, fine - coarse_q])?;
+    let rate = (fine - beta * (v_ts - v_min)).exp() / (2.0 * PI * beta * mass).sqrt();
+    Ok(ScatteringRate {
+        rate,
+        ln_kappa: fine,
+        bar,
+    })
+}
+
+/// Exact analytical asymmetric Eckart tunneling factor `ln κ` for
+/// `V(x) = V0 sech²(x/a) + V∞ / (1 + e^{−2x/a})` using Eckart (1930) closed-form
+/// quantum transmission integrated with composite Gauss-Legendre quadrature.
+pub fn exact_asymmetric_eckart_ln_kappa(
+    barrier: &AsymmetricEckart,
+    beta: f64,
+) -> Result<f64, SiError> {
+    let (_, v_ts) = barrier.top()?;
+    let v_left: f64 = 0.0;
+    let v_right: f64 = barrier.asymptote;
+    let v_min = v_left.max(v_right);
+    if !(beta > 0.0) || !(v_ts > v_min) {
+        return Err(SiError::value("exact_asymmetric_eckart_ln_kappa arguments"));
+    }
+    let c_val = 2.0 * barrier.mass * barrier.barrier * barrier.width * barrier.width - 0.25;
+    let half_a = 0.5 * barrier.width;
+    let log_cosh = |z: f64| -> f64 {
+        let az = z.abs();
+        az + (1.0 + (-2.0 * az).exp()).ln() - std::f64::consts::LN_2
+    };
+    let tx = |e: f64| -> Result<f64, SiError> {
+        if e <= v_min {
+            return Ok(0.0);
+        }
+        let a1 = half_a * (2.0 * barrier.mass * (e - v_left)).sqrt();
+        let a2 = half_a * (2.0 * barrier.mass * (e - v_right)).sqrt();
+        let xp = 2.0 * PI * (a1 + a2);
+        let xm = 2.0 * PI * (a1 - a2).abs();
+        let log_num = log_cosh(xp) + (-((log_cosh(xm) - log_cosh(xp)).exp())).ln_1p();
+        let log_den = if c_val >= 0.0 {
+            let xd = 2.0 * PI * c_val.sqrt();
+            let lc_p = log_cosh(xp);
+            let lc_d = log_cosh(xd);
+            let m = lc_p.max(lc_d);
+            m + ((lc_p - m).exp() + (lc_d - m).exp()).ln()
+        } else {
+            let cos_d = (2.0 * PI * (-c_val).sqrt()).cos();
+            let lc_p = log_cosh(xp);
+            lc_p + (cos_d * (-lc_p).exp()).ln_1p()
+        };
+        let p = (log_num - log_den).exp().clamp(0.0, 1.0);
+        Ok(p)
+    };
+    gl_thermal_ln_kappa(&tx, beta, v_min, v_ts, 32, 24)
 }
 
 fn asymmetric_potential(v0: f64, v_inf: f64, width: f64, x: f64) -> f64 {

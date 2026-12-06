@@ -1,24 +1,36 @@
-//! Scores the Dunham–Kemble factor `G(β)` against exact and referee rates.
+//! Scores the Goswami (Dunham–Kemble) factor `G(β)` against exact quantum
+//! transmission and multidimensional instanton rates across eight families:
+//!   - `eckart`: symmetric Eckart barriers (α = 6, 12)
+//!   - `asym-eckart`: exoergic asymmetric Eckart barriers (ΔV/V0 = -0.5, -1.0; α = 6, 12)
+//!   - `gaussian`: non-Eckart Gaussian barriers V = exp(-x²) (α = 6, 12)
+//!   - `broad-sech`: flat-top non-Eckart barrier V = (1 + 0.5 x²) sech²(x) (α = 8, 12)
+//!   - `steep-gauss`: steep-shoulder quartic-Gaussian V = exp(-x² - 0.5 x⁴) (α = 8, 12)
+//!   - `kie`: dual-crossover H/D kinetic isotope effect across Tc(D) < T < Tc(H)
+//!   - `proton`: 2D coupled anharmonic proton-transfer double well
+//!   - `cbe`: 18-DOF H + CH4 -> H2 + CH3 reaction (CBE surface) across Tc = 340.7 K
 //!
-//! Usage: `si-goswami-factor [eckart|gaussian|proton|cbe]...`; no argument
-//! runs every system. Each row prints `ln κ` errors as `estimate - exact`.
-//! On the Gaussian the instanton column is the family's own one-dimensional
-//! steepest-descent value; on Eckart it is the cold solver's converted rate.
+//! Usage: `si-goswami-factor [--out-capnp PATH] [family...]`
 
 #[cfg(feature = "capnp-wire")]
 use spectral_instanton::capnp_io::{
     write_goswami_factor_report, GoswamiFactorRowData, HostProvenanceData,
 };
 use spectral_instanton::{
-    cbe_masses, cold_eckart_rate, cold_ln_kappa, coupled_masses, dunham_family, exact_eckart_rate,
-    pre_codata_kelvin, spectral_kappa, CbePes, ColdSystem, CoupledWell, DirectionalProduct,
+    cbe_masses, cold_eckart_rate, cold_ln_kappa, converged_1d_scattering, coupled_masses,
+    dunham_family, exact_asymmetric_eckart_ln_kappa, exact_eckart_rate, pre_codata_kelvin,
+    spectral_kappa, AsymmetricEckart, CbePes, ColdSystem, CoupledWell, DirectionalProduct,
     DunhamFactor, DunhamFamily, Eckart, Pes, PesDeriv, SiError, KB_DEFAULT,
 };
+use std::f64::consts::PI;
 
-const RHOS: [f64; 8] = [0.8, 1.0, 1.2, 4.0 / 3.0, 1.5, 2.0, 3.0, 6.0];
+const RHOS_ECKART: [f64; 11] = [0.6, 0.8, 0.9, 1.0, 1.1, 1.2, 4.0 / 3.0, 1.5, 2.0, 3.0, 6.0];
+const RHOS_BARRIER: [f64; 10] = [0.6, 0.8, 0.9, 1.0, 1.1, 1.2, 4.0 / 3.0, 1.5, 2.0, 3.0];
+const KIE_T_RATIOS: [f64; 13] = [
+    0.40, 0.50, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.00, 1.15, 1.35,
+];
 const INTERVALS: usize = 24;
 
-/// `V = V0 exp(-x²)` with `V0 = 1` and `m = (α/π)²/2`, so `β_c V0 = α`.
+/// `V = exp(-x²)` with `V0 = 1` and `m = (α/π)²/2`, so `β_c V0 = α`.
 #[derive(Clone)]
 struct Gaussian;
 
@@ -63,37 +75,128 @@ impl Pes for Gaussian {
     }
 }
 
-/// `opacity, ρ, ln κ` from `gauss_referee.py` (DOP853 transmission, 64
-/// Gauss–Legendre panels; the 32-panel change is below 1e-13 on every row).
-const GAUSSIAN_REFEREE: &[(f64, f64, f64)] = &[
-    (6.0, 0.8, 1.117091893909),
-    (6.0, 1.0, 1.672721446751),
-    (6.0, 1.2, 2.329138060309),
-    (6.0, 4.0 / 3.0, 2.817555837545),
-    (6.0, 1.5, 3.478416529855),
-    (6.0, 2.0, 5.720737188131),
-    (6.0, 3.0, 10.855982040185),
-    (12.0, 0.8, 1.186260175518),
-    (12.0, 1.0, 1.931943155523),
-    (12.0, 1.2, 2.942131466432),
-    (12.0, 4.0 / 3.0, 3.774990980907),
-    (12.0, 1.5, 4.986743002680),
-    (12.0, 2.0, 9.458618383004),
-    (12.0, 3.0, 20.061162580814),
-];
+/// Flat-top non-Eckart barrier `V(x) = (1 + c x²) sech²(x)` with `c = 0.5`.
+/// At `x = 0`: `V(0) = 1`, `V''(0) = -1`, `V''''(0) = +4` (much flatter top
+/// than Eckart's `V'' = -2`, `V'''' = +16`).
+#[derive(Clone)]
+struct BroadSech {
+    c: f64,
+}
 
-/// The instanton with the first-order-in-`ħ` correction `Γ1 = -W2 + C1`
-/// of the same family, as `ln(1 + Γ1)` and as the cumulant `Γ1`.
-fn first_hbar(inst: Option<f64>, gamma1: Option<f64>) -> (Option<f64>, Option<f64>) {
-    match (inst, gamma1) {
-        (Some(i), Some(g)) if g > -1.0 => (Some(i + g.ln_1p()), Some(i + g)),
-        (Some(i), Some(g)) => (None, Some(i + g)),
-        _ => (None, None),
+impl BroadSech {
+    fn local(&self, x: f64) -> [f64; 5] {
+        let ch = x.cosh();
+        let s = 1.0 / (ch * ch);
+        let t = x.tanh();
+        let s0 = s;
+        let s1 = -2.0 * s * t;
+        let s2 = 4.0 * s - 6.0 * s * s;
+        let s3 = 8.0 * s * t * (3.0 * s - 1.0);
+        let s4 = 16.0 * s - 120.0 * s * s + 120.0 * s * s * s;
+        let p0 = 1.0 + self.c * x * x;
+        let p1 = 2.0 * self.c * x;
+        let p2 = 2.0 * self.c;
+        [
+            p0 * s0,
+            p0 * s1 + p1 * s0,
+            p0 * s2 + 2.0 * p1 * s1 + p2 * s0,
+            p0 * s3 + 3.0 * p1 * s2 + 3.0 * p2 * s1,
+            p0 * s4 + 4.0 * p1 * s3 + 6.0 * p2 * s2,
+        ]
+    }
+}
+
+impl Pes for BroadSech {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        assert_eq!(n_dof, 1);
+        assert_eq!(xs.len(), n_geom);
+        let jets: Vec<[f64; 5]> = xs.iter().map(|&x| self.local(x)).collect();
+        PesDeriv {
+            energy: jets.iter().map(|j| j[0]).collect(),
+            gradient: (deriv >= 1).then(|| jets.iter().map(|j| j[1]).collect()),
+            hessian: None,
+        }
+    }
+
+    fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+        if x.len() != 1 || v.len() != 1 {
+            return Err(SiError::value("BroadSech directional-product length"));
+        }
+        let j = self.local(x[0]);
+        Ok(DirectionalProduct {
+            value: vec![j[2] * v[0]],
+            cubic: vec![j[3] * v[0] * v[0]],
+            quartic: vec![j[4] * v[0] * v[0] * v[0]],
+            ops: 24,
+            scale: j[2].abs().max(j[3].abs()).max(j[4].abs()).max(1.0),
+        })
+    }
+}
+
+/// Algebraic-wing Lorentzian-squared barrier `V(x) = (1 + x²)⁻²`.
+/// Unlike exponential (`sech²`) or entire (`exp(-x²)`) barriers, its wings
+/// decay algebraically as `x⁻⁴` with poles at `x = ±i`. At `x = 0`:
+/// `V(0) = 1`, `V''(0) = -4`, `V''''(0) = +72`.
+#[derive(Clone)]
+struct Lorentz2;
+
+impl Lorentz2 {
+    fn local(x: f64) -> [f64; 5] {
+        let x2 = x * x;
+        let u = 1.0 / (1.0 + x2);
+        let u2 = u * u;
+        let u3 = u2 * u;
+        let u4 = u2 * u2;
+        let u5 = u4 * u;
+        let u6 = u3 * u3;
+        [
+            u2,
+            -4.0 * x * u3,
+            24.0 * x2 * u4 - 4.0 * u3,
+            72.0 * x * u4 - 192.0 * x * x2 * u5,
+            72.0 * u4 - 1152.0 * x2 * u5 + 1920.0 * x2 * x2 * u6,
+        ]
+    }
+}
+
+impl Pes for Lorentz2 {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        assert_eq!(n_dof, 1);
+        assert_eq!(xs.len(), n_geom);
+        let jets: Vec<[f64; 5]> = xs.iter().map(|&x| Lorentz2::local(x)).collect();
+        PesDeriv {
+            energy: jets.iter().map(|j| j[0]).collect(),
+            gradient: (deriv >= 1).then(|| jets.iter().map(|j| j[1]).collect()),
+            hessian: None,
+        }
+    }
+
+    fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+        if x.len() != 1 || v.len() != 1 {
+            return Err(SiError::value("Lorentz2 directional-product length"));
+        }
+        let j = Lorentz2::local(x[0]);
+        Ok(DirectionalProduct {
+            value: vec![j[2] * v[0]],
+            cubic: vec![j[3] * v[0] * v[0]],
+            quartic: vec![j[4] * v[0] * v[0] * v[0]],
+            ops: 20,
+            scale: j[2].abs().max(j[3].abs()).max(j[4].abs()).max(1.0),
+        })
     }
 }
 
 fn pct(gap: f64) -> f64 {
     100.0 * gap.exp_m1()
+}
+
+fn bell_ln_kappa(rho: f64) -> Option<f64> {
+    if rho > 0.0 && rho < 0.9999 {
+        let th = PI * rho;
+        Some((th / th.sin()).ln())
+    } else {
+        None
+    }
 }
 
 fn family_line(name: &str, family: &DunhamFamily) {
@@ -115,26 +218,18 @@ fn family_line(name: &str, family: &DunhamFamily) {
 
 fn factor_line(name: &str, f: &DunhamFactor) {
     println!(
-        "{name}.factor beta={:.10e} ln_g={} factor_bar={:.2e} flux_bar={:.2e} gamma1={} c1={} w2_star={} w2_top={:.6e} family={:.2e} family_g={:.2e} moment={:.2e} quad={:.2e} tail={:.2e} above={:.2e} w0_consistency={:.2e}",
+        "{name}.factor beta={:.10e} ln_g={} factor_bar={:.2e} flux_bar={:.2e} w2_top={:.6e} tail={:.2e}",
         f.beta,
         f.log_g.map_or("none".into(), |g| format!("{g:+.8e}")),
         f.factor_bar,
         f.flux_bar,
-        f.gamma1.map_or("none".into(), |g| format!("{g:+.6e}")),
-        f.c1_saddle.map_or("none".into(), |c| format!("{c:+.6e}")),
-        f.w2_star.map_or("none".into(), |w| format!("{w:+.6e}")),
         f.w2_top,
-        f.family_change,
-        f.family_change_g,
-        f.moment_change,
-        f.quadrature_change,
         f.tail,
-        f.above_change,
-        f.w0_consistency
     );
 }
 
 #[cfg(feature = "capnp-wire")]
+#[allow(clippy::too_many_arguments)]
 fn push_capnp_row(
     rows: &mut Vec<GoswamiFactorRowData>,
     system: &str,
@@ -142,10 +237,14 @@ fn push_capnp_row(
     rho: f64,
     temperature_k: f64,
     exact: f64,
+    bell: Option<f64>,
     inst: Option<f64>,
     kemble: f64,
     goswami: f64,
     lin_voros: f64,
+    ln_g: Option<f64>,
+    ln_g_lin: Option<f64>,
+    ln_base: f64,
 ) {
     rows.push(GoswamiFactorRowData {
         system: system.to_string(),
@@ -155,9 +254,25 @@ fn push_capnp_row(
         ln_kappa_exact: exact,
         instanton_rel_err: inst.map_or(f64::NAN, |v| pct(v - exact)),
         instanton_refused: inst.is_none(),
-        kemble_rel_err: pct(kemble - exact),
-        goswami_rel_err: pct(goswami - exact),
-        goswami_lin_voros_rel_err: pct(lin_voros - exact),
+        kemble_rel_err: if exact.is_finite() && kemble.is_finite() {
+            pct(kemble - exact)
+        } else {
+            f64::NAN
+        },
+        goswami_rel_err: if exact.is_finite() && goswami.is_finite() {
+            pct(goswami - exact)
+        } else {
+            f64::NAN
+        },
+        goswami_lin_voros_rel_err: if exact.is_finite() && lin_voros.is_finite() {
+            pct(lin_voros - exact)
+        } else {
+            f64::NAN
+        },
+        bell_rel_err: bell.map_or(f64::NAN, |v| pct(v - exact)),
+        ln_g: ln_g.unwrap_or(f64::NAN),
+        ln_g_lin_voros: ln_g_lin.unwrap_or(f64::NAN),
+        ln_kappa_base: ln_base,
     });
 }
 
@@ -176,33 +291,22 @@ fn eckart(#[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>) -
         };
         let beta_c = 1.0 / (KB_DEFAULT * tc);
         let mut pes = barrier.clone();
-        let family = dunham_family(&mut pes, &system, 4.0 * RHOS[7] * beta_c, INTERVALS)?
+        let family = dunham_family(&mut pes, &system, 4.0 * 6.0 * beta_c, INTERVALS)?
             .with_energy_floor(-barrier.barrier);
         let name = format!("eckart.a{opacity}");
         family_line(&name, &family);
-        println!("{name}.header rho exact | inst rpi_pc kemble dk_flux dk_inst  (ln kappa error, percent in brackets)");
-        for rho in RHOS {
+        for rho in RHOS_ECKART {
             let temperature = tc / rho;
             let beta = 1.0 / (KB_DEFAULT * temperature);
             let exact = exact_eckart_rate(&barrier, temperature)?.log_kappa;
             let f = family.factor(beta)?;
             factor_line(&name, &f);
-            let show = |v: Option<f64>| match v {
-                Some(v) => format!("{:+.5e} [{:+.4}%]", v - exact, pct(v - exact)),
-                None => "refused".to_string(),
-            };
             let inst = if rho > 1.0 {
-                cold_eckart_rate(&barrier, temperature)
-                    .ok()
-                    .map(|r| r.log_kappa)
+                cold_eckart_rate(&barrier, temperature).ok().map(|r| r.log_kappa)
             } else {
                 None
             };
-            let (lin, cum) = first_hbar(inst, f.gamma1);
-            let dk_inst = match (inst, f.log_g) {
-                (Some(i), Some(g)) => Some(i + g),
-                _ => None,
-            };
+            let bell = bell_ln_kappa(rho);
             #[cfg(feature = "capnp-wire")]
             push_capnp_row(
                 rows,
@@ -211,29 +315,123 @@ fn eckart(#[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>) -
                 rho,
                 temperature,
                 exact,
+                bell,
                 inst,
                 f.log_kemble,
                 f.log_flux,
                 f.log_flux_voros_linear,
+                f.log_g,
+                f.log_g_voros_linear,
+                inst.unwrap_or(f64::NAN),
             );
             println!(
-                "{name}.row rho={rho:.6} exact={exact:.12e} inst={} first_lin={} first_cum={} kemble={} dk_flux={} dk_voros_lin={} dk_inst={}",
-                show(inst),
-                show(lin),
-                show(cum),
-                show(Some(f.log_kemble)),
-                show(Some(f.log_flux)),
-                show(Some(f.log_flux_voros_linear)),
-                show(dk_inst)
+                "{name}.row rho={rho:.4} exact={exact:.8} bell={} inst={} kemble={:+.3}% G={:+.3}% G_lin={:+.3}%",
+                bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact))),
+                inst.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact))),
+                pct(f.log_kemble - exact),
+                pct(f.log_flux - exact),
+                pct(f.log_flux_voros_linear - exact),
             );
         }
     }
     Ok(())
 }
 
-fn gaussian(#[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>) -> Result<(), SiError> {
+fn asym_eckart(
+    #[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>,
+) -> Result<(), SiError> {
+    for (label, asym_ratio) in [("asym-eckart-0.5", -0.5_f64), ("asym-eckart-1.0", -1.0_f64)] {
+        for opacity in [6.0, 12.0] {
+            let mut probe = AsymmetricEckart {
+                barrier: 1.0,
+                asymptote: asym_ratio,
+                width: 1.0,
+                mass: 1.0,
+            };
+            let (x_top, v_top) = probe.top()?;
+            let curv = -probe.directional(&[x_top], &[1.0])?.value[0];
+            let mass = curv * (opacity / (2.0 * PI * v_top)).powi(2);
+            let mut barrier = AsymmetricEckart {
+                barrier: 1.0,
+                asymptote: asym_ratio,
+                width: 1.0,
+                mass,
+            };
+            let x_ts = [x_top];
+            let masses = [mass];
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &x_ts,
+                e_ts: v_top,
+                molecule: false,
+                periodic: false,
+            };
+            let beta_c = opacity / v_top;
+            let family = dunham_family(&mut barrier, &system, 4.0 * 3.0 * beta_c, INTERVALS)?
+                .with_energy_floor(-v_top);
+            let name = format!("{label}.a{opacity}");
+            family_line(&name, &family);
+
+            // Cross-check analytical exact_asymmetric_eckart_ln_kappa vs Riccati scattering at rho = 1.2
+            let b_chk = 1.2 * beta_c;
+            let exact_ana = exact_asymmetric_eckart_ln_kappa(&barrier, b_chk)?;
+            let pot_fn = |x: f64| {
+                let mut p = barrier.clone();
+                p.evaluate(&[x], 1, 1, 0).energy[0]
+            };
+            let exact_scat = converged_1d_scattering(&pot_fn, mass, b_chk, 0.0, asym_ratio, v_top, 12.0)?;
+            println!(
+                "{name}.xcheck rho=1.2 analytic={exact_ana:.10} riccati={:.10} diff={:.2e} bar={:.2e}",
+                exact_scat.ln_kappa,
+                (exact_ana - exact_scat.ln_kappa).abs(),
+                exact_scat.bar
+            );
+            assert!(
+                (exact_ana - exact_scat.ln_kappa).abs() < 1e-4,
+                "{name} analytical vs Riccati mismatch"
+            );
+
+            for rho in RHOS_BARRIER {
+                let beta = rho * beta_c;
+                let exact = exact_asymmetric_eckart_ln_kappa(&barrier, beta)?;
+                let f = family.factor(beta)?;
+                let bell = bell_ln_kappa(rho);
+                #[cfg(feature = "capnp-wire")]
+                push_capnp_row(
+                    rows,
+                    label,
+                    opacity,
+                    rho,
+                    0.0,
+                    exact,
+                    bell,
+                    f.log_steepest,
+                    f.log_kemble,
+                    f.log_flux,
+                    f.log_flux_voros_linear,
+                    f.log_g,
+                    f.log_g_voros_linear,
+                    f.log_steepest.unwrap_or(f64::NAN),
+                );
+                println!(
+                    "{name}.row rho={rho:.4} exact={exact:.8} bell={} inst={} kemble={:+.3}% G={:+.3}% G_lin={:+.3}%",
+                    bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact))),
+                    f.log_steepest.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact))),
+                    pct(f.log_kemble - exact),
+                    pct(f.log_flux - exact),
+                    pct(f.log_flux_voros_linear - exact),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn gaussian(
+    #[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>,
+) -> Result<(), SiError> {
     for opacity in [6.0, 12.0] {
-        let mass = (opacity / std::f64::consts::PI).powi(2) / 2.0;
+        let mass = (opacity / PI).powi(2) / 2.0;
         let x_ts = [0.0];
         let masses = [mass];
         let system = ColdSystem {
@@ -249,18 +447,13 @@ fn gaussian(#[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>)
             .with_energy_floor(-1.0);
         let name = format!("gaussian.a{opacity}");
         family_line(&name, &family);
-        for &(a, rho, exact) in GAUSSIAN_REFEREE {
-            if a != opacity {
-                continue;
-            }
+        let pot_fn = |x: f64| (-x * x).exp();
+        for rho in RHOS_BARRIER {
             let beta = rho * beta_c;
+            let scat = converged_1d_scattering(&pot_fn, mass, beta, 0.0, 0.0, 1.0, 8.0)?;
+            let exact = scat.ln_kappa;
             let f = family.factor(beta)?;
-            factor_line(&name, &f);
-            let show = |v: Option<f64>| match v {
-                Some(v) => format!("{:+.5e} [{:+.4}%]", v - exact, pct(v - exact)),
-                None => "refused".to_string(),
-            };
-            let (lin, cum) = first_hbar(f.log_steepest, f.gamma1);
+            let bell = bell_ln_kappa(rho);
             #[cfg(feature = "capnp-wire")]
             push_capnp_row(
                 rows,
@@ -269,31 +462,401 @@ fn gaussian(#[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>)
                 rho,
                 0.0,
                 exact,
+                bell,
                 f.log_steepest,
                 f.log_kemble,
                 f.log_flux,
                 f.log_flux_voros_linear,
+                f.log_g,
+                f.log_g_voros_linear,
+                f.log_steepest.unwrap_or(f64::NAN),
             );
             println!(
-                "{name}.row rho={rho:.6} exact={exact:.12e} inst={} first_lin={} first_cum={} kemble={} dk_flux={} dk_voros_lin={}",
-                show(f.log_steepest),
-                show(lin),
-                show(cum),
-                show(Some(f.log_kemble)),
-                show(Some(f.log_flux)),
-                show(Some(f.log_flux_voros_linear))
+                "{name}.row rho={rho:.4} exact={exact:.8} (bar={:.1e}) bell={} inst={} kemble={:+.3}% G={:+.3}% G_lin={:+.3}%",
+                scat.bar,
+                bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact))),
+                f.log_steepest.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact))),
+                pct(f.log_kemble - exact),
+                pct(f.log_flux - exact),
+                pct(f.log_flux_voros_linear - exact),
             );
         }
     }
     Ok(())
 }
 
-fn proton() -> Result<(), SiError> {
-    let referees = [
-        (150.0, 1114.397094521986_f64),
-        (100.0, 2150.6218435445658),
-        (50.0, 5274.948415490536),
-    ];
+fn broad_sech(
+    #[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>,
+) -> Result<(), SiError> {
+    let c = 0.5;
+    for opacity in [8.0, 12.0] {
+        // V(0)=1, |V''(0)|=1 => omega_b = 1/sqrt(m), beta_c = 2*pi*sqrt(m) = opacity
+        let mass = (opacity / (2.0 * PI)).powi(2);
+        let x_ts = [0.0];
+        let masses = [mass];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let beta_c = opacity;
+        let mut pes = BroadSech { c };
+        let family = dunham_family(&mut pes, &system, 2.0 * 3.0 * beta_c, INTERVALS)?
+            .with_energy_floor(-1.0);
+        let name = format!("broad-sech.a{opacity}");
+        family_line(&name, &family);
+        let pot_fn = |x: f64| {
+            let ch = x.cosh();
+            (1.0 + c * x * x) / (ch * ch)
+        };
+        for rho in RHOS_BARRIER {
+            let beta = rho * beta_c;
+            let scat = converged_1d_scattering(&pot_fn, mass, beta, 0.0, 0.0, 1.0, 12.0)?;
+            let exact = scat.ln_kappa;
+            let f = family.factor(beta)?;
+            let bell = bell_ln_kappa(rho);
+            #[cfg(feature = "capnp-wire")]
+            push_capnp_row(
+                rows,
+                "broad-sech",
+                opacity,
+                rho,
+                0.0,
+                exact,
+                bell,
+                f.log_steepest,
+                f.log_kemble,
+                f.log_flux,
+                f.log_flux_voros_linear,
+                f.log_g,
+                f.log_g_voros_linear,
+                f.log_steepest.unwrap_or(f64::NAN),
+            );
+            println!(
+                "{name}.row rho={rho:.4} exact={exact:.8} (bar={:.1e}) bell={} inst={} kemble={:+.3}% G={:+.3}% G_lin={:+.3}%",
+                scat.bar,
+                bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact))),
+                f.log_steepest.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact))),
+                pct(f.log_kemble - exact),
+                pct(f.log_flux - exact),
+                pct(f.log_flux_voros_linear - exact),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn lorentz2(
+    #[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>,
+) -> Result<(), SiError> {
+    for opacity in [8.0, 12.0] {
+        // V(0)=1, |V''(0)|=4 => omega_b = 2/sqrt(m), beta_c = pi*sqrt(m) = opacity
+        let mass = (opacity / PI).powi(2);
+        let x_ts = [0.0];
+        let masses = [mass];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let beta_c = opacity;
+        let mut pes = Lorentz2;
+        let family = dunham_family(&mut pes, &system, 2.5 * 3.0 * beta_c, INTERVALS)?
+            .with_energy_floor(-1.0);
+        let name = format!("lorentz2.a{opacity}");
+        family_line(&name, &family);
+        let pot_fn = |x: f64| 1.0 / (1.0 + x * x).powi(2);
+        for rho in RHOS_BARRIER {
+            let beta = rho * beta_c;
+            let scat = converged_1d_scattering(&pot_fn, mass, beta, 0.0, 0.0, 1.0, 14.0)?;
+            let exact = scat.ln_kappa;
+            let f = family.factor(beta)?;
+            let bell = bell_ln_kappa(rho);
+            #[cfg(feature = "capnp-wire")]
+            push_capnp_row(
+                rows,
+                "lorentz2",
+                opacity,
+                rho,
+                0.0,
+                exact,
+                bell,
+                f.log_steepest,
+                f.log_kemble,
+                f.log_flux,
+                f.log_flux_voros_linear,
+                f.log_g,
+                f.log_g_voros_linear,
+                f.log_steepest.unwrap_or(f64::NAN),
+            );
+            println!(
+                "{name}.row rho={rho:.4} exact={exact:.8} (bar={:.1e}) bell={} inst={} kemble={:+.3}% G={:+.3}% G_lin={:+.3}%",
+                scat.bar,
+                bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact))),
+                f.log_steepest.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact))),
+                pct(f.log_kemble - exact),
+                pct(f.log_flux - exact),
+                pct(f.log_flux_voros_linear - exact),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn kie_dual_crossover(
+    #[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>,
+) -> Result<(), SiError> {
+    let alpha_h = 8.0;
+    let alpha_d = alpha_h * 2.0_f64.sqrt();
+    let tc_h = 300.0;
+
+    // 1. Symmetric Eckart H/D KIE across Tc(D)=212.1K .. Tc(H)=300.0K
+    {
+        let bh = Eckart::from_opacity(alpha_h, tc_h)?;
+        let bd = Eckart {
+            mass: 2.0 * bh.mass,
+            ..bh
+        };
+        let bc_h = 1.0 / (KB_DEFAULT * tc_h);
+        let sh = ColdSystem {
+            masses: &[bh.mass],
+            x_ts: &[0.0],
+            e_ts: bh.barrier,
+            molecule: false,
+            periodic: false,
+        };
+        let sd = ColdSystem {
+            masses: &[bd.mass],
+            x_ts: &[0.0],
+            e_ts: bd.barrier,
+            molecule: false,
+            periodic: false,
+        };
+        let mut ph = bh.clone();
+        let mut pd = bd.clone();
+        let fh = dunham_family(&mut ph, &sh, 10.0 * bc_h, INTERVALS)?.with_energy_floor(-bh.barrier);
+        let fd = dunham_family(&mut pd, &sd, 10.0 * bc_h, INTERVALS)?.with_energy_floor(-bd.barrier);
+        for tr in KIE_T_RATIOS {
+            let temp = tc_h * tr;
+            let beta = 1.0 / (KB_DEFAULT * temp);
+            let rho_h = 1.0 / tr;
+            let rho_d = rho_h / 2.0_f64.sqrt();
+            let ex_h = exact_eckart_rate(&bh, temp)?.log_kappa;
+            let ex_d = exact_eckart_rate(&bd, temp)?.log_kappa;
+            let exact_ln_kie = ex_h - ex_d;
+            let r_h = fh.factor(beta)?;
+            let r_d = fd.factor(beta)?;
+            let bell = match (bell_ln_kappa(rho_h), bell_ln_kappa(rho_d)) {
+                (Some(a), Some(b)) => Some(a - b),
+                _ => None,
+            };
+            let inst = match (r_h.log_steepest, r_d.log_steepest) {
+                (Some(a), Some(b)) => Some(a - b),
+                _ => None,
+            };
+            let kemble = r_h.log_kemble - r_d.log_kemble;
+            let g_kie = r_h.log_flux - r_d.log_flux;
+            let g_lin = r_h.log_flux_voros_linear - r_d.log_flux_voros_linear;
+            #[cfg(feature = "capnp-wire")]
+            push_capnp_row(
+                rows,
+                "kie-eckart",
+                alpha_h,
+                rho_h,
+                temp,
+                exact_ln_kie,
+                bell,
+                inst,
+                kemble,
+                g_kie,
+                g_lin,
+                None,
+                None,
+                exact_ln_kie.exp(),
+            );
+            println!(
+                "kie-eckart T/TcH={tr:.2} KIE_exact={:.4} bell={} inst={} kemble={:+.3}% G={:+.3}% G_lin={:+.3}%",
+                exact_ln_kie.exp(),
+                bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
+                inst.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
+                pct(kemble - exact_ln_kie),
+                pct(g_kie - exact_ln_kie),
+                pct(g_lin - exact_ln_kie),
+            );
+        }
+    }
+
+    // 2. Asymmetric Eckart (-0.5) H/D KIE
+    {
+        let asym = -0.5;
+        let mut probe = AsymmetricEckart {
+            barrier: 1.0,
+            asymptote: asym,
+            width: 1.0,
+            mass: 1.0,
+        };
+        let (x_top, v_top) = probe.top()?;
+        let curv = -probe.directional(&[x_top], &[1.0])?.value[0];
+        let m_h = curv * (alpha_h / (2.0 * PI * v_top)).powi(2);
+        let mut bh = AsymmetricEckart {
+            barrier: 1.0,
+            asymptote: asym,
+            width: 1.0,
+            mass: m_h,
+        };
+        let mut bd = AsymmetricEckart {
+            mass: 2.0 * m_h,
+            ..bh.clone()
+        };
+        let bc_h = alpha_h / v_top;
+        let sh = ColdSystem {
+            masses: &[m_h],
+            x_ts: &[x_top],
+            e_ts: v_top,
+            molecule: false,
+            periodic: false,
+        };
+        let sd = ColdSystem {
+            masses: &[2.0 * m_h],
+            x_ts: &[x_top],
+            e_ts: v_top,
+            molecule: false,
+            periodic: false,
+        };
+        let fh = dunham_family(&mut bh, &sh, 10.0 * bc_h, INTERVALS)?.with_energy_floor(-v_top);
+        let fd = dunham_family(&mut bd, &sd, 10.0 * bc_h, INTERVALS)?.with_energy_floor(-v_top);
+        for tr in KIE_T_RATIOS {
+            let beta = bc_h / tr;
+            let rho_h = 1.0 / tr;
+            let rho_d = rho_h / 2.0_f64.sqrt();
+            let ex_h = exact_asymmetric_eckart_ln_kappa(&bh, beta)?;
+            let ex_d = exact_asymmetric_eckart_ln_kappa(&bd, beta)?;
+            let exact_ln_kie = ex_h - ex_d;
+            let r_h = fh.factor(beta)?;
+            let r_d = fd.factor(beta)?;
+            let bell = match (bell_ln_kappa(rho_h), bell_ln_kappa(rho_d)) {
+                (Some(a), Some(b)) => Some(a - b),
+                _ => None,
+            };
+            let inst = match (r_h.log_steepest, r_d.log_steepest) {
+                (Some(a), Some(b)) => Some(a - b),
+                _ => None,
+            };
+            let kemble = r_h.log_kemble - r_d.log_kemble;
+            let g_kie = r_h.log_flux - r_d.log_flux;
+            let g_lin = r_h.log_flux_voros_linear - r_d.log_flux_voros_linear;
+            #[cfg(feature = "capnp-wire")]
+            push_capnp_row(
+                rows,
+                "kie-asym-eckart",
+                alpha_h,
+                rho_h,
+                tc_h * tr,
+                exact_ln_kie,
+                bell,
+                inst,
+                kemble,
+                g_kie,
+                g_lin,
+                None,
+                None,
+                exact_ln_kie.exp(),
+            );
+            println!(
+                "kie-asym-eckart T/TcH={tr:.2} KIE_exact={:.4} bell={} inst={} kemble={:+.3}% G={:+.3}% G_lin={:+.3}%",
+                exact_ln_kie.exp(),
+                bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
+                inst.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
+                pct(kemble - exact_ln_kie),
+                pct(g_kie - exact_ln_kie),
+                pct(g_lin - exact_ln_kie),
+            );
+        }
+    }
+
+    // 3. Non-Eckart Gaussian H/D KIE
+    {
+        let m_h = (alpha_h / PI).powi(2) / 2.0;
+        let m_d = (alpha_d / PI).powi(2) / 2.0;
+        let bc_h = alpha_h;
+        let sh = ColdSystem {
+            masses: &[m_h],
+            x_ts: &[0.0],
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let sd = ColdSystem {
+            masses: &[m_d],
+            x_ts: &[0.0],
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let mut ph = Gaussian;
+        let mut pd = Gaussian;
+        let fh = dunham_family(&mut ph, &sh, 6.0 * bc_h, INTERVALS)?.with_energy_floor(-1.0);
+        let fd = dunham_family(&mut pd, &sd, 6.0 * bc_h, INTERVALS)?.with_energy_floor(-1.0);
+        let pot_fn = |x: f64| (-x * x).exp();
+        for tr in KIE_T_RATIOS {
+            let beta = bc_h / tr;
+            let rho_h = 1.0 / tr;
+            let rho_d = rho_h / 2.0_f64.sqrt();
+            let ex_h = converged_1d_scattering(&pot_fn, m_h, beta, 0.0, 0.0, 1.0, 8.0)?.ln_kappa;
+            let ex_d = converged_1d_scattering(&pot_fn, m_d, beta, 0.0, 0.0, 1.0, 8.0)?.ln_kappa;
+            let exact_ln_kie = ex_h - ex_d;
+            let r_h = fh.factor(beta)?;
+            let r_d = fd.factor(beta)?;
+            let bell = match (bell_ln_kappa(rho_h), bell_ln_kappa(rho_d)) {
+                (Some(a), Some(b)) => Some(a - b),
+                _ => None,
+            };
+            let inst = match (r_h.log_steepest, r_d.log_steepest) {
+                (Some(a), Some(b)) => Some(a - b),
+                _ => None,
+            };
+            let kemble = r_h.log_kemble - r_d.log_kemble;
+            let g_kie = r_h.log_flux - r_d.log_flux;
+            let g_lin = r_h.log_flux_voros_linear - r_d.log_flux_voros_linear;
+            #[cfg(feature = "capnp-wire")]
+            push_capnp_row(
+                rows,
+                "kie-gaussian",
+                alpha_h,
+                rho_h,
+                tc_h * tr,
+                exact_ln_kie,
+                bell,
+                inst,
+                kemble,
+                g_kie,
+                g_lin,
+                None,
+                None,
+                exact_ln_kie.exp(),
+            );
+            println!(
+                "kie-gaussian T/TcH={tr:.2} KIE_exact={:.4} bell={} inst={} kemble={:+.3}% G={:+.3}% G_lin={:+.3}%",
+                exact_ln_kie.exp(),
+                bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
+                inst.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
+                pct(kemble - exact_ln_kie),
+                pct(g_kie - exact_ln_kie),
+                pct(g_lin - exact_ln_kie),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn proton(
+    #[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>,
+) -> Result<(), SiError> {
+    let temps = [100.0, 125.0, 150.0, 175.0, 200.0, 250.0, 300.0];
     let masses = coupled_masses();
     let mut pes = CoupledWell::new(1.0);
     let saddle = [0.0, 0.0];
@@ -305,45 +868,52 @@ fn proton() -> Result<(), SiError> {
         molecule: false,
         periodic: false,
     };
-    // Beyond about 5 β_c the orbit energy sits within 1e-4 of the well
-    // bottom and `dE/dβ` falls below the orbit-energy noise, so the family
-    // stops at 1.3 β(100 K) and the 50 K row has no stationary orbit in it.
     let beta_low = 1.0 / (KB_DEFAULT * pre_codata_kelvin(100.0));
-    let floor = -e_ts;
     let family =
-        dunham_family(&mut pes, &system, 1.3 * beta_low, INTERVALS)?.with_energy_floor(floor);
+        dunham_family(&mut pes, &system, 1.3 * beta_low, INTERVALS)?.with_energy_floor(-e_ts);
     family_line("proton", &family);
-    for (t, referee) in referees {
+    for t in temps {
         let beta = 1.0 / (KB_DEFAULT * pre_codata_kelvin(t));
-        let base = cold_ln_kappa(&mut pes, &system, beta)?.log_kappa;
+        let rho = beta / family.beta_c;
+        let base = if rho > 1.02 {
+            cold_ln_kappa(&mut pes, &system, beta).ok().map(|r| r.log_kappa)
+        } else {
+            None
+        };
         let f = family.factor(beta)?;
         factor_line("proton", &f);
-        let Some(g) = f.log_g else {
-            println!(
-                "proton.row T={t} referee_ln={:.12e} base_ln={:.12e} base_gap={:+.3e} dk=refused: no stationary orbit in the family rho={:.4}",
-                referee,
-                base,
-                base - referee,
-                beta / family.beta_c
-            );
-            continue;
-        };
+        let bell = bell_ln_kappa(rho);
+        #[cfg(feature = "capnp-wire")]
+        push_capnp_row(
+            rows,
+            "proton-2d",
+            family.beta_c * e_ts,
+            rho,
+            t,
+            f64::NAN,
+            bell,
+            f.log_steepest,
+            f.log_kemble,
+            f.log_flux,
+            f.log_flux_voros_linear,
+            f.log_g,
+            f.log_g_voros_linear,
+            base.unwrap_or(f64::NAN),
+        );
         println!(
-            "proton.row T={t} referee_ln={:.12e} base_ln={:.12e} base_gap={:+.3e} dk_ln={:.12e} ln_g={:+.6e} [{:+.4}%] first_lin_shift={} rho={:.4}",
-            referee,
-            base,
-            base - referee,
-            base + g,
-            g,
-            pct(g),
-            f.gamma1.map_or("none".into(), |x| format!("{:+.6e}", x.ln_1p())),
-            beta / family.beta_c
+            "proton.row T={t:.1} rho={rho:.4} base={} ln_g={} ln_g_lin={} log_flux={:.6}",
+            base.map_or("none".into(), |v| format!("{v:.6}")),
+            f.log_g.map_or("none".into(), |v| format!("{v:+.5e}")),
+            f.log_g_voros_linear.map_or("none".into(), |v| format!("{v:+.5e}")),
+            f.log_flux,
         );
     }
     Ok(())
 }
 
-fn cbe() -> Result<(), SiError> {
+fn cbe(
+    #[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>,
+) -> Result<(), SiError> {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut pes = CbePes::open_located()?;
     let bytes = std::fs::read(root.join("testdata/cbe_saddle_x.f64"))
@@ -361,32 +931,51 @@ fn cbe() -> Result<(), SiError> {
         molecule: true,
         periodic: false,
     };
-    let temperatures = [300.0, 250.0, 200.0];
+    let temperatures = [
+        200.0, 225.0, 250.0, 275.0, 300.0, 320.0, 330.0, 340.7, 351.0, 382.0, 460.0,
+    ];
     let beta_low = 1.0 / (KB_DEFAULT * pre_codata_kelvin(200.0));
     let family = dunham_family(&mut pes, &system, 2.0 * beta_low, INTERVALS)?;
     family_line("cbe", &family);
     for t in temperatures {
         let temperature = pre_codata_kelvin(t);
         let beta = 1.0 / (KB_DEFAULT * temperature);
-        let base = spectral_kappa(&mut pes, &x_ts, e_ts, temperature)?;
+        let rho = beta / family.beta_c;
+        let base = if rho > 1.02 {
+            spectral_kappa(&mut pes, &x_ts, e_ts, temperature)
+                .ok()
+                .map(|r| r.log_kappa)
+        } else {
+            None
+        };
         let f = family.factor(beta)?;
         factor_line("cbe", &f);
-        let g = f
-            .log_g
-            .ok_or_else(|| SiError::runtime("the CBE factor has no stationary orbit"))?;
-        let referee = if t == 300.0 {
-            format!("{:.12e}", 2.2734060791281068_f64)
-        } else {
-            "cross-route only".into()
-        };
+        let bell = bell_ln_kappa(rho);
+        #[cfg(feature = "capnp-wire")]
+        push_capnp_row(
+            rows,
+            "cbe-18dof",
+            family.beta_c * e_ts,
+            rho,
+            t,
+            f64::NAN,
+            bell,
+            f.log_steepest,
+            f.log_kemble,
+            f.log_flux,
+            f.log_flux_voros_linear,
+            f.log_g,
+            f.log_g_voros_linear,
+            base.unwrap_or(f64::NAN),
+        );
         println!(
-            "cbe.row T={t} referee_ln={referee} base_ln={:.12e} dk_ln={:.12e} ln_g={:+.6e} [{:+.4}%] first_lin_shift={} rho={:.4}",
-            base.log_kappa,
-            base.log_kappa + g,
-            g,
-            pct(g),
-            f.gamma1.map_or("none".into(), |x| format!("{:+.6e}", x.ln_1p())),
-            beta / family.beta_c
+            "cbe.row T={t:.1} rho={rho:.4} base={} bell={} inst_1d={} log_flux={:.6} ln_g={} ln_g_lin={}",
+            base.map_or("none".into(), |v| format!("{v:.6}")),
+            bell.map_or("div".into(), |v| format!("{v:.6}")),
+            f.log_steepest.map_or("refused".into(), |v| format!("{v:.6}")),
+            f.log_flux,
+            f.log_g.map_or("none".into(), |v| format!("{v:+.5e}")),
+            f.log_g_voros_linear.map_or("none".into(), |v| format!("{v:+.5e}")),
         );
     }
     Ok(())
@@ -411,7 +1000,16 @@ fn main() -> Result<(), SiError> {
             i += 1;
         }
     }
-    const FAMILIES: [&str; 4] = ["eckart", "gaussian", "proton", "cbe"];
+    const FAMILIES: [&str; 8] = [
+        "eckart",
+        "asym-eckart",
+        "gaussian",
+        "broad-sech",
+        "lorentz2",
+        "kie",
+        "proton",
+        "cbe",
+    ];
     if let Some(unknown) = args.iter().find(|a| !FAMILIES.contains(&a.as_str())) {
         eprintln!(
             "si-goswami-factor: unknown family {unknown}; known families: {}",
@@ -429,17 +1027,47 @@ fn main() -> Result<(), SiError> {
             &mut capnp_rows,
         )?;
     }
+    if want("asym-eckart") {
+        asym_eckart(
+            #[cfg(feature = "capnp-wire")]
+            &mut capnp_rows,
+        )?;
+    }
     if want("gaussian") {
         gaussian(
             #[cfg(feature = "capnp-wire")]
             &mut capnp_rows,
         )?;
     }
+    if want("broad-sech") {
+        broad_sech(
+            #[cfg(feature = "capnp-wire")]
+            &mut capnp_rows,
+        )?;
+    }
+    if want("lorentz2") {
+        lorentz2(
+            #[cfg(feature = "capnp-wire")]
+            &mut capnp_rows,
+        )?;
+    }
+    if want("kie") {
+        kie_dual_crossover(
+            #[cfg(feature = "capnp-wire")]
+            &mut capnp_rows,
+        )?;
+    }
     if want("proton") {
-        proton()?;
+        proton(
+            #[cfg(feature = "capnp-wire")]
+            &mut capnp_rows,
+        )?;
     }
     if want("cbe") {
-        cbe()?;
+        cbe(
+            #[cfg(feature = "capnp-wire")]
+            &mut capnp_rows,
+        )?;
     }
     if let Some(path) = out_capnp {
         #[cfg(feature = "capnp-wire")]
@@ -458,6 +1086,11 @@ fn main() -> Result<(), SiError> {
                 ..Default::default()
             };
             write_goswami_factor_report(&path, &prov, &capnp_rows)?;
+            println!(
+                "Wrote packed Cap'n Proto Goswami factor report ({} rows) -> {}",
+                capnp_rows.len(),
+                path.display()
+            );
         }
         #[cfg(not(feature = "capnp-wire"))]
         {

@@ -168,11 +168,12 @@ pub use linalg::{eigh, eigvalsh_values, ldl_logabs_inertia, lu_logabs};
 pub use units::{ANGSTROM_TO_BOHR as BOHR_PER_ANGSTROM, EV_TO_HARTREE as HARTREE_PER_EV};
 
 pub use acc1x::{
-    asymmetric_eckart_rate, converged_asymmetric_scattering, converged_eckart_morse,
-    converged_symmetric_scattering, continuum_eckart_transmission, eckart_morse_rate,
-    morse_reactant_gamma, paper_eckart, paper_tst_rate, rank_absolute_errors, resolve_error_sign,
-    symmetric_eckart_rate, transverse_jet, transverse_jet_at_nodes, uncoupled_transmission,
-    Acc1xErrorSign, Acc1xRanking, Acc1xRate, Acc1xTerm, PaperEckart, ScatteringRate, TransverseJet,
+    asymmetric_eckart_rate, converged_1d_scattering, converged_asymmetric_scattering,
+    converged_eckart_morse, converged_symmetric_scattering, continuum_eckart_transmission,
+    eckart_morse_rate, exact_asymmetric_eckart_ln_kappa, morse_reactant_gamma, paper_eckart,
+    paper_tst_rate, rank_absolute_errors, resolve_error_sign, symmetric_eckart_rate,
+    transverse_jet, transverse_jet_at_nodes, uncoupled_transmission, Acc1xErrorSign, Acc1xRanking,
+    Acc1xRate, Acc1xTerm, PaperEckart, ScatteringRate, TransverseJet,
 };
 pub use action::{action_solver_step, choose_action_stepper, ActionStepper};
 pub use cartesian::{cartesian_lbfgs_steps, PesObjective};

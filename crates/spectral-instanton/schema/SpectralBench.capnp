@@ -101,6 +101,10 @@ struct GoswamiFactorRow {
   kembleRelErr @7 :Float64;
   goswamiRelErr @8 :Float64;
   goswamiLinVorosRelErr @9 :Float64;
+  bellRelErr @10 :Float64;
+  lnG @11 :Float64;
+  lnGLinVoros @12 :Float64;
+  lnKappaBase @13 :Float64;
 }
 
 struct GoswamiFactorReport {

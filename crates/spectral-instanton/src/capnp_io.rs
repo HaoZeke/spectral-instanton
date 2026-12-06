@@ -104,6 +104,10 @@ pub struct GoswamiFactorRowData {
     pub kemble_rel_err: f64,
     pub goswami_rel_err: f64,
     pub goswami_lin_voros_rel_err: f64,
+    pub bell_rel_err: f64,
+    pub ln_g: f64,
+    pub ln_g_lin_voros: f64,
+    pub ln_kappa_base: f64,
 }
 
 fn fill_provenance(
@@ -370,6 +374,10 @@ pub fn write_goswami_factor_report(
             item.set_kemble_rel_err(row.kemble_rel_err);
             item.set_goswami_rel_err(row.goswami_rel_err);
             item.set_goswami_lin_voros_rel_err(row.goswami_lin_voros_rel_err);
+            item.set_bell_rel_err(row.bell_rel_err);
+            item.set_ln_g(row.ln_g);
+            item.set_ln_g_lin_voros(row.ln_g_lin_voros);
+            item.set_ln_kappa_base(row.ln_kappa_base);
         }
     }
     write_packed_atomic(path, &msg)
