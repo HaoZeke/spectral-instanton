@@ -33,7 +33,7 @@ use std::sync::{Arc, Barrier, Mutex, OnceLock};
 use std::time::Instant;
 
 use libloading::Library;
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use ndarray::{Array1, Array2, ArrayView2};
 use rayon::prelude::*;
 
 use crate::chirped_hill::{
@@ -175,7 +175,7 @@ pub fn active_thread_policy(n_ranks: usize, n_threads: usize) -> String {
 /// Coordinated OpenMP + Rayon thread pool for a single MPI rank or process.
 pub struct HpcThreadPool {
     n_threads: usize,
-    pool: rayon::ThreadPool,
+    pool: Option<rayon::ThreadPool>,
 }
 
 impl HpcThreadPool {
@@ -188,7 +188,20 @@ impl HpcThreadPool {
             .num_threads(n_threads)
             .build()
             .map_err(|e| SiError::runtime(format!("rayon ThreadPoolBuilder: {e}")))?;
-        Ok(Self { n_threads, pool })
+        Ok(Self {
+            n_threads,
+            pool: Some(pool),
+        })
+    }
+
+    /// Lightweight inline execution handle that runs closures on the calling
+    /// thread without spawning an OS thread pool or mutating `omp_set_num_threads`.
+    #[must_use]
+    pub fn inline_single() -> Self {
+        Self {
+            n_threads: 1,
+            pool: None,
+        }
     }
 
     /// Build a thread pool from `RAYON_NUM_THREADS` / `OMP_NUM_THREADS`, or `1`
@@ -215,7 +228,10 @@ impl HpcThreadPool {
         OP: FnOnce() -> R + Send,
         R: Send,
     {
-        self.pool.install(op)
+        match &self.pool {
+            Some(pool) => pool.install(op),
+            None => op(),
+        }
     }
 }
 
@@ -991,225 +1007,104 @@ pub fn chirped_cosine_hill_hpc<P: Pes + Clone + Send + Sync>(
         }
     }
 
+    // Kronecker–Mercer 1D spectral decomposition of the whitened reference kinetic operator:
+    //   K̃_{1D} = G_{1D}^{−1/2} K_{1D} G_{1D}^{−1/2} = Q_{1D} diag(μ_0, ..., μ_{N−1}) Q_{1D}^T,
+    //   Φ̃ = G_{1D}^{−1/2} Φ,   Φ̂ = Q_{1D}^T Φ̃.
+    let k_1d_tmp = k_1d.dot(&g_inv_sqrt);
+    let mut k_tilde_1d = g_inv_sqrt.dot(&k_1d_tmp);
+    for r in 0..n_modes {
+        for c in (r + 1)..n_modes {
+            let mean = 0.5 * (k_tilde_1d[(r, c)] + k_tilde_1d[(c, r)]);
+            k_tilde_1d[(r, c)] = mean;
+            k_tilde_1d[(c, r)] = mean;
+        }
+    }
+    let (mu_1d, q_1d) = symmetric_eigh(k_tilde_1d.view()).map_err(map_saddle_err)?;
+    let phi_tilde = g_inv_sqrt.dot(&phi);
+    let phi_hat = q_1d.t().dot(&phi_tilde);
+
+    // Assemble the whitened Hill operator H̃ = (G_{1D}^{−1/2} ⊗ I_D) A (G_{1D}^{−1/2} ⊗ I_D)
+    // directly in one pass across MPI ranks and Rayon threads using Φ̃ = G_{1D}^{−1/2} Φ.
     let total_dim = n_modes * dof;
     let k_range = block_range(n_modes, comm.size(), comm.rank());
-    let mut a_flat = vec![0.0; total_dim * total_dim];
-    let mut a0_flat = vec![0.0; total_dim * total_dim];
+    let mut h_flat = vec![0.0; total_dim * total_dim];
     if !k_range.is_empty() {
-        let row_blocks: Vec<(usize, Vec<f64>, Vec<f64>)> = pool.install(|| {
+        let row_blocks: Vec<(usize, Vec<f64>)> = pool.install(|| {
             (k_range.start..k_range.end)
                 .into_par_iter()
                 .map(|k| {
-                    let mut a_rows = vec![0.0; dof * total_dim];
-                    let mut a0_rows = vec![0.0; dof * total_dim];
-                    for l in 0..n_modes {
-                        let k_val = k_1d[(k, l)];
-                        let g_val = g_1d[(k, l)];
+                    let mut h_rows = vec![0.0; dof * total_dim];
+                    for l in k..n_modes {
+                        let kt_val = k_tilde_1d[(k, l)];
                         for alpha in 0..dof {
                             for beta in 0..dof {
-                                let mut v_sum = 0.0;
-                                // Sum m in canonical order 0..m_nodes
+                                let mut vt_sum = 0.0;
                                 for m in 0..m_nodes {
-                                    v_sum += weights[m]
+                                    vt_sum += weights[m]
                                         * jac_nodes[m]
                                         * hessians[m][(alpha, beta)]
-                                        * phi[(k, m)]
-                                        * phi[(l, m)];
+                                        * phi_tilde[(k, m)]
+                                        * phi_tilde[(l, m)];
                                 }
-                                let kinetic = if alpha == beta { k_val } else { 0.0 };
+                                let kt_kinetic = if alpha == beta { kt_val } else { 0.0 };
                                 let col = l * dof + beta;
-                                let av = kinetic + v_sum;
-                                let a0v = kinetic + g_val * reference_hessian[(alpha, beta)];
-                                a_rows[alpha * total_dim + col] = if av == 0.0 { 0.0 } else { av };
-                                a0_rows[alpha * total_dim + col] =
-                                    if a0v == 0.0 { 0.0 } else { a0v };
+                                let hv = kt_kinetic + vt_sum;
+                                h_rows[alpha * total_dim + col] = if hv == 0.0 { 0.0 } else { hv };
                             }
                         }
                     }
-                    (k, a_rows, a0_rows)
+                    (k, h_rows)
                 })
                 .collect()
         });
-        for (k, ar, a0r) in row_blocks {
+        for (k, hr) in row_blocks {
             let off = k * dof * total_dim;
-            a_flat[off..off + dof * total_dim].copy_from_slice(&ar);
-            a0_flat[off..off + dof * total_dim].copy_from_slice(&a0r);
+            h_flat[off..off + dof * total_dim].copy_from_slice(&hr);
         }
     }
-    comm.allreduce_sum_f64_in_place(&mut a_flat)?;
-    comm.allreduce_sum_f64_in_place(&mut a0_flat)?;
+    comm.allreduce_sum_f64_in_place(&mut h_flat)?;
 
     // Symmetrize identically to chirped_cosine_hill (upper triangle copied to lower)
-    let mut a_mat = Array2::zeros((total_dim, total_dim));
-    let mut a0_mat = Array2::zeros((total_dim, total_dim));
+    let mut h_tilde = Array2::zeros((total_dim, total_dim));
     for k in 0..n_modes {
         for l in k..n_modes {
             for alpha in 0..dof {
                 for beta in 0..dof {
                     let row = k * dof + alpha;
                     let col = l * dof + beta;
-                    let a_entry = a_flat[row * total_dim + col];
-                    let a0_entry = a0_flat[row * total_dim + col];
-                    a_mat[(row, col)] = a_entry;
-                    a_mat[(col, row)] = a_entry;
-                    a0_mat[(row, col)] = a0_entry;
-                    a0_mat[(col, row)] = a0_entry;
+                    let h_entry = h_flat[row * total_dim + col];
+                    h_tilde[(row, col)] = h_entry;
+                    h_tilde[(col, row)] = h_entry;
                 }
             }
         }
     }
-
-    let h_tilde = pool.install(|| {
-        // Parallelize left-multiplication temp = (G_{1D}^{-1/2} x I_D) A across rows
-        let temp_rows: Vec<Vec<f64>> = (0..total_dim)
-            .into_par_iter()
-            .map(|row| {
-                let k = row / dof;
-                let alpha = row % dof;
-                let mut r_vec = vec![0.0; total_dim];
-                for col in 0..total_dim {
-                    let mut s = 0.0;
-                    for p in 0..n_modes {
-                        s += g_inv_sqrt[(k, p)] * a_mat[(p * dof + alpha, col)];
-                    }
-                    r_vec[col] = s;
-                }
-                r_vec
-            })
-            .collect();
-        let mut temp = Array2::zeros((total_dim, total_dim));
-        for (row, r_vec) in temp_rows.into_iter().enumerate() {
-            for col in 0..total_dim {
-                temp[(row, col)] = r_vec[col];
-            }
+    for r in 0..total_dim {
+        for c in r + 1..total_dim {
+            let mean_h = 0.5 * (h_tilde[(r, c)] + h_tilde[(c, r)]);
+            h_tilde[(r, c)] = mean_h;
+            h_tilde[(c, r)] = mean_h;
         }
-
-        // Parallelize right-multiplication h_tilde = temp (G_{1D}^{-1/2} x I_D) across rows
-        let h_rows: Vec<Vec<f64>> = (0..total_dim)
-            .into_par_iter()
-            .map(|row| {
-                let mut r_vec = vec![0.0; total_dim];
-                for l in 0..n_modes {
-                    for beta in 0..dof {
-                        let col = l * dof + beta;
-                        let mut s = 0.0;
-                        for q in 0..n_modes {
-                            s += temp[(row, q * dof + beta)] * g_inv_sqrt[(q, l)];
-                        }
-                        r_vec[col] = s;
-                    }
-                }
-                r_vec
-            })
-            .collect();
-        let mut h_tilde = Array2::zeros((total_dim, total_dim));
-        for (row, r_vec) in h_rows.into_iter().enumerate() {
-            for col in 0..total_dim {
-                h_tilde[(row, col)] = r_vec[col];
-            }
-        }
-        for r in 0..total_dim {
-            for c in r + 1..total_dim {
-                let mean = 0.5 * (h_tilde[(r, c)] + h_tilde[(c, r)]);
-                h_tilde[(r, c)] = mean;
-                h_tilde[(c, r)] = mean;
-            }
-        }
-        h_tilde
-    });
+    }
     let gram_whitened_assembly_seconds = assem_start.elapsed().as_secs_f64();
 
-    // Step 3: Distributed + concurrent symmetric eigensolves + WKB symbol tail
+    // Step 3: Parallel Householder tridiagonalization + Kronecker–Mercer Green's traces + WKB tail
     let eig_start = Instant::now();
-    let (eigenvalues, stiffness_eigenvalues, a0_evals, a0_evecs) = if comm.size() == 1 {
-        let (res_h, (res_a, res_a0)) = pool.install(|| {
-            rayon::join(
-                || symmetric_eigh(h_tilde.view()),
-                || {
-                    rayon::join(
-                        || symmetric_eigh(a_mat.view()),
-                        || symmetric_eigh(a0_mat.view()),
-                    )
-                },
-            )
-        });
-        let (ev_h, _) = res_h.map_err(map_saddle_err)?;
-        let (ev_a, _) = res_a.map_err(map_saddle_err)?;
-        let (ev_a0, evec_a0) = res_a0.map_err(map_saddle_err)?;
-        (ev_h, ev_a, ev_a0, evec_a0)
-    } else {
-        let mut eig_buf = vec![0.0; 3 * total_dim + total_dim * total_dim];
-        let rank = comm.rank();
-        let size = comm.size();
-        if size == 2 {
-            if rank == 0 {
-                let (ev_h, _) =
-                    pool.install(|| symmetric_eigh(h_tilde.view())).map_err(map_saddle_err)?;
-                for (i, &v) in ev_h.iter().enumerate() {
-                    eig_buf[i] = if v == 0.0 { 0.0 } else { v };
-                }
-            } else if rank == 1 {
-                let (res_a, res_a0) = pool.install(|| {
-                    rayon::join(
-                        || symmetric_eigh(a_mat.view()),
-                        || symmetric_eigh(a0_mat.view()),
-                    )
-                });
-                let (ev_a, _) = res_a.map_err(map_saddle_err)?;
-                let (ev_a0, evec_a0) = res_a0.map_err(map_saddle_err)?;
-                for (i, &v) in ev_a.iter().enumerate() {
-                    eig_buf[total_dim + i] = if v == 0.0 { 0.0 } else { v };
-                }
-                for (i, &v) in ev_a0.iter().enumerate() {
-                    eig_buf[2 * total_dim + i] = if v == 0.0 { 0.0 } else { v };
-                }
-                for r in 0..total_dim {
-                    for c in 0..total_dim {
-                        let v = evec_a0[(r, c)];
-                        eig_buf[3 * total_dim + r * total_dim + c] =
-                            if v == 0.0 { 0.0 } else { v };
-                    }
-                }
+    let eigenvalues = symmetric_eigenvalues_only_par(h_tilde.view(), pool).map_err(map_saddle_err)?;
+    let stiffness_eigenvalues = eigenvalues.clone();
+
+    let mut h0_tilde_evals = Vec::with_capacity(total_dim);
+    for &mu in mu_1d.iter() {
+        for &w2 in ref_evals.iter() {
+            let ev = mu + w2;
+            if !(ev.is_finite() && ev > 0.0) {
+                return Err(SiError::value(
+                    "reference stiffness matrix A_0 is not strictly positive definite",
+                ));
             }
-        } else {
-            if rank == 0 {
-                let (ev_h, _) =
-                    pool.install(|| symmetric_eigh(h_tilde.view())).map_err(map_saddle_err)?;
-                for (i, &v) in ev_h.iter().enumerate() {
-                    eig_buf[i] = if v == 0.0 { 0.0 } else { v };
-                }
-            } else if rank == 1 {
-                let (ev_a, _) =
-                    pool.install(|| symmetric_eigh(a_mat.view())).map_err(map_saddle_err)?;
-                for (i, &v) in ev_a.iter().enumerate() {
-                    eig_buf[total_dim + i] = if v == 0.0 { 0.0 } else { v };
-                }
-            } else if rank == 2 {
-                let (ev_a0, evec_a0) =
-                    pool.install(|| symmetric_eigh(a0_mat.view())).map_err(map_saddle_err)?;
-                for (i, &v) in ev_a0.iter().enumerate() {
-                    eig_buf[2 * total_dim + i] = if v == 0.0 { 0.0 } else { v };
-                }
-                for r in 0..total_dim {
-                    for c in 0..total_dim {
-                        let v = evec_a0[(r, c)];
-                        eig_buf[3 * total_dim + r * total_dim + c] =
-                            if v == 0.0 { 0.0 } else { v };
-                    }
-                }
-            }
+            h0_tilde_evals.push(ev);
         }
-        comm.allreduce_sum_f64_in_place(&mut eig_buf)?;
-        let ev_h = Array1::from_vec(eig_buf[0..total_dim].to_vec());
-        let ev_a = Array1::from_vec(eig_buf[total_dim..2 * total_dim].to_vec());
-        let ev_a0 = Array1::from_vec(eig_buf[2 * total_dim..3 * total_dim].to_vec());
-        let evec_a0 = Array2::from_shape_vec(
-            (total_dim, total_dim),
-            eig_buf[3 * total_dim..].to_vec(),
-        )
-        .map_err(|e| SiError::runtime(format!("a0_evecs reshape error: {e}")))?;
-        (ev_h, ev_a, ev_a0, evec_a0)
-    };
+    }
 
     let mut order: Vec<usize> = (0..total_dim).collect();
     order.sort_by(|&i, &j| {
@@ -1233,55 +1128,80 @@ pub fn chirped_cosine_hill_hpc<P: Pes + Clone + Send + Sync>(
         }
     }
 
-    let log_abs_det_ratio_raw = if config.deflate_zero_modes == 0 {
-        (0..total_dim)
-            .map(|i| stiffness_eigenvalues[i].abs().ln() - a0_evals[i].ln())
-            .sum()
-    } else {
-        let log_det_g1d: f64 = g_evals.iter().map(|&g| g.ln()).sum();
-        let log_det_h0: f64 =
-            a0_evals.iter().map(|&a| a.ln()).sum::<f64>() - (dof as f64) * log_det_g1d;
-        let log_det_h_kept: f64 = (0..total_dim)
-            .filter(|&i| !is_deflated[i])
-            .map(|i| eigenvalues[i].abs().ln())
-            .sum();
-        log_det_h_kept - log_det_h0
-    };
+    let log_det_h0: f64 = h0_tilde_evals.iter().map(|&ev| ev.ln()).sum();
+    let log_det_h_kept: f64 = (0..total_dim)
+        .filter(|&i| !is_deflated[i])
+        .map(|i| eigenvalues[i].abs().ln())
+        .sum();
+    let log_abs_det_ratio_raw = log_det_h_kept - log_det_h0;
 
-    // Parallel discrete traces Tr(T_N) and Tr(T_N²) summed in canonical i = 0..total_dim order
-    let delta_a = &a_mat - &a0_mat;
-    let da_v0 = delta_a.dot(&a0_evecs);
-    let tilde_da = a0_evecs.t().dot(&da_v0);
-    let trace_terms: Vec<(f64, f64)> = pool.install(|| {
-        (0..total_dim)
+    let dw_proj: Vec<Array2<f64>> = pool.install(|| {
+        (0..m_nodes)
             .into_par_iter()
-            .map(|i| {
-                let t1 = tilde_da[(i, i)] / a0_evals[i];
-                let mut t2 = 0.0;
-                for j in 0..total_dim {
-                    let v = tilde_da[(i, j)];
-                    t2 += (v * v) / (a0_evals[i] * a0_evals[j]);
-                }
-                (t1, t2)
+            .map(|m| {
+                let dw_m = &hessians[m] - &reference_hessian;
+                let tmp = dw_m.dot(&ref_evecs);
+                ref_evecs.t().dot(&tmp)
             })
             .collect()
     });
-    let mut trace_discrete = 0.0;
-    let mut trace_sq_discrete = 0.0;
-    for (t1, t2) in trace_terms {
-        trace_discrete += t1;
-        trace_sq_discrete += t2;
-    }
 
-    let mut dw_proj: Vec<Array2<f64>> = Vec::with_capacity(m_nodes);
-    for m in 0..m_nodes {
-        let dw_m = &hessians[m] - &reference_hessian;
-        let tmp = dw_m.dot(&ref_evecs);
-        dw_proj.push(ref_evecs.t().dot(&tmp));
-    }
-
-    // Continuum Green's function trace
     let half_period = config.schedule.half_period();
+    let eval_g0 = |omega: f64, t1: f64, t2: f64| -> f64 {
+        let t_min = t1.min(t2);
+        let t_max = t1.max(t2);
+        let a = omega * t_min;
+        let b = omega * (half_period - t_max).max(0.0);
+        let t_tot = omega * half_period;
+        let denom = 2.0 * omega * (1.0 - (-2.0 * t_tot).exp());
+        let diff = omega * (t_max - t_min);
+        match config.sector {
+            HillSector::EvenNeumann => {
+                (-diff).exp() * (1.0 + (-2.0 * a).exp()) * (1.0 + (-2.0 * b).exp()) / denom
+            }
+            HillSector::OddDirichlet => {
+                (-diff).exp() * (1.0 - (-2.0 * a).exp()) * (1.0 - (-2.0 * b).exp()) / denom
+            }
+        }
+    };
+
+    // Precompute the D discrete and continuum Green's matrices in parallel across modes α ∈ 0..D.
+    let (g_disc, g_cont): (Vec<Array2<f64>>, Vec<Array2<f64>>) = pool.install(|| {
+        (0..dof)
+            .into_par_iter()
+            .map(|alpha| {
+                let w2 = ref_evals[alpha];
+                let omega = w2.sqrt();
+                let mut g_na = Array2::zeros((m_nodes, m_nodes));
+                let mut g_0a = Array2::zeros((m_nodes, m_nodes));
+                for m in 0..m_nodes {
+                    for n in m..m_nodes {
+                        let mut s = 0.0;
+                        for j in 0..n_modes {
+                            s += (phi_hat[(j, m)] * phi_hat[(j, n)]) / (mu_1d[j] + w2);
+                        }
+                        g_na[(m, n)] = s;
+                        g_na[(n, m)] = s;
+                        let val = eval_g0(omega, tau_nodes[m], tau_nodes[n]);
+                        g_0a[(m, n)] = val;
+                        g_0a[(n, m)] = val;
+                    }
+                }
+                (g_na, g_0a)
+            })
+            .unzip()
+    });
+
+    // First-order discrete trace Tr(T_N)
+    let mut trace_discrete = 0.0;
+    for alpha in 0..dof {
+        for m in 0..m_nodes {
+            trace_discrete +=
+                weights[m] * jac_nodes[m] * g_disc[alpha][(m, m)] * dw_proj[m][(alpha, alpha)];
+        }
+    }
+
+    // First-order continuum Green's function trace Tr(T_exact)
     let mut trace_continuum = 0.0;
     for alpha in 0..dof {
         let omega = ref_evals[alpha].sqrt();
@@ -1335,50 +1255,67 @@ pub fn chirped_cosine_hill_hpc<P: Pes + Clone + Send + Sync>(
         trace_continuum += trap + em_correction;
     }
 
-    let eval_g0 = |omega: f64, t1: f64, t2: f64| -> f64 {
-        let t_min = t1.min(t2);
-        let t_max = t1.max(t2);
-        let a = omega * t_min;
-        let b = omega * (half_period - t_max).max(0.0);
-        let t_tot = omega * half_period;
-        let denom = 2.0 * omega * (1.0 - (-2.0 * t_tot).exp());
-        let diff = omega * (t_max - t_min);
-        match config.sector {
-            HillSector::EvenNeumann => {
-                (-diff).exp() * (1.0 + (-2.0 * a).exp()) * (1.0 + (-2.0 * b).exp()) / denom
-            }
-            HillSector::OddDirichlet => {
-                (-diff).exp() * (1.0 - (-2.0 * a).exp()) * (1.0 - (-2.0 * b).exp()) / denom
-            }
-        }
-    };
-    let mut trace_sq_continuum = 0.0;
-    for alpha in 0..dof {
-        let omega_a = ref_evals[alpha].sqrt();
-        for beta in 0..dof {
-            let omega_b = ref_evals[beta].sqrt();
-            for m in 0..m_nodes {
-                let dw_ab_m = dw_proj[m][(alpha, beta)];
-                let mut inner_trap = 0.0;
-                for n in 0..m_nodes {
-                    let g_a = eval_g0(omega_a, tau_nodes[m], tau_nodes[n]);
-                    let g_b = eval_g0(omega_b, tau_nodes[m], tau_nodes[n]);
-                    let dw_ba_n = dw_proj[n][(beta, alpha)];
-                    let val = jac_nodes[m] * jac_nodes[n] * g_a * g_b * dw_ab_m * dw_ba_n;
-                    inner_trap += weights[n] * val;
+    // Parallel fused second-order traces Tr(T_N²) and Tr(T_exact²) across Lobatto rows m ∈ 0..m_nodes
+    let m_trace_range = block_range(m_nodes, comm.size(), comm.rank());
+    let local_sq_rows: Vec<(usize, f64, f64)> = pool.install(|| {
+        (m_trace_range.start..m_trace_range.end)
+            .into_par_iter()
+            .map(|m| {
+                let wm = weights[m];
+                let jm = jac_nodes[m];
+                let wm_jm = wm * jm;
+                let jm_cubed = jm * jm * jm;
+                let interior = m > 0 && m + 1 < m_nodes;
+                let mut row_disc = 0.0;
+                let mut row_cont = 0.0;
+                for n in m..m_nodes {
+                    let wn_jn = weights[n] * jac_nodes[n];
+                    let pair_weight = if m == n { wm_jm * wn_jn } else { 2.0 * wm_jm * wn_jn };
+                    let mut mode_disc = 0.0;
+                    let mut mode_cont = 0.0;
+                    for alpha in 0..dof {
+                        let g_da = g_disc[alpha][(m, n)];
+                        let g_ca = g_cont[alpha][(m, n)];
+                        for beta in 0..dof {
+                            let dw_prod =
+                                dw_proj[m][(alpha, beta)] * dw_proj[n][(beta, alpha)];
+                            mode_disc += g_da * g_disc[beta][(m, n)] * dw_prod;
+                            mode_cont += g_ca * g_cont[beta][(m, n)] * dw_prod;
+                        }
+                    }
+                    row_disc += pair_weight * mode_disc;
+                    row_cont += pair_weight * mode_cont;
                 }
-                if m > 0 && m + 1 < m_nodes {
-                    let g_a_diag = eval_g0(omega_a, tau_nodes[m], tau_nodes[m]);
-                    let g_b_diag = eval_g0(omega_b, tau_nodes[m], tau_nodes[m]);
-                    let cusp_jump = (g_a_diag + g_b_diag)
-                        * jac_nodes[m].powi(3)
-                        * (dw_ab_m * dw_ab_m);
-                    inner_trap -= (h * h / 12.0) * cusp_jump;
+                if interior {
+                    let mut cusp_sum = 0.0;
+                    for alpha in 0..dof {
+                        let g_a_diag = g_cont[alpha][(m, m)];
+                        for beta in 0..dof {
+                            let g_b_diag = g_cont[beta][(m, m)];
+                            let dw_ab_m = dw_proj[m][(alpha, beta)];
+                            cusp_sum += (g_a_diag + g_b_diag) * jm_cubed * (dw_ab_m * dw_ab_m);
+                        }
+                    }
+                    row_cont -= wm * (h * h / 12.0) * cusp_sum;
                 }
-                trace_sq_continuum += weights[m] * inner_trap;
-            }
-        }
+                (
+                    m,
+                    if row_disc == 0.0 { 0.0 } else { row_disc },
+                    if row_cont == 0.0 { 0.0 } else { row_cont },
+                )
+            })
+            .collect()
+    });
+    let mut sq_disc_rows = vec![0.0; m_nodes];
+    let mut sq_cont_rows = vec![0.0; m_nodes];
+    for (m, rd, rc) in local_sq_rows {
+        sq_disc_rows[m] = rd;
+        sq_cont_rows[m] = rc;
     }
+    comm.allreduce_sum_f64_in_place(&mut sq_disc_rows)?;
+    comm.allreduce_sum_f64_in_place(&mut sq_cont_rows)?;
+    let trace_sq_discrete: f64 = sq_disc_rows.into_iter().sum();
+    let trace_sq_continuum: f64 = sq_cont_rows.into_iter().sum();
 
     // Distributed + OpenMP/Rayon O(1) Euler–Maclaurin WKB symbol tails across Lobatto nodes m in 0..m_nodes
     let mut wkb_tail_order2 = 0.0;
@@ -1467,6 +1404,199 @@ pub fn chirped_cosine_hill_hpc<P: Pes + Clone + Send + Sync>(
     })
 }
 
+/// Parallel Householder tridiagonalization + Wilkinson-shifted QL (`tred1` + `tql1`)
+/// for ascending eigenvalues without eigenvector accumulation.
+///
+/// Parallelizes the `O(n²)` Householder matrix-vector product and rank-2 lower-triangle
+/// update at each step `i` across `pool` while preserving the exact per-row floating-point
+/// summation order of [`crate::chirped_hill::symmetric_eigenvalues_only`], so the resulting
+/// eigenvalues are bit-identical (`to_bits()`) across any number of threads.
+pub(crate) fn symmetric_eigenvalues_only_par(
+    matrix: ArrayView2<f64>,
+    pool: &HpcThreadPool,
+) -> Result<Array1<f64>, SaddleError> {
+    let n = matrix.nrows();
+    if n == 0 || matrix.ncols() != n {
+        return Err(SaddleError::Shape(
+            "symmetric_eigenvalues_only_par requires a non-empty square matrix".into(),
+        ));
+    }
+    let mut z = matrix.to_owned();
+    let mut d: Array1<f64> = Array1::zeros(n);
+    let mut e: Array1<f64> = Array1::zeros(n);
+    let use_par = pool.num_threads() > 1;
+
+    for i in (1..n).rev() {
+        let l = i - 1;
+        let mut h = 0.0_f64;
+        let mut scale = 0.0_f64;
+        if l > 0 {
+            for k in 0..=l {
+                scale += z[(i, k)].abs();
+            }
+            if scale == 0.0 {
+                e[i] = z[(i, l)];
+            } else {
+                for k in 0..=l {
+                    z[(i, k)] /= scale;
+                    h += z[(i, k)] * z[(i, k)];
+                }
+                let f = z[(i, l)];
+                let g = if f >= 0.0 { -h.sqrt() } else { h.sqrt() };
+                e[i] = scale * g;
+                h -= f * g;
+                z[(i, l)] = f - g;
+                if use_par && l >= 48 {
+                    let u_vec: Vec<f64> = (0..=l).map(|k| z[(i, k)]).collect();
+                    let z_ref = &z;
+                    let u_ref = &u_vec[..];
+                    let e_sub: Vec<f64> = pool.install(|| {
+                        (0..=l)
+                            .into_par_iter()
+                            .map(|j| {
+                                let mut g_acc = 0.0;
+                                for k in 0..=j {
+                                    g_acc += z_ref[(j, k)] * u_ref[k];
+                                }
+                                for k in (j + 1)..=l {
+                                    g_acc += z_ref[(k, j)] * u_ref[k];
+                                }
+                                g_acc / h
+                            })
+                            .collect()
+                    });
+                    let mut f_acc = 0.0;
+                    for j in 0..=l {
+                        e[j] = e_sub[j];
+                        f_acc += e_sub[j] * u_ref[j];
+                    }
+                    let hh = f_acc / (h + h);
+                    for j in 0..=l {
+                        e[j] -= hh * u_ref[j];
+                    }
+                    let e_slice = &e.as_slice().expect("contiguous e")[0..=l];
+                    let z_slice = z.as_slice_mut().expect("contiguous row-major z");
+                    pool.install(|| {
+                        z_slice[0..(l + 1) * n]
+                            .par_chunks_mut(n)
+                            .enumerate()
+                            .for_each(|(j, row_j)| {
+                                let f_j = u_ref[j];
+                                let g_j = e_slice[j];
+                                for k in 0..=j {
+                                    row_j[k] -= f_j * e_slice[k] + g_j * u_ref[k];
+                                }
+                            });
+                    });
+                } else {
+                    let mut f_acc = 0.0;
+                    for j in 0..=l {
+                        let mut g_acc = 0.0;
+                        for k in 0..=j {
+                            g_acc += z[(j, k)] * z[(i, k)];
+                        }
+                        for k in (j + 1)..=l {
+                            g_acc += z[(k, j)] * z[(i, k)];
+                        }
+                        e[j] = g_acc / h;
+                        f_acc += e[j] * z[(i, j)];
+                    }
+                    let hh = f_acc / (h + h);
+                    for j in 0..=l {
+                        let f_j = z[(i, j)];
+                        let g_j = e[j] - hh * f_j;
+                        e[j] = g_j;
+                        for k in 0..=j {
+                            z[(j, k)] -= f_j * e[k] + g_j * z[(i, k)];
+                        }
+                    }
+                }
+            }
+        } else {
+            e[i] = z[(i, l)];
+        }
+        d[i] = z[(i, i)];
+    }
+    d[0] = z[(0, 0)];
+    e[0] = 0.0;
+    for i in 1..n {
+        e[i - 1] = e[i];
+    }
+    e[n - 1] = 0.0;
+
+    for l in 0..n {
+        let mut iter = 0usize;
+        loop {
+            let mut m = l;
+            while m + 1 < n {
+                let dd = d[m].abs() + d[m + 1].abs();
+                if e[m].abs() <= f64::EPSILON * dd {
+                    break;
+                }
+                m += 1;
+            }
+            if m == l {
+                break;
+            }
+            iter += 1;
+            if iter > 60 {
+                return Err(SaddleError::Stalled(
+                    "symmetric_eigenvalues_only_par QL iteration exceeded 60 sweeps".into(),
+                ));
+            }
+            let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
+            let r = g.hypot(1.0);
+            let signed_r = if g >= 0.0 { r } else { -r };
+            g = d[m] - d[l] + e[l] / (g + signed_r);
+            let mut s = 1.0;
+            let mut c = 1.0;
+            let mut p = 0.0;
+            let mut underflow = false;
+            for i in (l..m).rev() {
+                let f = s * e[i];
+                let b = c * e[i];
+                let r_i = f.hypot(g);
+                e[i + 1] = r_i;
+                if r_i == 0.0 {
+                    d[i + 1] -= p;
+                    e[m] = 0.0;
+                    underflow = true;
+                    break;
+                }
+                s = f / r_i;
+                c = g / r_i;
+                g = d[i + 1] - p;
+                let r_d = (d[i] - g) * s + 2.0 * c * b;
+                p = s * r_d;
+                d[i + 1] = g + p;
+                g = c * r_d - b;
+            }
+            if !underflow {
+                d[l] -= p;
+                e[l] = g;
+                e[m] = 0.0;
+            }
+        }
+    }
+
+    for i in 0..n {
+        let mut p_idx = i;
+        let mut p_val = d[i];
+        for j in (i + 1)..n {
+            if d[j] < p_val {
+                p_idx = j;
+                p_val = d[j];
+            }
+        }
+        if p_idx != i {
+            d[p_idx] = d[i];
+            d[i] = p_val;
+        }
+    }
+
+    Ok(d)
+}
+
 /// One inverse-temperature rung result in a weak-scaling chirped instanton
 /// campaign.
 #[derive(Debug, Clone)]
@@ -1522,7 +1652,7 @@ where
 
                 let (c_modes, mut pes) = make_orbit_and_pes(r_idx, half_period, &schedule)?;
                 let serial_comm = MpiComm::serial();
-                let single_pool = HpcThreadPool::new(1)?;
+                let inline_pool = HpcThreadPool::inline_single();
                 let hpc_res = chirped_cosine_hill_hpc(
                     &cfg,
                     &c_modes,
@@ -1530,7 +1660,7 @@ where
                     reference_hessian,
                     &mut pes,
                     &serial_comm,
-                    &single_pool,
+                    &inline_pool,
                 )?;
 
                 // Build ChirpedPhaseSpaceKernel on sparse training nodes and evaluate

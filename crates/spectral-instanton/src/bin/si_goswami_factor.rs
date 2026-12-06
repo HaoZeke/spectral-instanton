@@ -173,12 +173,13 @@ fn eckart() -> Result<(), SiError> {
                 _ => None,
             };
             println!(
-                "{name}.row rho={rho:.6} exact={exact:.12e} inst={} first_lin={} first_cum={} kemble={} dk_flux={} dk_inst={}",
+                "{name}.row rho={rho:.6} exact={exact:.12e} inst={} first_lin={} first_cum={} kemble={} dk_flux={} dk_voros_lin={} dk_inst={}",
                 show(inst),
                 show(lin),
                 show(cum),
                 show(Some(f.log_kemble)),
                 show(Some(f.log_flux)),
+                show(Some(f.log_flux_voros_linear)),
                 show(dk_inst)
             );
         }
@@ -217,12 +218,13 @@ fn gaussian() -> Result<(), SiError> {
             };
             let (lin, cum) = first_hbar(f.log_steepest, f.gamma1);
             println!(
-                "{name}.row rho={rho:.6} exact={exact:.12e} inst={} first_lin={} first_cum={} kemble={} dk_flux={}",
+                "{name}.row rho={rho:.6} exact={exact:.12e} inst={} first_lin={} first_cum={} kemble={} dk_flux={} dk_voros_lin={}",
                 show(f.log_steepest),
                 show(lin),
                 show(cum),
                 show(Some(f.log_kemble)),
-                show(Some(f.log_flux))
+                show(Some(f.log_flux)),
+                show(Some(f.log_flux_voros_linear))
             );
         }
     }
