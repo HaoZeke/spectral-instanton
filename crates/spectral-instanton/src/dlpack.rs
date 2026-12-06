@@ -31,7 +31,7 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 use dlpk::sys::{
-    DLDataTypeCode, DLDevice, DLManagedTensorVersioned, DLPackVersion, DLTensor,
+    DLDataTypeCode, DLDevice, DLDeviceType, DLManagedTensorVersioned, DLPackVersion, DLTensor,
     DLPACK_FLAG_BITMASK_READ_ONLY,
 };
 use dlpk::{DLPackTensor, GetDLPackDataType};
@@ -109,6 +109,91 @@ pub fn f64_vec_into_dlpack(data: Vec<f64>, shape: &[usize]) -> Result<DLPackTens
         dl_tensor,
     };
     Ok(unsafe { DLPackTensor::from_raw(managed) })
+}
+
+struct OwnedCudaF64DlpackCtx {
+    dev_ptr: *mut std::ffi::c_void,
+    shape: Vec<i64>,
+    strides: Vec<i64>,
+}
+
+unsafe extern "C" fn owned_cuda_f64_deleter(managed: *mut DLManagedTensorVersioned) {
+    if managed.is_null() {
+        return;
+    }
+    unsafe {
+        let ctx = (*managed).manager_ctx;
+        if !ctx.is_null() {
+            let boxed = Box::from_raw(ctx.cast::<OwnedCudaF64DlpackCtx>());
+            crate::gpu::gpu_free_raw(boxed.dev_ptr);
+            (*managed).manager_ctx = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Upload a contiguous `f64` slice onto the active CUDA GPU and expose it as a
+/// device-resident `DLPackTensor` (`DLDeviceType::kDLCUDA`) with a `cudaFree` deleter.
+pub fn f64_slice_into_cuda_dlpack(data: &[f64], shape: &[usize]) -> Result<DLPackTensor, SiError> {
+    let expected_len: usize = shape.iter().product();
+    if data.len() != expected_len {
+        return Err(SiError::value(format!(
+            "f64_slice_into_cuda_dlpack: expected {expected_len} elements for shape {shape:?}, got {}",
+            data.len()
+        )));
+    }
+    let mut strides = vec![1_i64; shape.len()];
+    if shape.len() >= 2 {
+        for i in (0..shape.len() - 1).rev() {
+            strides[i] = strides[i + 1] * (shape[i + 1] as i64);
+        }
+    }
+    let (dev_ptr, device_id) = crate::gpu::gpu_alloc_copy_h2d(data)?;
+    let mut ctx = Box::new(OwnedCudaF64DlpackCtx {
+        dev_ptr,
+        shape: shape.iter().map(|&d| d as i64).collect(),
+        strides,
+    });
+    let dl_tensor = DLTensor {
+        data: dev_ptr,
+        device: DLDevice {
+            device_type: DLDeviceType::kDLCUDA,
+            device_id,
+        },
+        ndim: ctx.shape.len() as i32,
+        dtype: f64::get_dlpack_data_type(),
+        shape: ctx.shape.as_mut_ptr(),
+        strides: ctx.strides.as_mut_ptr(),
+        byte_offset: 0,
+    };
+    let managed = DLManagedTensorVersioned {
+        version: DLPackVersion::current(),
+        manager_ctx: Box::into_raw(ctx).cast(),
+        deleter: Some(owned_cuda_f64_deleter),
+        flags: DLPACK_FLAG_BITMASK_READ_ONLY,
+        dl_tensor,
+    };
+    Ok(unsafe { DLPackTensor::from_raw(managed) })
+}
+
+/// Copy a CUDA device-resident `f64` `DLPackTensor` back to a host `Vec<f64>`.
+pub fn cuda_dlpack_to_f64_vec(tensor: &DLPackTensor) -> Result<Vec<f64>, SiError> {
+    let dtype = tensor.dtype();
+    if dtype.code != DLDataTypeCode::kDLFloat || dtype.bits != 64 || dtype.lanes != 1 {
+        return Err(SiError::value(
+            "cuda_dlpack_to_f64_vec: expected scalar f64 DLPackTensor",
+        ));
+    }
+    let dev = tensor.device();
+    if dev.device_type != DLDeviceType::kDLCUDA {
+        return Err(SiError::value(
+            "cuda_dlpack_to_f64_vec: expected kDLCUDA device tensor",
+        ));
+    }
+    let n_elem: usize = tensor.shape().iter().map(|&d| d as usize).product();
+    let ptr = tensor
+        .data_ptr::<f64>()
+        .map_err(|e| SiError::runtime(format!("dlpack data_ptr: {e}")))?;
+    unsafe { crate::gpu::gpu_copy_d2h(ptr as *const std::ffi::c_void, n_elem, dev.device_id) }
 }
 
 /// Borrow a zero-copy `ndarray::ArrayViewD<'_, f64>` from a CPU `f64` `DLPackTensor`.

@@ -5,6 +5,10 @@
 //! On the Gaussian the instanton column is the family's own one-dimensional
 //! steepest-descent value; on Eckart it is the cold solver's converted rate.
 
+#[cfg(feature = "capnp-wire")]
+use spectral_instanton::capnp_io::{
+    write_goswami_factor_report, GoswamiFactorRowData, HostProvenanceData,
+};
 use spectral_instanton::{
     cbe_masses, cold_eckart_rate, cold_ln_kappa, coupled_masses, dunham_family, exact_eckart_rate,
     pre_codata_kelvin, spectral_kappa, CbePes, ColdSystem, CoupledWell, DirectionalProduct,
@@ -130,7 +134,34 @@ fn factor_line(name: &str, f: &DunhamFactor) {
     );
 }
 
-fn eckart() -> Result<(), SiError> {
+#[cfg(feature = "capnp-wire")]
+fn push_capnp_row(
+    rows: &mut Vec<GoswamiFactorRowData>,
+    system: &str,
+    alpha: f64,
+    rho: f64,
+    temperature_k: f64,
+    exact: f64,
+    inst: Option<f64>,
+    kemble: f64,
+    goswami: f64,
+    lin_voros: f64,
+) {
+    rows.push(GoswamiFactorRowData {
+        system: system.to_string(),
+        alpha,
+        rho,
+        temperature_k,
+        ln_kappa_exact: exact,
+        instanton_rel_err: inst.map_or(f64::NAN, |v| pct(v - exact)),
+        instanton_refused: inst.is_none(),
+        kemble_rel_err: pct(kemble - exact),
+        goswami_rel_err: pct(goswami - exact),
+        goswami_lin_voros_rel_err: pct(lin_voros - exact),
+    });
+}
+
+fn eckart(#[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>) -> Result<(), SiError> {
     let tc = 300.0;
     for opacity in [6.0, 12.0] {
         let barrier = Eckart::from_opacity(opacity, tc)?;
@@ -172,6 +203,19 @@ fn eckart() -> Result<(), SiError> {
                 (Some(i), Some(g)) => Some(i + g),
                 _ => None,
             };
+            #[cfg(feature = "capnp-wire")]
+            push_capnp_row(
+                rows,
+                "eckart",
+                opacity,
+                rho,
+                temperature,
+                exact,
+                inst,
+                f.log_kemble,
+                f.log_flux,
+                f.log_flux_voros_linear,
+            );
             println!(
                 "{name}.row rho={rho:.6} exact={exact:.12e} inst={} first_lin={} first_cum={} kemble={} dk_flux={} dk_voros_lin={} dk_inst={}",
                 show(inst),
@@ -187,7 +231,7 @@ fn eckart() -> Result<(), SiError> {
     Ok(())
 }
 
-fn gaussian() -> Result<(), SiError> {
+fn gaussian(#[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>) -> Result<(), SiError> {
     for opacity in [6.0, 12.0] {
         let mass = (opacity / std::f64::consts::PI).powi(2) / 2.0;
         let x_ts = [0.0];
@@ -217,6 +261,19 @@ fn gaussian() -> Result<(), SiError> {
                 None => "refused".to_string(),
             };
             let (lin, cum) = first_hbar(f.log_steepest, f.gamma1);
+            #[cfg(feature = "capnp-wire")]
+            push_capnp_row(
+                rows,
+                "gaussian",
+                opacity,
+                rho,
+                0.0,
+                exact,
+                f.log_steepest,
+                f.log_kemble,
+                f.log_flux,
+                f.log_flux_voros_linear,
+            );
             println!(
                 "{name}.row rho={rho:.6} exact={exact:.12e} inst={} first_lin={} first_cum={} kemble={} dk_flux={} dk_voros_lin={}",
                 show(f.log_steepest),
@@ -337,11 +394,23 @@ fn cbe() -> Result<(), SiError> {
 
 fn main() -> Result<(), SiError> {
     spectral_instanton::flags::check_or_exit(spectral_instanton::flags::Accepted {
-        valued: &[],
+        valued: &["--out-capnp"],
         switches: &[],
         positional: true,
     });
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut out_capnp: Option<std::path::PathBuf> = None;
+    let mut args = Vec::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        if raw_args[i] == "--out-capnp" && i + 1 < raw_args.len() {
+            out_capnp = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+            i += 2;
+        } else {
+            args.push(raw_args[i].clone());
+            i += 1;
+        }
+    }
     const FAMILIES: [&str; 4] = ["eckart", "gaussian", "proton", "cbe"];
     if let Some(unknown) = args.iter().find(|a| !FAMILIES.contains(&a.as_str())) {
         eprintln!(
@@ -350,19 +419,53 @@ fn main() -> Result<(), SiError> {
         );
         std::process::exit(2);
     }
+    #[cfg(feature = "capnp-wire")]
+    let mut capnp_rows: Vec<GoswamiFactorRowData> = Vec::new();
     let all = args.is_empty();
     let want = |s: &str| all || args.iter().any(|a| a == s);
     if want("eckart") {
-        eckart()?;
+        eckart(
+            #[cfg(feature = "capnp-wire")]
+            &mut capnp_rows,
+        )?;
     }
     if want("gaussian") {
-        gaussian()?;
+        gaussian(
+            #[cfg(feature = "capnp-wire")]
+            &mut capnp_rows,
+        )?;
     }
     if want("proton") {
         proton()?;
     }
     if want("cbe") {
         cbe()?;
+    }
+    if let Some(path) = out_capnp {
+        #[cfg(feature = "capnp-wire")]
+        {
+            let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "unknown".to_string());
+            let prov = HostProvenanceData {
+                hostname,
+                git_sha: option_env!("SPECTRAL_INSTANTON_GIT_SHA")
+                    .unwrap_or("unknown")
+                    .to_string(),
+                slurm_job_id: std::env::var("SLURM_JOB_ID").unwrap_or_default(),
+                slurm_partition: std::env::var("SLURM_JOB_PARTITION").unwrap_or_default(),
+                stackhands_modules: std::env::var("LOADEDMODULES").unwrap_or_default(),
+                ..Default::default()
+            };
+            write_goswami_factor_report(&path, &prov, &capnp_rows)?;
+        }
+        #[cfg(not(feature = "capnp-wire"))]
+        {
+            let _ = path;
+            return Err(SiError::runtime(
+                "--out-capnp requires building with --features capnp-wire (or --features hpc)",
+            ));
+        }
     }
     Ok(())
 }

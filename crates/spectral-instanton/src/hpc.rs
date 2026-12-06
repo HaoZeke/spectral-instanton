@@ -706,6 +706,110 @@ impl MpiComm {
     }
 }
 
+/// Dense linear-algebra execution backend for [`chirped_cosine_hill_hpc_with_backend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ComputeBackend {
+    /// Bit-exact canonical parallel Householder tridiagonalization (`tred1` + `tql1`).
+    #[default]
+    CpuCanonical,
+    /// Blocked BLAS-3 LAPACK divide-and-conquer (`dsyevd`, eigenvalues only).
+    CpuLapack,
+    /// Runtime-loaded CUDA / cuSOLVER (`cusolverDnDsyevd`, requires a live GPU).
+    Gpu,
+    /// Use GPU cuSOLVER when available and matrix order >= `MIN_GPU_DENSE_ORDER`,
+    /// otherwise fall back to LAPACK `dsyevd`.
+    Auto,
+}
+
+impl ComputeBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CpuCanonical => "cpu-canonical",
+            Self::CpuLapack => "cpu-lapack",
+            Self::Gpu => "gpu-cusolver",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, SiError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cpu" | "cpu-canonical" | "canonical" => Ok(Self::CpuCanonical),
+            "lapack" | "cpu-lapack" => Ok(Self::CpuLapack),
+            "gpu" | "cuda" | "cusolver" | "gpu-cusolver" => Ok(Self::Gpu),
+            "auto" => Ok(Self::Auto),
+            other => Err(SiError::value(format!(
+                "unknown compute backend '{other}' (expected cpu-canonical|cpu-lapack|gpu|auto)"
+            ))),
+        }
+    }
+}
+
+/// Ascending eigenvalues of a symmetric matrix via blocked LAPACK `dsyevd`
+/// (`jobz = 'N'`, `uplo = 'L'`).
+pub fn lapack_symmetric_eigenvalues_only(matrix: ArrayView2<f64>) -> Result<Array1<f64>, SiError> {
+    let n = matrix.nrows();
+    if n == 0 || matrix.ncols() != n {
+        return Err(SiError::value(
+            "lapack_symmetric_eigenvalues_only requires a non-empty square matrix",
+        ));
+    }
+    let n_i32 = i32::try_from(n).map_err(|_| SiError::value("matrix dimension exceeds i32"))?;
+    let mut a = match matrix.as_slice() {
+        Some(s) => s.to_vec(),
+        None => matrix.to_owned().into_raw_vec_and_offset().0,
+    };
+    let mut w = vec![0.0_f64; n];
+    let mut work_query = [0.0_f64; 1];
+    let mut iwork_query = [0_i32; 1];
+    let mut info = 0_i32;
+    unsafe {
+        lapack::dsyevd(
+            b'N',
+            b'L',
+            n_i32,
+            &mut a,
+            n_i32,
+            &mut w,
+            &mut work_query,
+            -1,
+            &mut iwork_query,
+            -1,
+            &mut info,
+        );
+    }
+    if info != 0 || !work_query[0].is_finite() || work_query[0] < 1.0 || iwork_query[0] < 1 {
+        return Err(SiError::runtime(format!(
+            "lapack::dsyevd workspace query failed (info={info})"
+        )));
+    }
+    let lwork = work_query[0] as i32;
+    let liwork = iwork_query[0];
+    let mut work = vec![0.0_f64; lwork as usize];
+    let mut iwork = vec![0_i32; liwork as usize];
+    info = 0;
+    unsafe {
+        lapack::dsyevd(
+            b'N',
+            b'L',
+            n_i32,
+            &mut a,
+            n_i32,
+            &mut w,
+            &mut work,
+            lwork,
+            &mut iwork,
+            liwork,
+            &mut info,
+        );
+    }
+    if info != 0 {
+        return Err(SiError::runtime(format!(
+            "lapack::dsyevd failed with info={info}"
+        )));
+    }
+    Ok(Array1::from_vec(w))
+}
+
 /// Timing and parallel scaling telemetry for [`chirped_cosine_hill_hpc`].
 #[derive(Debug, Clone)]
 pub struct ChirpedHpcResult {
@@ -716,6 +820,8 @@ pub struct ChirpedHpcResult {
     pub mpi_rank: usize,
     pub omp_rayon_threads: usize,
     pub thread_policy: String,
+    pub backend_used: String,
+    pub gpu_peak_scratch_bytes: u64,
     pub surface_eval_seconds: f64,
     pub gram_whitened_assembly_seconds: f64,
     pub eigensolve_and_tail_seconds: f64,
@@ -754,6 +860,31 @@ pub fn chirped_cosine_hill_hpc<P: Pes + Clone + Send + Sync>(
     pes: &mut P,
     comm: &MpiComm,
     pool: &HpcThreadPool,
+) -> Result<ChirpedHpcResult, SiError> {
+    chirped_cosine_hill_hpc_with_backend(
+        config,
+        c_modes,
+        masses,
+        reference_hessian,
+        pes,
+        comm,
+        pool,
+        ComputeBackend::CpuCanonical,
+    )
+}
+
+/// Strong-scaling MPI + OpenMP/Rayon + optional CUDA/cuSOLVER GPU solver for
+/// the chirped cosine/sine Hill fluctuation determinant.
+#[allow(clippy::too_many_arguments)]
+pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
+    config: &ChirpedHillConfig,
+    c_modes: &[f64],
+    masses: &[f64],
+    reference_hessian: ArrayView2<f64>,
+    pes: &mut P,
+    comm: &MpiComm,
+    pool: &HpcThreadPool,
+    backend: ComputeBackend,
 ) -> Result<ChirpedHpcResult, SiError> {
     let total_start = Instant::now();
     config.schedule.validate().map_err(map_saddle_err)?;
@@ -1088,9 +1219,43 @@ pub fn chirped_cosine_hill_hpc<P: Pes + Clone + Send + Sync>(
     }
     let gram_whitened_assembly_seconds = assem_start.elapsed().as_secs_f64();
 
-    // Step 3: Parallel Householder tridiagonalization + Kronecker–Mercer Green's traces + WKB tail
+    // Step 3: Dense symmetric eigensolve (GPU cuSOLVER / LAPACK dsyevd / canonical Householder)
+    // + Kronecker–Mercer Green's traces + WKB tail
     let eig_start = Instant::now();
-    let eigenvalues = symmetric_eigenvalues_only_par(h_tilde.view(), pool).map_err(map_saddle_err)?;
+    let (eigenvalues, backend_used): (Array1<f64>, &'static str) = match backend {
+        ComputeBackend::CpuCanonical => (
+            symmetric_eigenvalues_only_par(h_tilde.view(), pool).map_err(map_saddle_err)?,
+            "cpu-canonical",
+        ),
+        ComputeBackend::CpuLapack => (
+            lapack_symmetric_eigenvalues_only(h_tilde.view())?,
+            "cpu-lapack",
+        ),
+        ComputeBackend::Gpu => {
+            if !crate::gpu::gpu_available() {
+                return Err(SiError::runtime(
+                    "ComputeBackend::Gpu requested, but no CUDA/cuSOLVER GPU is available",
+                ));
+            }
+            (
+                crate::gpu::gpu_symmetric_eigenvalues_only(h_tilde.view())?,
+                "gpu-cusolver",
+            )
+        }
+        ComputeBackend::Auto => {
+            if total_dim >= crate::gpu::MIN_GPU_DENSE_ORDER && crate::gpu::gpu_available() {
+                (
+                    crate::gpu::gpu_symmetric_eigenvalues_only(h_tilde.view())?,
+                    "gpu-cusolver",
+                )
+            } else {
+                (
+                    lapack_symmetric_eigenvalues_only(h_tilde.view())?,
+                    "cpu-lapack",
+                )
+            }
+        }
+    };
     let stiffness_eigenvalues = eigenvalues.clone();
 
     let mut h0_tilde_evals = Vec::with_capacity(total_dim);
@@ -1397,6 +1562,8 @@ pub fn chirped_cosine_hill_hpc<P: Pes + Clone + Send + Sync>(
         mpi_rank: comm.rank(),
         omp_rayon_threads: pool.num_threads(),
         thread_policy: active_thread_policy(comm.size(), pool.num_threads()),
+        backend_used: backend_used.to_string(),
+        gpu_peak_scratch_bytes: crate::gpu::gpu_peak_scratch_bytes(),
         surface_eval_seconds,
         gram_whitened_assembly_seconds,
         eigensolve_and_tail_seconds,
@@ -1424,7 +1591,9 @@ pub(crate) fn symmetric_eigenvalues_only_par(
     let mut z = matrix.to_owned();
     let mut d: Array1<f64> = Array1::zeros(n);
     let mut e: Array1<f64> = Array1::zeros(n);
+    let mut u_buf = vec![0.0_f64; n];
     let use_par = pool.num_threads() > 1;
+    let par_min_l = (pool.num_threads() * 24).max(192);
 
     for i in (1..n).rev() {
         let l = i - 1;
@@ -1446,10 +1615,12 @@ pub(crate) fn symmetric_eigenvalues_only_par(
                 e[i] = scale * g;
                 h -= f * g;
                 z[(i, l)] = f - g;
-                if use_par && l >= 48 {
-                    let u_vec: Vec<f64> = (0..=l).map(|k| z[(i, k)]).collect();
+                if use_par && l >= par_min_l {
+                    for k in 0..=l {
+                        u_buf[k] = z[(i, k)];
+                    }
                     let z_ref = &z;
-                    let u_ref = &u_vec[..];
+                    let u_ref = &u_buf[0..=l];
                     let e_sub: Vec<f64> = pool.install(|| {
                         (0..=l)
                             .into_par_iter()
@@ -1632,6 +1803,36 @@ where
     P: Pes + Clone + Send + Sync,
     F: Fn(usize, f64, &ChirpSchedule) -> Result<(Vec<f64>, P), SiError> + Send + Sync,
 {
+    chirped_temperature_ladder_hpc_with_backend(
+        half_periods,
+        omega_ref,
+        n_modes,
+        masses,
+        reference_hessian,
+        make_orbit_and_pes,
+        comm,
+        pool,
+        ComputeBackend::CpuCanonical,
+    )
+}
+
+/// Weak-scaling MPI + OpenMP/Rayon + optional GPU temperature-ladder campaign.
+#[allow(clippy::too_many_arguments)]
+pub fn chirped_temperature_ladder_hpc_with_backend<P, F>(
+    half_periods: &[f64],
+    omega_ref: f64,
+    n_modes: usize,
+    masses: &[f64],
+    reference_hessian: ArrayView2<f64>,
+    make_orbit_and_pes: F,
+    comm: &MpiComm,
+    pool: &HpcThreadPool,
+    backend: ComputeBackend,
+) -> Result<Vec<ChirpedLadderRung>, SiError>
+where
+    P: Pes + Clone + Send + Sync,
+    F: Fn(usize, f64, &ChirpSchedule) -> Result<(Vec<f64>, P), SiError> + Send + Sync,
+{
     let n_rungs = half_periods.len();
     if n_rungs == 0 {
         return Ok(Vec::new());
@@ -1653,7 +1854,7 @@ where
                 let (c_modes, mut pes) = make_orbit_and_pes(r_idx, half_period, &schedule)?;
                 let serial_comm = MpiComm::serial();
                 let inline_pool = HpcThreadPool::inline_single();
-                let hpc_res = chirped_cosine_hill_hpc(
+                let hpc_res = chirped_cosine_hill_hpc_with_backend(
                     &cfg,
                     &c_modes,
                     masses,
@@ -1661,6 +1862,7 @@ where
                     &mut pes,
                     &serial_comm,
                     &inline_pool,
+                    backend,
                 )?;
 
                 // Build ChirpedPhaseSpaceKernel on sparse training nodes and evaluate

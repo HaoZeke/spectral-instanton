@@ -27,9 +27,8 @@ rayon = "1.12.0"
 linkcell = { version = "=0.4.3", git = "https://github.com/d-SEAMS/linkcell", rev = "81f0a09ad6ddff943eeff7d646911f3be06a2101", default-features = false }
 minimage = { version = "=0.2.3", default-features = false, features = ["capi"] }
 # minimage stays on 0.2.3, which satisfies linkcell's 0.2 requirement.
-# 17d1a1e2 is feat/release-0.23.0, package 0.24.0, with mimalloc opt-in.
-# Repin to the v0.24.0 tag once that tag is cut and its CI is green.
-readcon-core = { git = "https://github.com/lode-org/readcon-core.git", rev = "17d1a1e2120477083cb3a9650d70a5a9399ca1cb", default-features = false }
+# b36fec64 is readcon-core 0.25.1 (CON spec v4 + ReadCon.capnp).
+readcon-core = { git = "https://github.com/lode-org/readcon-core.git", rev = "b36fec64344dc30e434dcc0afda2c3d36e30d9a3", default-features = false }
 # IEEE 1788.1 binary64 intervals with exact directed rounding; 0.2 needs rustc 1.89.
 maryada = "=0.2.1"
 ndarray = "0.17"
@@ -44,6 +43,8 @@ rgpot-core = { git = "https://github.com/OmniPotentRPC/rgpot", rev = "d8b35c2540
 rustfft = "6.2"
 twofloat = "0.8.4"
 clap = { version = "4.6.9", features = ["derive"] }
+capnp = { version = "0.20", optional = true }
+sha2 = "0.10"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 toml = "1.2.1"
@@ -53,6 +54,9 @@ pyo3 = { version = "0.30.1", features = ["extension-module"], optional = true }
 # the `f64` path. `certify-mpfr` links `rug`.
 rug = { version = "1.30.0", default-features = false, features = ["float"], optional = true }
 
+[build-dependencies]
+capnpc = { version = "0.20", optional = true }
+
 # rgsaddle's crates.io eindir-core 0.6.0 and this crate's eindir-core git pin
 # must resolve to one revision so the C ABI is linked once.
 [patch.crates-io]
@@ -61,6 +65,7 @@ eindir-core = { git = "https://github.com/HaoZeke/eindir.git", rev = "f3c42130bb
 [features]
 default = []
 con = []
+capnp-wire = ["dep:capnp", "dep:capnpc"]
 # MPFR intervals for the CoupledWell Chebyshev HVP. Pulls in LGPL-3.0-or-later
 # rug. Building it needs m4, make, and a C compiler for gmp-mpfr-sys.
 certify-mpfr = ["dep:rug"]
@@ -74,7 +79,8 @@ rayon = []
 openmp = []
 mpi = []
 dlpack = []
-hpc = ["rayon", "openmp", "mpi", "dlpack"]
+cuda = []
+hpc = ["rayon", "openmp", "mpi", "dlpack", "cuda", "capnp-wire"]
 pyo3 = ["dep:pyo3"]
 # Build the H + CH4 (CBE) surface library into OUT_DIR with python3 and
 # gfortran, from the potential sources in the repository checkout. Tests that
@@ -166,6 +172,7 @@ path = "src/bin/si_acc1x.rs"
 [[bin]]
 name = "si-hpc-scaling"
 path = "src/bin/si_hpc_scaling.rs"
+required-features = ["capnp-wire"]
 
 [[test]]
 name = "nq_max_cli"

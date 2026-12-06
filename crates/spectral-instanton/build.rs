@@ -98,11 +98,47 @@ fn build_cbe_surface(out_dir: &std::path::Path) {
     );
 }
 
+#[cfg(feature = "capnp-wire")]
+fn compile_capnp_schemas() {
+    println!("cargo:rerun-if-changed=schema/SpectralRate.capnp");
+    println!("cargo:rerun-if-changed=schema/SpectralBench.capnp");
+    println!("cargo:rerun-if-env-changed=CAPNP");
+    println!("cargo:rerun-if-env-changed=EBROOTCAPNPROTO");
+
+    let mut cmd = capnpc::CompilerCommand::new();
+    if let Ok(exe) = std::env::var("CAPNP") {
+        if !exe.trim().is_empty() {
+            cmd.capnp_executable(exe);
+        }
+    } else if let Ok(eb_root) = std::env::var("EBROOTCAPNPROTO") {
+        let candidate = PathBuf::from(eb_root).join("bin/capnp");
+        if candidate.is_file() {
+            cmd.capnp_executable(candidate);
+        }
+    } else if let Ok(home) = std::env::var("HOME") {
+        let pixi_capnp = PathBuf::from(home).join(".pixi/bin/capnp");
+        if pixi_capnp.is_file() {
+            // Prefer working pixi capnp on hosts where ~/.local/bin/capnp is broken.
+            if Command::new(&pixi_capnp).arg("--version").status().map(|s| s.success()).unwrap_or(false) {
+                cmd.capnp_executable(pixi_capnp);
+            }
+        }
+    }
+    cmd.src_prefix("schema")
+        .import_path("schema")
+        .file("schema/SpectralRate.capnp")
+        .file("schema/SpectralBench.capnp")
+        .run()
+        .expect("capnpc failed to compile SpectralRate.capnp / SpectralBench.capnp");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     emit_git_sha();
     println!("cargo:rustc-link-lib=lapack");
     println!("cargo:rustc-link-lib=blas");
+    #[cfg(feature = "capnp-wire")]
+    compile_capnp_schemas();
     if std::env::var_os("CARGO_FEATURE_CBE_SURFACE").is_some() {
         let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
         build_cbe_surface(&out_dir);

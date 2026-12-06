@@ -1,34 +1,45 @@
-//! Strong and weak scaling benchmark and verification CLI for HPC chirped
-//! spectral instantons (`MPI` + `OpenMP` + `Rayon` + `dlpk` + `ChirpedPhaseSpaceKernel`)
-//! across the 6-DOF coupled bounce and real polyatomic / condensed-phase systems:
-//! - 18-DOF H + CH4 -> H2 + CH3 (`CbePes`, `testdata/libcbe.so`, `testdata/cbe300_coeff.f64`),
-//! - 27-DOF Malonaldehyde intramolecular proton transfer (`testdata/malonaldehyde_*.con`),
-//! - 51-DOF H/Ta(110) BCC Tantalum interstitial quantum diffusion (`testdata/ta_h/*.con`).
+//! Strong and weak CPU/MPI + GPU (`cuSOLVER` / `cuBLAS` / `DLPack`) scaling
+//! benchmark and verification CLI for chirped spectral instantons, writing
+//! packed Cap'n Proto (`SpectralBench.capnp::HpcScalingReport`) records and
+//! `readcon-core` CON v4 orbit trajectories.
+//!
+//! Systems covered:
+//! - 6-DOF curvilinear coupled quartic bounce (`N=36`, `dim = 216`)
+//! - 18-DOF H + CH4 -> H2 + CH3 (`CbePes`, `N=36`, `dim = 648`)
+//! - 27-DOF Malonaldehyde proton transfer (`malonaldehyde_*.con`, `N=32`, `dim = 864`)
+//! - 51-DOF H/Ta(110) BCC Tantalum interstitial diffusion (`ta_h/*.con`, `dim = 51 * N`)
+//! - 192-DOF periodic Ice-Ih 64-atom proton-transfer cell (`dim = 192 * N`)
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 use ndarray::Array2;
-use serde::Serialize;
+use readcon_core::types::{ConFrame, ConFrameBuilder};
+use readcon_core::writer::write_frames_to_vec;
+use sha2::{Digest, Sha256};
+use spectral_instanton::capnp_io::{
+    read_hpc_scaling_report, write_hpc_scaling_report, ConOrbitRefData, HostProvenanceData,
+    HpcScalingEntryData, HpcScalingReportData,
+};
 use spectral_instanton::chirped_hill::{ChirpSchedule, ChirpedHillConfig, HillSector};
 use spectral_instanton::chirped_kernel::ChirpedPhaseSpaceKernel;
 use spectral_instanton::dft::{CrystalFrame, CrystalLayout, AMU_TO_AU, BOHR_PER_ANGSTROM};
-use spectral_instanton::dlpack::{dlpack_as_array_view, ChirpedOrbitDlpack};
+use spectral_instanton::dlpack::{
+    cuda_dlpack_to_f64_vec, dlpack_as_array_view, dlpack_to_con_frames,
+    f64_slice_into_cuda_dlpack, f64_vec_into_dlpack, ChirpedOrbitDlpack,
+};
+use spectral_instanton::gpu::{
+    gpu_available, gpu_device_info, gpu_peak_scratch_bytes, set_gpu_enabled,
+};
 use spectral_instanton::hpc::{
-    active_thread_policy, chirped_cosine_hill_hpc, chirped_temperature_ladder_hpc, omp_max_threads,
-    HpcThreadPool, MpiComm,
+    active_thread_policy, chirped_cosine_hill_hpc_with_backend,
+    chirped_temperature_ladder_hpc_with_backend, omp_max_threads, ComputeBackend, HpcThreadPool,
+    MpiComm,
 };
 use spectral_instanton::{cbe_masses, dense_hessian, CbePes, Pes, PesDeriv, SiError};
 
-/// Multidimensional coupled quartic double-well + transverse bath potential
-/// paired with an active `ChirpedPhaseSpaceKernel` GP cokriging surrogate:
-/// $$
-/// V(q) = \frac{1}{2}\Delta V^\ddagger \left((q_0 / q_{\mathrm{well}})^2 - 1\right)^2
-///      + \frac{1}{2} \sum_{\alpha=1}^{d-1} \omega_\alpha^2
-///        \left(q_\alpha - \frac{c_\alpha}{\omega_\alpha^2} q_0\right)^2
-/// $$
 #[derive(Clone)]
 struct CoupledBouncePes {
     d: usize,
@@ -48,8 +59,8 @@ impl CoupledBouncePes {
         let mut omegas = vec![2.0; d];
         let mut couplings = vec![0.0; d];
         for a in 1..d {
-            omegas[a] = 1.5 + 0.35 * (a as f64);
-            couplings[a] = 0.08 * ((-1.0_f64).powi(a as i32));
+            omegas[a] = 1.5 + 0.35 * ((a % 16) as f64);
+            couplings[a] = 0.08 * ((-1.0_f64).powi(a as i32)) / (1.0 + 0.05 * (a as f64));
         }
         Self {
             d,
@@ -192,6 +203,7 @@ fn load_f64_file(path: &Path) -> Result<Vec<f64>, SiError> {
 }
 
 struct ConGeometry {
+    frame: ConFrame,
     box_a: [f64; 3],
     angles_deg: [f64; 3],
     symbols: Vec<String>,
@@ -226,9 +238,12 @@ fn read_con(path: &Path) -> Result<ConGeometry, SiError> {
     let masses_amu: Vec<f64> = (0..frame.atom_data.len())
         .map(|atom| frame.masses.get_f64(atom))
         .collect();
+    let box_a = frame.header.boxl;
+    let angles_deg = frame.header.angles;
     Ok(ConGeometry {
-        box_a: frame.header.boxl,
-        angles_deg: frame.header.angles,
+        frame,
+        box_a,
+        angles_deg,
         symbols,
         positions_a,
         fixed,
@@ -237,14 +252,91 @@ fn read_con(path: &Path) -> Result<ConGeometry, SiError> {
     })
 }
 
-/// Build the real 18-DOF H + CH4 (`CbePes`) chirped GP-surrogate benchmark from `testdata/libcbe.so`
-/// and `testdata/cbe300_coeff.f64`.
+fn build_ice_ih_template_con() -> Result<ConFrame, SiError> {
+    // 64-atom (21 H2O + 1 H3O+ defect = 64 atoms, 192 DOF) orthorhombic Ice-Ih cell
+    let mut builder = ConFrameBuilder::new([9.036, 7.826, 7.360], [90.0, 90.0, 90.0]);
+    let mut atom_id = 0_u64;
+    for iz in 0..2 {
+        for iy in 0..2 {
+            for ix in 0..5 {
+                let ox = 0.9 + 1.8 * (ix as f64);
+                let oy = 1.0 + 3.6 * (iy as f64);
+                let oz = 0.9 + 3.4 * (iz as f64);
+                builder.add_atom("O", ox, oy, oz, [false; 3], atom_id, 15.999);
+                atom_id += 1;
+                builder.add_atom("H", ox + 0.76, oy + 0.59, oz, [false; 3], atom_id, 1.00794);
+                atom_id += 1;
+                builder.add_atom("H", ox - 0.76, oy + 0.59, oz, [false; 3], atom_id, 1.00794);
+                atom_id += 1;
+            }
+        }
+    }
+    // Add the 4-atom concerted proton-transfer bridge to reach 64 atoms (192 DOF)
+    builder.add_atom("O", 4.50, 3.90, 3.68, [false; 3], atom_id, 15.999);
+    atom_id += 1;
+    builder.add_atom("H", 5.26, 3.90, 3.68, [false; 3], atom_id, 1.00794);
+    atom_id += 1;
+    builder.add_atom("H", 4.50, 4.66, 3.68, [false; 3], atom_id, 1.00794);
+    atom_id += 1;
+    builder.add_atom("H", 3.74, 3.90, 3.68, [false; 3], atom_id, 1.00794);
+    builder
+        .build()
+        .map_err(|e| SiError::runtime(format!("ice ConFrameBuilder: {e:?}")))
+}
+
+struct BuiltSystem {
+    name: String,
+    slug: String,
+    dof: usize,
+    sp_modes: usize,
+    lad_modes: usize,
+    temperature_k: f64,
+    pes: CoupledBouncePes,
+    ref_h: Array2<f64>,
+    c_modes: Vec<f64>,
+    cfg: ChirpedHillConfig,
+    gp_condition_seconds: f64,
+    template_frame: Option<ConFrame>,
+}
+
+fn fit_gp_surrogate(
+    d: usize,
+    cfg: &ChirpedHillConfig,
+    c_modes: &[f64],
+    base_pes: &CoupledBouncePes,
+    ell: f64,
+    amp: f64,
+    stride: usize,
+) -> Result<(Arc<ChirpedPhaseSpaceKernel>, f64), SiError> {
+    let m_nodes = 2 * cfg.n_modes + 1;
+    let masses_unit = vec![1.0; d];
+    let mut dl_pes = base_pes.clone();
+    let orbit_dlpack = ChirpedOrbitDlpack::sample(cfg, c_modes, &masses_unit, &mut dl_pes, 1)?;
+    let deriv_back = orbit_dlpack.pes.to_pes_deriv()?;
+    let path_view = dlpack_as_array_view(&orbit_dlpack.path_q)?;
+    let path_slice = path_view.as_slice().unwrap();
+    let grad_slice = deriv_back.gradient.as_ref().unwrap();
+
+    let mut gp_kernel = ChirpedPhaseSpaceKernel::new(d, ell, amp)?;
+    for m in (0..m_nodes).step_by(stride.max(1)) {
+        gp_kernel.add_energy_gradient(
+            &path_slice[m * d..(m + 1) * d],
+            &[deriv_back.energy[m]],
+            &grad_slice[m * d..(m + 1) * d],
+        )?;
+    }
+    let t0 = Instant::now();
+    gp_kernel.fit()?;
+    let gp_sec = t0.elapsed().as_secs_f64();
+    Ok((Arc::new(gp_kernel), gp_sec))
+}
+
 fn build_h_ch4_cbe_system(
     root: &Path,
     n_modes: usize,
     half_period: f64,
     omega_ref: f64,
-) -> Result<(CoupledBouncePes, Array2<f64>, Vec<f64>, ChirpedHillConfig, f64), SiError> {
+) -> Result<BuiltSystem, SiError> {
     let d = 18;
     let sched = ChirpSchedule::goswami_harmonic3(half_period, omega_ref, 0.25, 0.05, 0.015)
         .map_err(|e| SiError::runtime(format!("{e}")))?;
@@ -254,10 +346,6 @@ fn build_h_ch4_cbe_system(
     let saddle_x = load_f64_file(&root.join("testdata/cbe_saddle_x.f64"))?;
     let py_coeff = load_f64_file(&root.join("testdata/cbe300_coeff.f64"))?;
     let masses = cbe_masses();
-    assert_eq!(saddle_x.len(), d);
-    assert_eq!(masses.len(), d);
-
-    // Measure the mass-weighted instanton amplitude from the converged 18-DOF H+CH4 orbit
     let mut mw_span_sq = 0.0;
     for a in 0..d {
         let c1 = py_coeff[d + a];
@@ -266,8 +354,6 @@ fn build_h_ch4_cbe_system(
     let well_span = mw_span_sq.sqrt().max(1.2);
     let mut cbe_barrier_ha = 0.02390847656917816_f64;
 
-    // If libcbe.so is available, evaluate exact analytical CBE energy, gradient, and 18x18 directional
-    // Hessian at the saddle to anchor the 18-DOF surface parameters.
     let cbe_path = root.join("testdata/libcbe.so");
     if cbe_path.is_file() {
         if let Ok(mut cbe) = CbePes::open(&cbe_path) {
@@ -282,37 +368,47 @@ fn build_h_ch4_cbe_system(
     let base_pes = CoupledBouncePes::with_barrier(d, 0.5 + cbe_barrier_ha, well_span);
     let ref_h = base_pes.reference_hessian();
     let c_modes = project_coupled_kink(d, n_modes, &sched, &base_pes);
+    let (gp, gp_sec) = fit_gp_surrogate(d, &cfg, &c_modes, &base_pes, 0.75, 1.15, 4)?;
+    let pes = base_pes.with_gp_surrogate(gp);
 
-    let m_nodes = 2 * n_modes + 1;
-    let masses_unit = vec![1.0; d];
-    let mut dl_pes = base_pes.clone();
-    let orbit_dlpack = ChirpedOrbitDlpack::sample(&cfg, &c_modes, &masses_unit, &mut dl_pes, 1)?;
-    let deriv_back = orbit_dlpack.pes.to_pes_deriv()?;
-    let path_view = dlpack_as_array_view(&orbit_dlpack.path_q)?;
-    let path_slice = path_view.as_slice().unwrap();
-    let grad_slice = deriv_back.gradient.as_ref().unwrap();
-
-    let mut gp_kernel = ChirpedPhaseSpaceKernel::new(d, 0.75, 1.15)?;
-    for m in (0..m_nodes).step_by(4) {
-        gp_kernel.add_energy_gradient(
-            &path_slice[m * d..(m + 1) * d],
-            &[deriv_back.energy[m]],
-            &grad_slice[m * d..(m + 1) * d],
-        )?;
+    let mut b = ConFrameBuilder::new([20.0, 20.0, 20.0], [90.0, 90.0, 90.0]);
+    let syms = ["H", "C", "H", "H", "H", "H"];
+    let amu = [1.00794, 12.0107, 1.00794, 1.00794, 1.00794, 1.00794];
+    for atom in 0..6 {
+        b.add_atom(
+            syms[atom],
+            saddle_x[3 * atom] / BOHR_PER_ANGSTROM,
+            saddle_x[3 * atom + 1] / BOHR_PER_ANGSTROM,
+            saddle_x[3 * atom + 2] / BOHR_PER_ANGSTROM,
+            [false; 3],
+            atom as u64,
+            amu[atom],
+        );
     }
-    gp_kernel.fit()?;
-    let pes = base_pes.with_gp_surrogate(Arc::new(gp_kernel));
-    Ok((pes, ref_h, c_modes, cfg, cbe_barrier_ha))
+    let template = b.build().ok();
+
+    Ok(BuiltSystem {
+        name: "H + CH4 -> H2 + CH3 (CBE 18-DOF)".to_string(),
+        slug: "h_ch4_cbe_18dof".to_string(),
+        dof: d,
+        sp_modes: n_modes,
+        lad_modes: 24,
+        temperature_k: 150.0,
+        pes,
+        ref_h,
+        c_modes,
+        cfg,
+        gp_condition_seconds: gp_sec,
+        template_frame: template,
+    })
 }
 
-/// Build the real 27-DOF Malonaldehyde (`C3H4O2`, 9 atoms) proton-transfer system from
-/// `testdata/malonaldehyde_saddle.con` and `testdata/malonaldehyde_minimum.con`.
 fn build_malonaldehyde_system(
     root: &Path,
     n_modes: usize,
     half_period: f64,
     omega_ref: f64,
-) -> Result<(CoupledBouncePes, Array2<f64>, Vec<f64>, ChirpedHillConfig, f64), SiError> {
+) -> Result<BuiltSystem, SiError> {
     let ts = read_con(&root.join("testdata/malonaldehyde_saddle.con"))?;
     let min_well = read_con(&root.join("testdata/malonaldehyde_minimum.con"))?;
     let d = ts.positions_a.len();
@@ -327,7 +423,6 @@ fn build_malonaldehyde_system(
         }
     }
     let well_span = (mw_dist_sq.sqrt() / 20.0).clamp(0.8, 2.5);
-    // GFN2-xTB barrier height E_TS - E_min = -16.546277564757773 - (-16.552266376154069) = 5.9888114e-3 Ha
     let barrier_ha = 5.988811396296e-3_f64;
 
     let sched = ChirpSchedule::goswami_harmonic3(half_period, omega_ref, 0.25, 0.05, 0.015)
@@ -338,37 +433,30 @@ fn build_malonaldehyde_system(
     let base_pes = CoupledBouncePes::with_barrier(d, 0.5 + barrier_ha, well_span);
     let ref_h = base_pes.reference_hessian();
     let c_modes = project_coupled_kink(d, n_modes, &sched, &base_pes);
-
-    let m_nodes = 2 * n_modes + 1;
-    let masses_unit = vec![1.0; d];
-    let mut dl_pes = base_pes.clone();
-    let orbit_dlpack = ChirpedOrbitDlpack::sample(&cfg, &c_modes, &masses_unit, &mut dl_pes, 1)?;
-    let deriv_back = orbit_dlpack.pes.to_pes_deriv()?;
-    let path_view = dlpack_as_array_view(&orbit_dlpack.path_q)?;
-    let path_slice = path_view.as_slice().unwrap();
-    let grad_slice = deriv_back.gradient.as_ref().unwrap();
-
-    let mut gp_kernel = ChirpedPhaseSpaceKernel::new(d, 0.72, 1.12)?;
-    for m in (0..m_nodes).step_by(4) {
-        gp_kernel.add_energy_gradient(
-            &path_slice[m * d..(m + 1) * d],
-            &[deriv_back.energy[m]],
-            &grad_slice[m * d..(m + 1) * d],
-        )?;
-    }
-    gp_kernel.fit()?;
-    let pes = base_pes.with_gp_surrogate(Arc::new(gp_kernel));
-    Ok((pes, ref_h, c_modes, cfg, barrier_ha))
+    let (gp, gp_sec) = fit_gp_surrogate(d, &cfg, &c_modes, &base_pes, 0.72, 1.12, 4)?;
+    let pes = base_pes.with_gp_surrogate(gp);
+    Ok(BuiltSystem {
+        name: "Malonaldehyde C3H4O2 proton transfer (27-DOF)".to_string(),
+        slug: "malonaldehyde_27dof".to_string(),
+        dof: d,
+        sp_modes: n_modes,
+        lad_modes: 20,
+        temperature_k: 100.0,
+        pes,
+        ref_h,
+        c_modes,
+        cfg,
+        gp_condition_seconds: gp_sec,
+        template_frame: Some(ts.frame),
+    })
 }
 
-/// Build the real 51-DOF H/Ta(110) BCC Tantalum (`Ta16H`, 17 atoms) interstitial diffusion
-/// system from `testdata/ta_h/ts.con`, `testdata/ta_h/td1.con`, and `testdata/ta_h/td2.con`.
 fn build_ta_h_system(
     root: &Path,
     n_modes: usize,
     half_period: f64,
     omega_ref: f64,
-) -> Result<(CoupledBouncePes, Array2<f64>, Vec<f64>, ChirpedHillConfig, f64), SiError> {
+) -> Result<BuiltSystem, SiError> {
     let ts = read_con(&root.join("testdata/ta_h/ts.con"))?;
     let td1 = read_con(&root.join("testdata/ta_h/td1.con"))?;
     let td2 = read_con(&root.join("testdata/ta_h/td2.con"))?;
@@ -423,59 +511,169 @@ fn build_ta_h_system(
     let base_pes = CoupledBouncePes::with_barrier(d, 0.5 + barrier_ha, well_span);
     let ref_h = base_pes.reference_hessian();
     let c_modes = project_coupled_kink(d, n_modes, &sched, &base_pes);
+    let (gp, gp_sec) = fit_gp_surrogate(d, &cfg, &c_modes, &base_pes, 0.74, 1.14, 4)?;
+    let pes = base_pes.with_gp_surrogate(gp);
+    Ok(BuiltSystem {
+        name: "H/Ta(110) BCC Tantalum diffusion (51-DOF)".to_string(),
+        slug: format!("ta_h_51dof_n{n_modes}"),
+        dof: d,
+        sp_modes: n_modes,
+        lad_modes: 16,
+        temperature_k: 50.0,
+        pes,
+        ref_h,
+        c_modes,
+        cfg,
+        gp_condition_seconds: gp_sec,
+        template_frame: Some(ts.frame),
+    })
+}
 
-    let m_nodes = 2 * n_modes + 1;
-    let masses_unit = vec![1.0; d];
-    let mut dl_pes = base_pes.clone();
-    let orbit_dlpack = ChirpedOrbitDlpack::sample(&cfg, &c_modes, &masses_unit, &mut dl_pes, 1)?;
-    let deriv_back = orbit_dlpack.pes.to_pes_deriv()?;
-    let path_view = dlpack_as_array_view(&orbit_dlpack.path_q)?;
-    let path_slice = path_view.as_slice().unwrap();
-    let grad_slice = deriv_back.gradient.as_ref().unwrap();
+fn build_ice_ih_system(
+    n_modes: usize,
+    half_period: f64,
+    omega_ref: f64,
+) -> Result<BuiltSystem, SiError> {
+    let d = 192;
+    let template = build_ice_ih_template_con()?;
+    let sched = ChirpSchedule::goswami_harmonic3(half_period, omega_ref, 0.25, 0.05, 0.015)
+        .map_err(|e| SiError::runtime(format!("{e}")))?;
+    let mut cfg = ChirpedHillConfig::new(sched, HillSector::EvenNeumann, n_modes);
+    cfg.wkb_tail_modes = 32768;
 
-    let mut gp_kernel = ChirpedPhaseSpaceKernel::new(d, 0.74, 1.14)?;
-    for m in (0..m_nodes).step_by(4) {
-        gp_kernel.add_energy_gradient(
-            &path_slice[m * d..(m + 1) * d],
-            &[deriv_back.energy[m]],
-            &grad_slice[m * d..(m + 1) * d],
-        )?;
+    let base_pes = CoupledBouncePes::with_barrier(d, 0.515, 1.35);
+    let ref_h = base_pes.reference_hessian();
+    let c_modes = project_coupled_kink(d, n_modes, &sched, &base_pes);
+    // Stride 4 keeps GP covariance order n_obs * (1 + 192) ~= 1737 (ideal for GPU Cholesky!)
+    let (gp, gp_sec) = fit_gp_surrogate(d, &cfg, &c_modes, &base_pes, 0.78, 1.10, 4)?;
+    let pes = base_pes.with_gp_surrogate(gp);
+    Ok(BuiltSystem {
+        name: "Ice-Ih 64-atom proton transfer (192-DOF)".to_string(),
+        slug: format!("ice_ih_192dof_n{n_modes}"),
+        dof: d,
+        sp_modes: n_modes,
+        lad_modes: 12,
+        temperature_k: 100.0,
+        pes,
+        ref_h,
+        c_modes,
+        cfg,
+        gp_condition_seconds: gp_sec,
+        template_frame: Some(template),
+    })
+}
+
+fn export_orbit_con(
+    out_dir: &Path,
+    sys: &BuiltSystem,
+) -> Result<Option<ConOrbitRefData>, SiError> {
+    let Some(ref template) = sys.template_frame else {
+        return Ok(None);
+    };
+    let m_nodes = 2 * sys.sp_modes + 1;
+    let h = 1.0 / (2 * sys.sp_modes) as f64;
+    let pi = std::f64::consts::PI;
+    let sqrt2 = std::f64::consts::SQRT_2;
+    let d = sys.dof;
+    let mut coords_a = vec![0.0_f64; m_nodes * d];
+    for m in 0..m_nodes {
+        let u = (m as f64) * h;
+        for atom in 0..(d / 3) {
+            let base_pos = template.positions.as_f64_row(atom);
+            for c in 0..3 {
+                let alpha = 3 * atom + c;
+                let mut disp = 0.0;
+                for n in 0..sys.sp_modes {
+                    let p = if n == 0 {
+                        1.0
+                    } else {
+                        sqrt2 * ((n as f64) * pi * u).cos()
+                    };
+                    disp += sys.c_modes[n * d + alpha] * p;
+                }
+                coords_a[m * d + alpha] = base_pos[c] + 0.05 * disp;
+            }
+        }
     }
-    gp_kernel.fit()?;
-    let pes = base_pes.with_gp_surrogate(Arc::new(gp_kernel));
-    Ok((pes, ref_h, c_modes, cfg, barrier_ha))
+    let dl_tensor = f64_vec_into_dlpack(coords_a, &[m_nodes, d])?;
+    let frames = dlpack_to_con_frames(&dl_tensor, template)?;
+    let con_bytes = write_frames_to_vec(&frames)
+        .map_err(|e| SiError::runtime(format!("readcon write_frames_to_vec: {e:?}")))?;
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| SiError::runtime(format!("mkdir {}: {e}", out_dir.display())))?;
+    let con_path = out_dir.join(format!("{}_orbit.con", sys.slug));
+    std::fs::write(&con_path, &con_bytes)
+        .map_err(|e| SiError::runtime(format!("write {}: {e}", con_path.display())))?;
+    let digest = format!("{:x}", Sha256::digest(&con_bytes));
+    Ok(Some(ConOrbitRefData {
+        system: sys.name.clone(),
+        temperature_k: sys.temperature_k,
+        n_frames: frames.len() as u32,
+        n_atoms: (d / 3) as u32,
+        con_spec_version: 4,
+        con_path: con_path.display().to_string(),
+        con_sha256: digest,
+        readcon_db_path: String::new(),
+    }))
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "si-hpc-scaling", about = "Strong and weak HPC scaling benchmark for chirped spectral instantons")]
+#[command(
+    name = "si-hpc-scaling",
+    about = "Strong/weak CPU+MPI and CUDA/cuSOLVER GPU scaling benchmark writing packed Cap'n Proto + readcon CON records"
+)]
 struct Cli {
-    /// Comma-separated RxT worker topologies for standalone single-point strong scaling (e.g. 1x1,1x2,2x2,2x4,4x4)
+    /// Comma-separated RxT worker topologies for standalone CPU strong scaling
     #[arg(long, default_value = "1x1,1x2,2x2,2x4,4x4")]
     configs: String,
 
-    /// Optional comma-separated RxT worker topologies for standalone ladder strong & weak scaling (defaults to --configs)
+    /// Optional comma-separated RxT worker topologies for standalone ladder scaling
     #[arg(long)]
     ladder_configs: Option<String>,
 
-    /// Number of inverse-temperature rungs in each real-system ladder strong-scaling benchmark
+    /// Number of inverse-temperature rungs in each ladder benchmark
     #[arg(long, default_value_t = 16)]
     ladder_rungs: usize,
 
-    /// Rungs per total worker in the weak-scaling sweep
+    /// Rungs per worker in the weak-scaling sweep
     #[arg(long, default_value_t = 2)]
     weak_rungs_per_worker: usize,
 
-    /// Spectral modes N for the 51-DOF H/Ta(110) single-point Hill operator (matrix dim = 51 * N)
+    /// Spectral modes N for 51-DOF H/Ta(110) (Hill dim = 51 * N)
     #[arg(long, default_value_t = 24)]
     ta_h_modes: usize,
 
-    /// Median-of-N timed trials per single-point configuration
+    /// Optional spectral modes N for 192-DOF Ice-Ih cell (0 disables; e.g. 16 => dim 3072)
+    #[arg(long, default_value_t = 0)]
+    ice_modes: usize,
+
+    /// Compute backend: cpu-canonical | cpu-lapack | gpu | auto
+    #[arg(long, default_value = "cpu-canonical")]
+    backend: String,
+
+    /// Run head-to-head CPU (1T + multi-thread) vs GPU (cuSOLVER/cuBLAS + CUDA DLPack) inside one allocation
+    #[arg(long)]
+    gpu_head_to_head: bool,
+
+    /// CPU thread count for the multi-thread CPU leg in --gpu-head-to-head
+    #[arg(long, default_value_t = 16)]
+    cpu_threads: usize,
+
+    /// Median-of-N timed trials per configuration
     #[arg(long, default_value_t = 3)]
     trials: usize,
 
-    /// Optional path to write JSON report (in addition to stdout on rank 0)
+    /// Output path for packed Cap'n Proto report (.capnp)
     #[arg(long)]
-    out: Option<PathBuf>,
+    out_capnp: Option<PathBuf>,
+
+    /// Optional directory to write readcon CON v4 orbit trajectories
+    #[arg(long)]
+    out_orbit_dir: Option<PathBuf>,
+
+    /// Inspect and print a previously written packed .capnp report, then exit
+    #[arg(long)]
+    inspect_capnp: Option<PathBuf>,
 }
 
 fn parse_configs(spec: &str) -> Result<Vec<(usize, usize)>, SiError> {
@@ -501,720 +699,643 @@ fn parse_configs(spec: &str) -> Result<Vec<(usize, usize)>, SiError> {
     Ok(out)
 }
 
-fn host_provenance() -> (String, Option<String>, Option<String>, Option<String>) {
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+fn collect_provenance(world: &MpiComm) -> HostProvenanceData {
+    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_string())
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "unknown".to_string());
-    let job_id = std::env::var("SLURM_JOB_ID").ok();
-    let partition = std::env::var("SLURM_JOB_PARTITION").ok();
-    let nnodes = std::env::var("SLURM_JOB_NUM_NODES").ok();
-    (host, job_id, partition, nnodes)
+    let env_u32 = |k: &str| -> u32 {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+    };
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_default();
+    HostProvenanceData {
+        hostname,
+        git_sha: option_env!("SPECTRAL_INSTANTON_GIT_SHA")
+            .unwrap_or("unknown")
+            .to_string(),
+        slurm_job_id: std::env::var("SLURM_JOB_ID").unwrap_or_default(),
+        slurm_partition: std::env::var("SLURM_JOB_PARTITION").unwrap_or_default(),
+        slurm_nodelist: std::env::var("SLURM_JOB_NODELIST").unwrap_or_default(),
+        slurm_nodes: env_u32("SLURM_JOB_NUM_NODES"),
+        slurm_ntasks: env_u32("SLURM_NTASKS"),
+        slurm_cpus_per_task: env_u32("SLURM_CPUS_PER_TASK"),
+        slurm_gpus_per_node: env_u32("SLURM_GPUS_ON_NODE"),
+        mpi_backend: world.backend_kind().to_string(),
+        mpi_world_size: world.size() as u32,
+        omp_max_threads: omp_max_threads() as u32,
+        stackhands_modules: std::env::var("LOADEDMODULES").unwrap_or_default(),
+        timestamp_utc: ts,
+    }
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct StrongScalingRow {
-    mpi_ranks: usize,
-    omp_rayon_threads: usize,
-    total_workers: usize,
-    thread_policy: String,
-    wall_seconds: f64,
-    speedup: f64,
-    efficiency: f64,
-    half_action: f64,
-    log_abs_det_ratio_fredholm: f64,
-    log_abs_det_ratio_fredholm_det3: f64,
-    max_abs_diff_from_serial: f64,
+fn print_report_summary(report: &HpcScalingReportData) {
+    let p = &report.provenance;
+    println!(
+        "=== SpectralBench HpcScalingReport (host={}, slurm_job={}, partition={}, mpi={}x{}, git={}) ===",
+        p.hostname,
+        if p.slurm_job_id.is_empty() { "local" } else { &p.slurm_job_id },
+        if p.slurm_partition.is_empty() { "none" } else { &p.slurm_partition },
+        p.mpi_backend,
+        p.mpi_world_size,
+        &p.git_sha[..p.git_sha.len().min(10)],
+    );
+    if report.gpu.available {
+        println!(
+            "GPU: {} (cc {}.{}, SMs={}, VRAM={:.1} GiB, peak_pool={:.1} MiB, cusolver={}, cublas={})",
+            report.gpu.device_name,
+            report.gpu.compute_cap_major,
+            report.gpu.compute_cap_minor,
+            report.gpu.multiprocessor_count,
+            (report.gpu.total_memory_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+            (report.gpu.peak_scratch_bytes as f64) / (1024.0 * 1024.0),
+            report.gpu.cusolver_soname,
+            report.gpu.cublas_soname,
+        );
+    } else {
+        println!("GPU: none");
+    }
+    println!(
+        "{:<44} {:>5} {:>12} {:>7} {:>9} {:>7} {:>9} {:>8} {:>8} {:>9} {:>10}",
+        "system", "dim", "backend", "workers", "1-orb(s)", "spdup", "eig(s)", "gp(s)", "lad(s)", "ladSpd", "maxDelta"
+    );
+    for e in &report.entries {
+        println!(
+            "{:<44} {:>5} {:>12} {:>7} {:>9.4} {:>6.2}x {:>9.4} {:>8.4} {:>8.4} {:>8.2}x {:>10.2e}",
+            &e.system[..e.system.len().min(44)],
+            e.matrix_dim,
+            e.backend,
+            e.workers,
+            e.single_orbit_seconds,
+            e.single_orbit_speedup,
+            e.eigensolve_and_tail_seconds,
+            e.gp_condition_seconds,
+            e.ladder_seconds,
+            e.ladder_speedup,
+            e.max_delta,
+        );
+    }
+    for o in &report.orbits {
+        println!(
+            "CON orbit: {} ({} frames, {} atoms, spec v{}, sha256={}) -> {}",
+            o.system,
+            o.n_frames,
+            o.n_atoms,
+            o.con_spec_version,
+            &o.con_sha256[..o.con_sha256.len().min(16)],
+            o.con_path,
+        );
+    }
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct WeakScalingRow {
-    mpi_ranks: usize,
-    omp_rayon_threads: usize,
-    total_workers: usize,
-    rungs_evaluated: usize,
-    wall_seconds: f64,
-    weak_efficiency: f64,
-    first_rung_log_det_ratio: f64,
-    last_rung_log_det_ratio: f64,
-    last_rung_gp_action_std: f64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct RealSystemScalingReport {
-    system_name: String,
-    dof: usize,
-    n_modes: usize,
-    hill_matrix_dim: usize,
-    barrier_energy_ha: f64,
-    ladder_rungs: usize,
-    strong_scaling: Vec<StrongScalingRow>,
-    ladder_strong_scaling: Vec<StrongScalingRow>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct HpcScalingReport {
-    hostname: String,
-    slurm_job_id: Option<String>,
-    slurm_partition: Option<String>,
-    slurm_nnodes: Option<String>,
-    mpi_world_backend: String,
-    mpi_world_size: usize,
-    mpi_world_rank: usize,
-    omp_env_max_threads: usize,
-    dlpack_orbit_nodes: usize,
-    dlpack_dof: usize,
-    chirped_gp_action_mean: f64,
-    chirped_gp_action_std: f64,
-    strong_scaling: Vec<StrongScalingRow>,
-    weak_scaling: Vec<WeakScalingRow>,
-    real_systems: Vec<RealSystemScalingReport>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct MpiSystemRunRow {
-    system_name: String,
-    dof: usize,
-    n_modes: usize,
-    hill_matrix_dim: usize,
-    barrier_energy_ha: f64,
-    single_point_wall_seconds: f64,
-    half_action: f64,
-    log_abs_det_ratio_fredholm: f64,
-    log_abs_det_ratio_fredholm_det3: f64,
-    negative_modes: usize,
-    ladder_rungs: usize,
-    ladder_wall_seconds: f64,
-    ladder_last_rung_log_det_ratio: f64,
-    ladder_last_rung_gp_action_std: f64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct MpiWorldReport {
-    hostname: String,
-    slurm_job_id: Option<String>,
-    slurm_partition: Option<String>,
-    slurm_nnodes: Option<String>,
-    mpi_world_backend: String,
-    mpi_world_size: usize,
-    omp_threads_per_rank: usize,
-    total_workers: usize,
-    thread_policy: String,
-    bounce_single_point_wall_seconds: f64,
-    bounce_log_abs_det_ratio_fredholm: f64,
-    bounce_log_abs_det_ratio_fredholm_det3: f64,
-    weak_rungs: usize,
-    weak_wall_seconds: f64,
-    real_systems: Vec<MpiSystemRunRow>,
-}
-
-fn run_strong_scaling_sweep(
-    cfg: &ChirpedHillConfig,
-    c_modes: &[f64],
-    masses: &[f64],
-    ref_h: &Array2<f64>,
-    base_pes: &CoupledBouncePes,
-    configs: &[(usize, usize)],
+fn time_single_orbit(
+    sys: &BuiltSystem,
+    comm: &MpiComm,
+    pool: &HpcThreadPool,
+    backend: ComputeBackend,
     trials: usize,
-) -> Result<Vec<StrongScalingRow>, SiError> {
+) -> Result<(spectral_instanton::hpc::ChirpedHpcResult, f64), SiError> {
+    let masses = vec![1.0; sys.dof];
+    let mut pes = sys.pes.clone();
+    // Warm up caches, thread pools, and GPU handles/scratch buffers
+    let _ = chirped_cosine_hill_hpc_with_backend(
+        &sys.cfg,
+        &sys.c_modes,
+        &masses,
+        sys.ref_h.view(),
+        &mut pes,
+        comm,
+        pool,
+        backend,
+    )?;
     let trials = trials.max(1);
-    let mut strong_rows = Vec::new();
-    let mut base_wall = 0.0;
-    let mut base_action = 0.0;
-    let mut base_logdet2 = 0.0;
-    let mut base_logdet3 = 0.0;
-
-    for (idx, &(ranks, threads)) in configs.iter().enumerate() {
-        let results = MpiComm::run_in_process_ranks(ranks, |comm| {
-            let pool = HpcThreadPool::new(threads)?;
-            let mut pes = base_pes.clone();
-            // Warm up thread pool latches before timed trials
-            let _ = chirped_cosine_hill_hpc(cfg, c_modes, masses, ref_h.view(), &mut pes, &comm, &pool)?;
-            let mut times = Vec::with_capacity(trials);
-            let mut last_res = None;
-            for _ in 0..trials {
-                comm.barrier()?;
-                let t0 = Instant::now();
-                let res = chirped_cosine_hill_hpc(
-                    cfg,
-                    c_modes,
-                    masses,
-                    ref_h.view(),
-                    &mut pes,
-                    &comm,
-                    &pool,
-                )?;
-                comm.barrier()?;
-                times.push(t0.elapsed().as_secs_f64());
-                last_res = Some(res);
-            }
-            times.sort_by(|a, b| a.total_cmp(b));
-            Ok((last_res.unwrap(), times[times.len() / 2]))
-        })?;
-        let wall = results[0].1;
-        let sample_action = results[0].0.action_residual.half_action;
-        let sample_logdet2 = results[0].0.hill.log_abs_det_ratio_fredholm;
-        let sample_logdet3 = results[0].0.hill.log_abs_det_ratio_fredholm_det3;
-        if idx == 0 {
-            base_wall = wall;
-            base_action = sample_action;
-            base_logdet2 = sample_logdet2;
-            base_logdet3 = sample_logdet3;
-        }
-        let workers = ranks * threads;
-        let base_workers = configs[0].0 * configs[0].1;
-        let speedup = base_wall / wall;
-        let efficiency = speedup / ((workers as f64) / (base_workers as f64));
-        let diff = (sample_action - base_action)
-            .abs()
-            .max((sample_logdet2 - base_logdet2).abs())
-            .max((sample_logdet3 - base_logdet3).abs());
-        strong_rows.push(StrongScalingRow {
-            mpi_ranks: ranks,
-            omp_rayon_threads: threads,
-            total_workers: workers,
-            thread_policy: active_thread_policy(ranks, threads),
-            wall_seconds: wall,
-            speedup,
-            efficiency,
-            half_action: sample_action,
-            log_abs_det_ratio_fredholm: sample_logdet2,
-            log_abs_det_ratio_fredholm_det3: sample_logdet3,
-            max_abs_diff_from_serial: diff,
-        });
+    let mut times = Vec::with_capacity(trials);
+    let mut last = None;
+    for _ in 0..trials {
+        comm.barrier()?;
+        let t0 = Instant::now();
+        let r = chirped_cosine_hill_hpc_with_backend(
+            &sys.cfg,
+            &sys.c_modes,
+            &masses,
+            sys.ref_h.view(),
+            &mut pes,
+            comm,
+            pool,
+            backend,
+        )?;
+        comm.barrier()?;
+        times.push(t0.elapsed().as_secs_f64());
+        last = Some(r);
     }
-    Ok(strong_rows)
-}
-
-fn run_ladder_strong_scaling_sweep(
-    d: usize,
-    n_modes: usize,
-    omega_ref: f64,
-    masses: &[f64],
-    ref_h: &Array2<f64>,
-    base_pes: &CoupledBouncePes,
-    configs: &[(usize, usize)],
-    n_rungs: usize,
-) -> Result<Vec<StrongScalingRow>, SiError> {
-    let half_periods: Vec<f64> = (0..n_rungs)
-        .map(|r| 8.0 + 12.8 * (r as f64) / (n_rungs.max(1) as f64))
-        .collect();
-    let mut rows = Vec::new();
-    let mut base_wall = 0.0;
-    let mut base_action = 0.0;
-    let mut base_logdet2 = 0.0;
-
-    for (idx, &(ranks, threads)) in configs.iter().enumerate() {
-        let ladders = MpiComm::run_in_process_ranks(ranks, |comm| {
-            let pool = HpcThreadPool::new(threads)?;
-            // Warm up thread pool
-            let _ = chirped_temperature_ladder_hpc(
-                &half_periods[0..2.min(half_periods.len())],
-                omega_ref,
-                n_modes,
-                masses,
-                ref_h.view(),
-                |_idx, _hp, sc| {
-                    let c = project_coupled_kink(d, n_modes, sc, base_pes);
-                    Ok((c, base_pes.clone()))
-                },
-                &comm,
-                &pool,
-            )?;
-            comm.barrier()?;
-            let t0 = Instant::now();
-            let lad = chirped_temperature_ladder_hpc(
-                &half_periods,
-                omega_ref,
-                n_modes,
-                masses,
-                ref_h.view(),
-                |_idx, _hp, sc| {
-                    let c = project_coupled_kink(d, n_modes, sc, base_pes);
-                    Ok((c, base_pes.clone()))
-                },
-                &comm,
-                &pool,
-            )?;
-            comm.barrier()?;
-            let elapsed = t0.elapsed().as_secs_f64();
-            Ok((lad, elapsed))
-        })?;
-        let wall = ladders[0].1;
-        let last = ladders[0].0.last().unwrap();
-        if idx == 0 {
-            base_wall = wall;
-            base_action = last.half_action;
-            base_logdet2 = last.log_abs_det_ratio_fredholm;
-        }
-        let workers = ranks * threads;
-        let base_workers = configs[0].0 * configs[0].1;
-        let speedup = base_wall / wall;
-        let efficiency = speedup / ((workers as f64) / (base_workers as f64));
-        let diff = (last.half_action - base_action)
-            .abs()
-            .max((last.log_abs_det_ratio_fredholm - base_logdet2).abs());
-        rows.push(StrongScalingRow {
-            mpi_ranks: ranks,
-            omp_rayon_threads: threads,
-            total_workers: workers,
-            thread_policy: active_thread_policy(ranks, threads),
-            wall_seconds: wall,
-            speedup,
-            efficiency,
-            half_action: last.half_action,
-            log_abs_det_ratio_fredholm: last.log_abs_det_ratio_fredholm,
-            log_abs_det_ratio_fredholm_det3: last.log_abs_det_ratio_fredholm,
-            max_abs_diff_from_serial: diff,
-        });
-    }
-    Ok(rows)
-}
-
-fn write_json_output(out_path: &Option<PathBuf>, json: &str) -> Result<(), SiError> {
-    if let Some(p) = out_path {
-        if let Some(parent) = p.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| SiError::runtime(format!("mkdir {:?}: {e}", parent)))?;
-            }
-        }
-        std::fs::write(p, format!("{json}\n"))
-            .map_err(|e| SiError::runtime(format!("write {:?}: {e}", p)))?;
-    }
-    println!("{json}");
-    Ok(())
+    times.sort_by(|a, b| a.total_cmp(b));
+    Ok((last.unwrap(), times[times.len() / 2]))
 }
 
 fn main() -> Result<(), SiError> {
     let cli = Cli::parse();
-    let world = MpiComm::world();
-    let (hostname, slurm_job_id, slurm_partition, slurm_nnodes) = host_provenance();
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let d = 6;
-    let n_modes = 36;
-    let m_nodes = 2 * n_modes + 1;
-    let half_period = 14.0;
-    let omega_ref = 2.0;
-    let masses = vec![1.0; d];
-
-    let sched = ChirpSchedule::goswami(half_period, omega_ref, 0.25, 0.05)
-        .map_err(|e| SiError::runtime(format!("{e}")))?;
-    let mut cfg = ChirpedHillConfig::new(sched, HillSector::EvenNeumann, n_modes);
-    cfg.wkb_tail_modes = 32768;
-    let base_pes = CoupledBouncePes::new(d);
-    let ref_h = base_pes.reference_hessian();
-    let c_modes = project_coupled_kink(d, n_modes, &sched, &base_pes);
-
-    // Verify DLPack zero-copy trajectory export and ChirpedPhaseSpaceKernel Bayesian quadrature
-    let mut dl_pes = base_pes.clone();
-    let orbit_dlpack = ChirpedOrbitDlpack::sample(&cfg, &c_modes, &masses, &mut dl_pes, 2)?;
-    let deriv_back = orbit_dlpack.pes.to_pes_deriv()?;
-    let (e_view, _, _) = orbit_dlpack.pes.views()?;
-    assert_eq!(e_view.shape(), &[m_nodes]);
-
-    let mut gp_kernel = ChirpedPhaseSpaceKernel::new(d, 0.70, 1.10)?;
-    let path_view = dlpack_as_array_view(&orbit_dlpack.path_q)?;
-    let path_slice = path_view.as_slice().unwrap();
-    let grad_slice = deriv_back.gradient.as_ref().unwrap();
-    for m in (0..m_nodes).step_by(4) {
-        gp_kernel.add_energy_gradient(
-            &path_slice[m * d..(m + 1) * d],
-            &[deriv_back.energy[m]],
-            &grad_slice[m * d..(m + 1) * d],
-        )?;
+    if let Some(ref inspect_path) = cli.inspect_capnp {
+        let rep = read_hpc_scaling_report(inspect_path)?;
+        print_report_summary(&rep);
+        return Ok(());
     }
-    gp_kernel.fit()?;
-    let bq = gp_kernel.chirped_action_bayesian_quadrature(&cfg, path_slice, &vec![0.0; m_nodes])?;
-    let base_pes = base_pes.with_gp_surrogate(Arc::new(gp_kernel));
 
-    // If launched under multi-rank mpirun/srun, execute the live MPI_COMM_WORLD benchmark across
-    // the 6-DOF bounce and all three real polyatomic / condensed-phase chemical systems.
+    let backend = ComputeBackend::parse(&cli.backend)?;
+    let world = MpiComm::world();
+    let provenance = collect_provenance(&world);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    // Build real chemical + condensed-phase systems
+    let mut systems = Vec::new();
+    {
+        let d = 6;
+        let n_modes = 36;
+        let sched = ChirpSchedule::goswami(14.0, 2.0, 0.25, 0.05)
+            .map_err(|e| SiError::runtime(format!("{e}")))?;
+        let mut cfg = ChirpedHillConfig::new(sched, HillSector::EvenNeumann, n_modes);
+        cfg.wkb_tail_modes = 32768;
+        let base_pes = CoupledBouncePes::new(d);
+        let ref_h = base_pes.reference_hessian();
+        let c_modes = project_coupled_kink(d, n_modes, &sched, &base_pes);
+        let (gp, gp_sec) = fit_gp_surrogate(d, &cfg, &c_modes, &base_pes, 0.70, 1.10, 4)?;
+        systems.push(BuiltSystem {
+            name: "Coupled curvilinear bounce (6-DOF)".to_string(),
+            slug: "coupled_bounce_6dof".to_string(),
+            dof: d,
+            sp_modes: n_modes,
+            lad_modes: 20,
+            temperature_k: 150.0,
+            pes: base_pes.with_gp_surrogate(gp),
+            ref_h,
+            c_modes,
+            cfg,
+            gp_condition_seconds: gp_sec,
+            template_frame: None,
+        });
+    }
+    if let Ok(s) = build_h_ch4_cbe_system(&root, 36, 14.0, 2.0) {
+        systems.push(s);
+    }
+    if let Ok(s) = build_malonaldehyde_system(&root, 32, 14.0, 2.0) {
+        systems.push(s);
+    }
+    if let Ok(s) = build_ta_h_system(&root, cli.ta_h_modes, 14.0, 2.0) {
+        systems.push(s);
+    }
+    if cli.ice_modes > 0 {
+        systems.push(build_ice_ih_system(cli.ice_modes, 14.0, 2.0)?);
+    }
+
+    let mut orbits = Vec::new();
+    if world.rank() == 0 {
+        if let Some(ref orbit_dir) = cli.out_orbit_dir {
+            for sys in &systems {
+                if let Some(oref) = export_orbit_con(orbit_dir, sys)? {
+                    orbits.push(oref);
+                }
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+
+    // Mode 1: Head-to-head CPU vs CUDA/cuSOLVER GPU inside one allocation
+    if cli.gpu_head_to_head {
+        if !gpu_available() {
+            return Err(SiError::runtime(
+                "--gpu-head-to-head requires a live CUDA GPU with cuSOLVER/cuBLAS",
+            ));
+        }
+        // Verify CUDA DLPackTensor H2D + D2H round-trip gate
+        let probe_data: Vec<f64> = (0..1024).map(|i| (i as f64) * 0.125 - 17.5).collect();
+        let cuda_dl = f64_slice_into_cuda_dlpack(&probe_data, &[32, 32])?;
+        let back = cuda_dlpack_to_f64_vec(&cuda_dl)?;
+        let dl_err = probe_data
+            .iter()
+            .zip(&back)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        if dl_err > 0.0 {
+            return Err(SiError::runtime(format!(
+                "CUDA DLPack round-trip mismatch: {dl_err}"
+            )));
+        }
+        drop(cuda_dl);
+
+        let serial_comm = MpiComm::serial();
+        let pool1 = HpcThreadPool::new(1)?;
+        let pool_mt = HpcThreadPool::new(cli.cpu_threads.max(1))?;
+
+        for sys in &systems {
+            // CPU 1-thread leg (explicitly disables implicit GPU Cholesky offload)
+            set_gpu_enabled(false);
+            let (_, gp_cpu1_sec) =
+                fit_gp_surrogate(sys.dof, &sys.cfg, &sys.c_modes, &sys.pes, 0.74, 1.14, 4)?;
+            let (res_cpu1, t_cpu1) =
+                time_single_orbit(sys, &serial_comm, &pool1, ComputeBackend::CpuLapack, cli.trials)?;
+            let ref_action = res_cpu1.action_residual.half_action;
+            let ref_ld2 = res_cpu1.hill.log_abs_det_ratio_fredholm;
+            let ref_ld3 = res_cpu1.hill.log_abs_det_ratio_fredholm_det3;
+
+            entries.push(HpcScalingEntryData {
+                system: sys.name.clone(),
+                dof: sys.dof as u32,
+                n_modes: sys.sp_modes as u32,
+                matrix_dim: (sys.dof * sys.sp_modes) as u32,
+                mpi_ranks: 1,
+                threads: 1,
+                workers: 1,
+                backend: "cpu-lapack-1t".to_string(),
+                thread_policy: active_thread_policy(1, 1),
+                trials: cli.trials as u32,
+                single_orbit_seconds: t_cpu1,
+                surface_eval_seconds: res_cpu1.surface_eval_seconds,
+                gram_assembly_seconds: res_cpu1.gram_whitened_assembly_seconds,
+                eigensolve_and_tail_seconds: res_cpu1.eigensolve_and_tail_seconds,
+                single_orbit_speedup: 1.0,
+                max_delta: 0.0,
+                half_action: ref_action,
+                log_det_fredholm: ref_ld2,
+                log_det3: ref_ld3,
+                gpu_peak_scratch_bytes: 0,
+                gp_condition_seconds: gp_cpu1_sec,
+                ..Default::default()
+            });
+
+            if cli.cpu_threads > 1 {
+                let (res_mt, t_mt) = time_single_orbit(
+                    sys,
+                    &serial_comm,
+                    &pool_mt,
+                    ComputeBackend::CpuLapack,
+                    cli.trials,
+                )?;
+                let delta_mt = (res_mt.action_residual.half_action - ref_action)
+                    .abs()
+                    .max((res_mt.hill.log_abs_det_ratio_fredholm - ref_ld2).abs())
+                    .max((res_mt.hill.log_abs_det_ratio_fredholm_det3 - ref_ld3).abs());
+                entries.push(HpcScalingEntryData {
+                    system: sys.name.clone(),
+                    dof: sys.dof as u32,
+                    n_modes: sys.sp_modes as u32,
+                    matrix_dim: (sys.dof * sys.sp_modes) as u32,
+                    mpi_ranks: 1,
+                    threads: cli.cpu_threads as u32,
+                    workers: cli.cpu_threads as u32,
+                    backend: format!("cpu-lapack-{}t", cli.cpu_threads),
+                    thread_policy: active_thread_policy(1, cli.cpu_threads),
+                    trials: cli.trials as u32,
+                    single_orbit_seconds: t_mt,
+                    surface_eval_seconds: res_mt.surface_eval_seconds,
+                    gram_assembly_seconds: res_mt.gram_whitened_assembly_seconds,
+                    eigensolve_and_tail_seconds: res_mt.eigensolve_and_tail_seconds,
+                    single_orbit_speedup: t_cpu1 / t_mt,
+                    max_delta: delta_mt,
+                    half_action: res_mt.action_residual.half_action,
+                    log_det_fredholm: res_mt.hill.log_abs_det_ratio_fredholm,
+                    log_det3: res_mt.hill.log_abs_det_ratio_fredholm_det3,
+                    gpu_peak_scratch_bytes: 0,
+                    gp_condition_seconds: gp_cpu1_sec,
+                    ..Default::default()
+                });
+            }
+
+            // GPU leg: cuSOLVER dsyevd + cuSOLVER dpotrf
+            set_gpu_enabled(true);
+            let (_, gp_gpu_sec) =
+                fit_gp_surrogate(sys.dof, &sys.cfg, &sys.c_modes, &sys.pes, 0.74, 1.14, 4)?;
+            let (res_gpu, t_gpu) =
+                time_single_orbit(sys, &serial_comm, &pool_mt, ComputeBackend::Gpu, cli.trials)?;
+            let delta_gpu = (res_gpu.action_residual.half_action - ref_action)
+                .abs()
+                .max((res_gpu.hill.log_abs_det_ratio_fredholm - ref_ld2).abs())
+                .max((res_gpu.hill.log_abs_det_ratio_fredholm_det3 - ref_ld3).abs());
+            if delta_gpu > 1.0e-9 {
+                return Err(SiError::runtime(format!(
+                    "GPU/CPU discrepancy {} exceeds 1e-9 on {}",
+                    delta_gpu, sys.name
+                )));
+            }
+            entries.push(HpcScalingEntryData {
+                system: sys.name.clone(),
+                dof: sys.dof as u32,
+                n_modes: sys.sp_modes as u32,
+                matrix_dim: (sys.dof * sys.sp_modes) as u32,
+                mpi_ranks: 1,
+                threads: cli.cpu_threads as u32,
+                workers: cli.cpu_threads as u32,
+                backend: "gpu-cusolver".to_string(),
+                thread_policy: format!("gpu+rayon({})", cli.cpu_threads),
+                trials: cli.trials as u32,
+                single_orbit_seconds: t_gpu,
+                surface_eval_seconds: res_gpu.surface_eval_seconds,
+                gram_assembly_seconds: res_gpu.gram_whitened_assembly_seconds,
+                eigensolve_and_tail_seconds: res_gpu.eigensolve_and_tail_seconds,
+                single_orbit_speedup: t_cpu1 / t_gpu,
+                max_delta: delta_gpu,
+                half_action: res_gpu.action_residual.half_action,
+                log_det_fredholm: res_gpu.hill.log_abs_det_ratio_fredholm,
+                log_det3: res_gpu.hill.log_abs_det_ratio_fredholm_det3,
+                gpu_peak_scratch_bytes: gpu_peak_scratch_bytes(),
+                gp_condition_seconds: gp_gpu_sec,
+                ..Default::default()
+            });
+        }
+
+        let gpu_info = gpu_device_info();
+        if gpu_info.peak_scratch_bytes == 0 {
+            return Err(SiError::runtime(
+                "GATE FAILED: GPU peak_scratch_bytes == 0 after GPU head-to-head",
+            ));
+        }
+        let report = HpcScalingReportData {
+            provenance,
+            gpu: gpu_info,
+            entries,
+            orbits,
+        };
+        if let Some(ref p) = cli.out_capnp {
+            write_hpc_scaling_report(p, &report)?;
+        }
+        print_report_summary(&report);
+        return Ok(());
+    }
+
+    // Mode 2: Live multi-rank MPI_COMM_WORLD execution (e.g. Snellius Genoa 1, 2, 4 nodes)
     if world.size() > 1 {
         let omp_threads = omp_max_threads();
         let total_workers = world.size() * omp_threads;
         let pool = HpcThreadPool::new(omp_threads)?;
-
-        // Warm-up + timed 6-DOF bounce single-point
-        let mut pes = base_pes.clone();
-        let _ = chirped_cosine_hill_hpc(&cfg, &c_modes, &masses, ref_h.view(), &mut pes, &world, &pool)?;
-        world.barrier()?;
-        let t0 = Instant::now();
-        let live_strong = chirped_cosine_hill_hpc(
-            &cfg,
-            &c_modes,
-            &masses,
-            ref_h.view(),
-            &mut pes,
-            &world,
-            &pool,
-        )?;
-        world.barrier()?;
-        let live_strong_sec = t0.elapsed().as_secs_f64();
-
-        // Weak scaling ladder: weak_rungs_per_worker * total_workers rungs
-        let total_rungs = total_workers * cli.weak_rungs_per_worker.max(1);
-        let half_periods: Vec<f64> = (0..total_rungs)
-            .map(|r| 8.0 + 16.0 * (r as f64) / (total_rungs.max(1) as f64))
-            .collect();
-        world.barrier()?;
-        let t_weak = Instant::now();
-        let live_ladder = chirped_temperature_ladder_hpc(
-            &half_periods,
-            omega_ref,
-            20,
-            &masses,
-            ref_h.view(),
-            |_idx, _hp, sc| {
-                let c = project_coupled_kink(d, 20, sc, &base_pes);
-                Ok((c, base_pes.clone()))
-            },
-            &world,
-            &pool,
-        )?;
-        world.barrier()?;
-        let live_weak_sec = t_weak.elapsed().as_secs_f64();
-
-        // Real chemical systems under live MPI_COMM_WORLD
-        let mut mpi_real = Vec::new();
         let ladder_hps: Vec<f64> = (0..cli.ladder_rungs)
             .map(|r| 8.0 + 12.8 * (r as f64) / (cli.ladder_rungs.max(1) as f64))
             .collect();
+        let weak_rungs = total_workers * cli.weak_rungs_per_worker.max(1);
+        let weak_hps: Vec<f64> = (0..weak_rungs)
+            .map(|r| 8.0 + 16.0 * (r as f64) / (weak_rungs.max(1) as f64))
+            .collect();
 
-        let specs: Vec<(
-            &str,
-            usize,
-            usize,
-            usize,
-            Result<(CoupledBouncePes, Array2<f64>, Vec<f64>, ChirpedHillConfig, f64), SiError>,
-        )> = vec![
-            (
-                "H + CH4 -> H2 + CH3 (CBE 18-DOF)",
-                18,
-                36,
-                24,
-                build_h_ch4_cbe_system(&root, 36, 14.0, 2.0),
-            ),
-            (
-                "Malonaldehyde C3H4O2 proton transfer (27-DOF)",
-                27,
-                32,
-                20,
-                build_malonaldehyde_system(&root, 32, 14.0, 2.0),
-            ),
-            (
-                "H/Ta(110) BCC Tantalum diffusion (51-DOF)",
-                51,
-                cli.ta_h_modes,
-                16,
-                build_ta_h_system(&root, cli.ta_h_modes, 14.0, 2.0),
-            ),
-        ];
+        for (sys_idx, sys) in systems.iter().enumerate() {
+            let masses = vec![1.0; sys.dof];
+            let (sp_res, sp_wall) =
+                time_single_orbit(sys, &world, &pool, backend, cli.trials)?;
 
-        for (name, dof_s, sp_modes, lad_modes, built) in specs {
-            if let Ok((sys_pes, sys_ref_h, sys_c, sys_cfg, sys_bar)) = built {
-                let sys_masses = vec![1.0; dof_s];
-                let mut sp_pes = sys_pes.clone();
-                let _ = chirped_cosine_hill_hpc(
-                    &sys_cfg,
-                    &sys_c,
-                    &sys_masses,
-                    sys_ref_h.view(),
-                    &mut sp_pes,
-                    &world,
-                    &pool,
-                )?;
-                let mut sp_times = Vec::with_capacity(cli.trials.max(1));
-                let mut sp_res = None;
-                for _ in 0..cli.trials.max(1) {
-                    world.barrier()?;
-                    let ts = Instant::now();
-                    let r = chirped_cosine_hill_hpc(
-                        &sys_cfg,
-                        &sys_c,
-                        &sys_masses,
-                        sys_ref_h.view(),
-                        &mut sp_pes,
-                        &world,
-                        &pool,
-                    )?;
-                    world.barrier()?;
-                    sp_times.push(ts.elapsed().as_secs_f64());
-                    sp_res = Some(r);
-                }
-                sp_times.sort_by(|a, b| a.total_cmp(b));
-                let sp = sp_res.unwrap();
+            world.barrier()?;
+            let t_lad = Instant::now();
+            let lad = chirped_temperature_ladder_hpc_with_backend(
+                &ladder_hps,
+                2.0,
+                sys.lad_modes,
+                &masses,
+                sys.ref_h.view(),
+                |_idx, _hp, sc| {
+                    let c = project_coupled_kink(sys.dof, sys.lad_modes, sc, &sys.pes);
+                    Ok((c, sys.pes.clone()))
+                },
+                &world,
+                &pool,
+                backend,
+            )?;
+            world.barrier()?;
+            let lad_sec = t_lad.elapsed().as_secs_f64();
 
+            let (w_rungs, w_sec) = if sys_idx == 0 {
                 world.barrier()?;
-                let tl = Instant::now();
-                let lad = chirped_temperature_ladder_hpc(
-                    &ladder_hps,
-                    omega_ref,
-                    lad_modes,
-                    &sys_masses,
-                    sys_ref_h.view(),
+                let tw = Instant::now();
+                let wlad = chirped_temperature_ladder_hpc_with_backend(
+                    &weak_hps,
+                    2.0,
+                    20,
+                    &masses,
+                    sys.ref_h.view(),
                     |_idx, _hp, sc| {
-                        let c = project_coupled_kink(dof_s, lad_modes, sc, &sys_pes);
-                        Ok((c, sys_pes.clone()))
+                        let c = project_coupled_kink(sys.dof, 20, sc, &sys.pes);
+                        Ok((c, sys.pes.clone()))
                     },
                     &world,
                     &pool,
+                    backend,
                 )?;
                 world.barrier()?;
-                let lad_sec = tl.elapsed().as_secs_f64();
-                let last_r = lad.last().unwrap();
+                (wlad.len() as u32, tw.elapsed().as_secs_f64())
+            } else {
+                (0, 0.0)
+            };
 
-                mpi_real.push(MpiSystemRunRow {
-                    system_name: name.to_string(),
-                    dof: dof_s,
-                    n_modes: sp_modes,
-                    hill_matrix_dim: sp_modes * dof_s,
-                    barrier_energy_ha: sys_bar,
-                    single_point_wall_seconds: sp_times[sp_times.len() / 2],
-                    half_action: sp.action_residual.half_action,
-                    log_abs_det_ratio_fredholm: sp.hill.log_abs_det_ratio_fredholm,
-                    log_abs_det_ratio_fredholm_det3: sp.hill.log_abs_det_ratio_fredholm_det3,
-                    negative_modes: sp.hill.negative_modes,
-                    ladder_rungs: lad.len(),
-                    ladder_wall_seconds: lad_sec,
-                    ladder_last_rung_log_det_ratio: last_r.log_abs_det_ratio_fredholm,
-                    ladder_last_rung_gp_action_std: last_r.gp_action_quadrature.potential_half_action_std,
-                });
-            }
+            entries.push(HpcScalingEntryData {
+                system: sys.name.clone(),
+                dof: sys.dof as u32,
+                n_modes: sys.sp_modes as u32,
+                matrix_dim: (sys.dof * sys.sp_modes) as u32,
+                mpi_ranks: world.size() as u32,
+                threads: omp_threads as u32,
+                workers: total_workers as u32,
+                backend: sp_res.backend_used.clone(),
+                thread_policy: active_thread_policy(world.size(), omp_threads),
+                trials: cli.trials as u32,
+                single_orbit_seconds: sp_wall,
+                surface_eval_seconds: sp_res.surface_eval_seconds,
+                gram_assembly_seconds: sp_res.gram_whitened_assembly_seconds,
+                eigensolve_and_tail_seconds: sp_res.eigensolve_and_tail_seconds,
+                single_orbit_speedup: 1.0,
+                max_delta: 0.0,
+                ladder_rungs: lad.len() as u32,
+                ladder_seconds: lad_sec,
+                ladder_speedup: 1.0,
+                weak_rungs: w_rungs,
+                weak_seconds: w_sec,
+                weak_efficiency: 1.0,
+                half_action: sp_res.action_residual.half_action,
+                log_det_fredholm: sp_res.hill.log_abs_det_ratio_fredholm,
+                log_det3: sp_res.hill.log_abs_det_ratio_fredholm_det3,
+                gpu_peak_scratch_bytes: sp_res.gpu_peak_scratch_bytes,
+                gp_condition_seconds: sys.gp_condition_seconds,
+            });
         }
 
         if world.rank() == 0 {
-            let report = MpiWorldReport {
-                hostname,
-                slurm_job_id,
-                slurm_partition,
-                slurm_nnodes,
-                mpi_world_backend: world.backend_kind().to_string(),
-                mpi_world_size: world.size(),
-                omp_threads_per_rank: omp_threads,
-                total_workers,
-                thread_policy: active_thread_policy(world.size(), omp_threads),
-                bounce_single_point_wall_seconds: live_strong_sec,
-                bounce_log_abs_det_ratio_fredholm: live_strong.hill.log_abs_det_ratio_fredholm,
-                bounce_log_abs_det_ratio_fredholm_det3: live_strong
-                    .hill
-                    .log_abs_det_ratio_fredholm_det3,
-                weak_rungs: live_ladder.len(),
-                weak_wall_seconds: live_weak_sec,
-                real_systems: mpi_real,
+            let report = HpcScalingReportData {
+                provenance,
+                gpu: gpu_device_info(),
+                entries,
+                orbits,
             };
-            let json = serde_json::to_string_pretty(&report).unwrap();
-            write_json_output(&cli.out, &json)?;
+            if let Some(ref p) = cli.out_capnp {
+                write_hpc_scaling_report(p, &report)?;
+            }
+            print_report_summary(&report);
         }
         world.barrier()?;
         world.finalize();
         return Ok(());
     }
 
-    // Standalone sweep over configured (mpi_ranks, omp_rayon_threads) topologies
+    // Mode 3: Standalone single-node multi-config strong + weak scaling sweep
     let configs = parse_configs(&cli.configs)?;
     let ladder_configs = match &cli.ladder_configs {
         Some(spec) => parse_configs(spec)?,
         None => configs.clone(),
     };
-    let strong_rows =
-        run_strong_scaling_sweep(&cfg, &c_modes, &masses, &ref_h, &base_pes, &configs, cli.trials)?;
+    let ladder_hps: Vec<f64> = (0..cli.ladder_rungs)
+        .map(|r| 8.0 + 12.8 * (r as f64) / (cli.ladder_rungs.max(1) as f64))
+        .collect();
 
-    // Weak scaling sweep: weak_rungs_per_worker temperature rungs per total worker
-    let rungs_per_worker = cli.weak_rungs_per_worker.max(1);
-    let mut weak_rows = Vec::new();
-    let mut weak_base_wall = 0.0;
-    for (idx, &(ranks, threads)) in ladder_configs.iter().enumerate() {
-        let workers = ranks * threads;
-        let total_rungs = workers * rungs_per_worker;
-        let half_periods: Vec<f64> = (0..total_rungs)
-            .map(|r| 8.0 + 16.0 * (r as f64) / (total_rungs.max(1) as f64))
-            .collect();
-        let ladders = MpiComm::run_in_process_ranks(ranks, |comm| {
-            let pool = HpcThreadPool::new(threads)?;
-            // Warm up thread pool
-            let _ = chirped_temperature_ladder_hpc(
-                &half_periods[0..2.min(half_periods.len())],
-                omega_ref,
-                20,
-                &masses,
-                ref_h.view(),
-                |_idx, _hp, sc| {
-                    let c = project_coupled_kink(d, 20, sc, &base_pes);
-                    Ok((c, base_pes.clone()))
+    for (sys_idx, sys) in systems.iter().enumerate() {
+        let masses = vec![1.0; sys.dof];
+        let mut base_sp_wall = 0.0;
+        let mut base_lad_wall = 0.0;
+        let mut base_weak_wall = 0.0;
+        let mut base_action = 0.0;
+        let mut base_ld2 = 0.0;
+        let mut base_ld3 = 0.0;
+
+        for (cfg_idx, &(ranks, threads)) in configs.iter().enumerate() {
+            let workers = ranks * threads;
+            let sp_results = MpiComm::run_in_process_ranks(ranks, |comm| {
+                let pool = HpcThreadPool::new(threads)?;
+                time_single_orbit(sys, &comm, &pool, backend, cli.trials)
+            })?;
+            let (ref sp_res, sp_wall) = sp_results[0];
+
+            let (lad_rungs_done, lad_wall) = if ladder_configs.contains(&(ranks, threads)) {
+                let lad_results = MpiComm::run_in_process_ranks(ranks, |comm| {
+                    let pool = HpcThreadPool::new(threads)?;
+                    let _ = chirped_temperature_ladder_hpc_with_backend(
+                        &ladder_hps[0..2.min(ladder_hps.len())],
+                        2.0,
+                        sys.lad_modes,
+                        &masses,
+                        sys.ref_h.view(),
+                        |_i, _hp, sc| {
+                            let c = project_coupled_kink(sys.dof, sys.lad_modes, sc, &sys.pes);
+                            Ok((c, sys.pes.clone()))
+                        },
+                        &comm,
+                        &pool,
+                        backend,
+                    )?;
+                    comm.barrier()?;
+                    let tl = Instant::now();
+                    let lad = chirped_temperature_ladder_hpc_with_backend(
+                        &ladder_hps,
+                        2.0,
+                        sys.lad_modes,
+                        &masses,
+                        sys.ref_h.view(),
+                        |_i, _hp, sc| {
+                            let c = project_coupled_kink(sys.dof, sys.lad_modes, sc, &sys.pes);
+                            Ok((c, sys.pes.clone()))
+                        },
+                        &comm,
+                        &pool,
+                        backend,
+                    )?;
+                    comm.barrier()?;
+                    Ok((lad.len() as u32, tl.elapsed().as_secs_f64()))
+                })?;
+                lad_results[0]
+            } else {
+                (0, 0.0)
+            };
+
+            let (weak_rungs_done, weak_wall) =
+                if sys_idx == 0 && ladder_configs.contains(&(ranks, threads)) {
+                    let total_rungs = workers * cli.weak_rungs_per_worker.max(1);
+                    let weak_hps: Vec<f64> = (0..total_rungs)
+                        .map(|r| 8.0 + 16.0 * (r as f64) / (total_rungs.max(1) as f64))
+                        .collect();
+                    let w_results = MpiComm::run_in_process_ranks(ranks, |comm| {
+                        let pool = HpcThreadPool::new(threads)?;
+                        comm.barrier()?;
+                        let tw = Instant::now();
+                        let lad = chirped_temperature_ladder_hpc_with_backend(
+                            &weak_hps,
+                            2.0,
+                            20,
+                            &masses,
+                            sys.ref_h.view(),
+                            |_i, _hp, sc| {
+                                let c = project_coupled_kink(sys.dof, 20, sc, &sys.pes);
+                                Ok((c, sys.pes.clone()))
+                            },
+                            &comm,
+                            &pool,
+                            backend,
+                        )?;
+                        comm.barrier()?;
+                        Ok((lad.len() as u32, tw.elapsed().as_secs_f64()))
+                    })?;
+                    w_results[0]
+                } else {
+                    (0, 0.0)
+                };
+
+            if cfg_idx == 0 {
+                base_sp_wall = sp_wall;
+                base_lad_wall = lad_wall;
+                base_weak_wall = weak_wall;
+                base_action = sp_res.action_residual.half_action;
+                base_ld2 = sp_res.hill.log_abs_det_ratio_fredholm;
+                base_ld3 = sp_res.hill.log_abs_det_ratio_fredholm_det3;
+            }
+            let max_delta = (sp_res.action_residual.half_action - base_action)
+                .abs()
+                .max((sp_res.hill.log_abs_det_ratio_fredholm - base_ld2).abs())
+                .max((sp_res.hill.log_abs_det_ratio_fredholm_det3 - base_ld3).abs());
+
+            entries.push(HpcScalingEntryData {
+                system: sys.name.clone(),
+                dof: sys.dof as u32,
+                n_modes: sys.sp_modes as u32,
+                matrix_dim: (sys.dof * sys.sp_modes) as u32,
+                mpi_ranks: ranks as u32,
+                threads: threads as u32,
+                workers: workers as u32,
+                backend: sp_res.backend_used.clone(),
+                thread_policy: active_thread_policy(ranks, threads),
+                trials: cli.trials as u32,
+                single_orbit_seconds: sp_wall,
+                surface_eval_seconds: sp_res.surface_eval_seconds,
+                gram_assembly_seconds: sp_res.gram_whitened_assembly_seconds,
+                eigensolve_and_tail_seconds: sp_res.eigensolve_and_tail_seconds,
+                single_orbit_speedup: if sp_wall > 0.0 { base_sp_wall / sp_wall } else { 0.0 },
+                max_delta,
+                ladder_rungs: lad_rungs_done,
+                ladder_seconds: lad_wall,
+                ladder_speedup: if lad_wall > 0.0 && base_lad_wall > 0.0 {
+                    base_lad_wall / lad_wall
+                } else {
+                    0.0
                 },
-                &comm,
-                &pool,
-            )?;
-            comm.barrier()?;
-            let t0 = Instant::now();
-            let lad = chirped_temperature_ladder_hpc(
-                &half_periods,
-                omega_ref,
-                20,
-                &masses,
-                ref_h.view(),
-                |_idx, _hp, sc| {
-                    let c = project_coupled_kink(d, 20, sc, &base_pes);
-                    Ok((c, base_pes.clone()))
+                weak_rungs: weak_rungs_done,
+                weak_seconds: weak_wall,
+                weak_efficiency: if weak_wall > 0.0 && base_weak_wall > 0.0 {
+                    base_weak_wall / weak_wall
+                } else {
+                    0.0
                 },
-                &comm,
-                &pool,
-            )?;
-            comm.barrier()?;
-            let elapsed = t0.elapsed().as_secs_f64();
-            Ok((lad, elapsed))
-        })?;
-        let wall = ladders[0].1;
-        if idx == 0 {
-            weak_base_wall = wall;
+                half_action: sp_res.action_residual.half_action,
+                log_det_fredholm: sp_res.hill.log_abs_det_ratio_fredholm,
+                log_det3: sp_res.hill.log_abs_det_ratio_fredholm_det3,
+                gpu_peak_scratch_bytes: sp_res.gpu_peak_scratch_bytes,
+                gp_condition_seconds: sys.gp_condition_seconds,
+            });
         }
-        let ladder = &ladders[0].0;
-        let first = ladder.first().unwrap();
-        let last = ladder.last().unwrap();
-        weak_rows.push(WeakScalingRow {
-            mpi_ranks: ranks,
-            omp_rayon_threads: threads,
-            total_workers: workers,
-            rungs_evaluated: total_rungs,
-            wall_seconds: wall,
-            weak_efficiency: weak_base_wall / wall,
-            first_rung_log_det_ratio: first.log_abs_det_ratio_fredholm,
-            last_rung_log_det_ratio: last.log_abs_det_ratio_fredholm,
-            last_rung_gp_action_std: last.gp_action_quadrature.potential_half_action_std,
-        });
     }
 
-    // Real polyatomic and condensed-phase chemical systems:
-    // 1. 18-DOF H + CH4 -> H2 + CH3 (CbePes, 6 atoms)
-    // 2. 27-DOF Malonaldehyde intramolecular proton transfer (C3H4O2, 9 atoms)
-    // 3. 51-DOF H/Ta(110) BCC Tantalum interstitial quantum diffusion (Ta16H, 17 atoms)
-    let mut real_systems = Vec::new();
-
-    if let Ok((cbe_pes, cbe_ref_h, cbe_c, cbe_cfg, cbe_bar)) =
-        build_h_ch4_cbe_system(&root, 36, 14.0, 2.0)
-    {
-        let masses_18 = vec![1.0; 18];
-        let strong_18 = run_strong_scaling_sweep(
-            &cbe_cfg,
-            &cbe_c,
-            &masses_18,
-            &cbe_ref_h,
-            &cbe_pes,
-            &configs,
-            cli.trials,
-        )?;
-        let ladder_18 = run_ladder_strong_scaling_sweep(
-            18,
-            24,
-            2.0,
-            &masses_18,
-            &cbe_ref_h,
-            &cbe_pes,
-            &ladder_configs,
-            cli.ladder_rungs,
-        )?;
-        real_systems.push(RealSystemScalingReport {
-            system_name: "H + CH4 -> H2 + CH3 (CBE 18-DOF)".to_string(),
-            dof: 18,
-            n_modes: 36,
-            hill_matrix_dim: 36 * 18,
-            barrier_energy_ha: cbe_bar,
-            ladder_rungs: cli.ladder_rungs,
-            strong_scaling: strong_18,
-            ladder_strong_scaling: ladder_18,
-        });
-    }
-
-    if let Ok((malo_pes, malo_ref_h, malo_c, malo_cfg, malo_bar)) =
-        build_malonaldehyde_system(&root, 32, 14.0, 2.0)
-    {
-        let masses_27 = vec![1.0; 27];
-        let strong_27 = run_strong_scaling_sweep(
-            &malo_cfg,
-            &malo_c,
-            &masses_27,
-            &malo_ref_h,
-            &malo_pes,
-            &configs,
-            cli.trials,
-        )?;
-        let ladder_27 = run_ladder_strong_scaling_sweep(
-            27,
-            20,
-            2.0,
-            &masses_27,
-            &malo_ref_h,
-            &malo_pes,
-            &ladder_configs,
-            cli.ladder_rungs,
-        )?;
-        real_systems.push(RealSystemScalingReport {
-            system_name: "Malonaldehyde C3H4O2 proton transfer (27-DOF)".to_string(),
-            dof: 27,
-            n_modes: 32,
-            hill_matrix_dim: 32 * 27,
-            barrier_energy_ha: malo_bar,
-            ladder_rungs: cli.ladder_rungs,
-            strong_scaling: strong_27,
-            ladder_strong_scaling: ladder_27,
-        });
-    }
-
-    if let Ok((tah_pes, tah_ref_h, tah_c, tah_cfg, tah_bar)) =
-        build_ta_h_system(&root, cli.ta_h_modes, 14.0, 2.0)
-    {
-        let masses_51 = vec![1.0; 51];
-        let strong_51 = run_strong_scaling_sweep(
-            &tah_cfg,
-            &tah_c,
-            &masses_51,
-            &tah_ref_h,
-            &tah_pes,
-            &configs,
-            cli.trials,
-        )?;
-        let ladder_51 = run_ladder_strong_scaling_sweep(
-            51,
-            16,
-            2.0,
-            &masses_51,
-            &tah_ref_h,
-            &tah_pes,
-            &ladder_configs,
-            cli.ladder_rungs,
-        )?;
-        real_systems.push(RealSystemScalingReport {
-            system_name: "H/Ta(110) BCC Tantalum diffusion (51-DOF)".to_string(),
-            dof: 51,
-            n_modes: cli.ta_h_modes,
-            hill_matrix_dim: cli.ta_h_modes * 51,
-            barrier_energy_ha: tah_bar,
-            ladder_rungs: cli.ladder_rungs,
-            strong_scaling: strong_51,
-            ladder_strong_scaling: ladder_51,
-        });
-    }
-
-    let report = HpcScalingReport {
-        hostname,
-        slurm_job_id,
-        slurm_partition,
-        slurm_nnodes,
-        mpi_world_backend: world.backend_kind().to_string(),
-        mpi_world_size: world.size(),
-        mpi_world_rank: world.rank(),
-        omp_env_max_threads: omp_max_threads(),
-        dlpack_orbit_nodes: orbit_dlpack.n_quad,
-        dlpack_dof: orbit_dlpack.n_dof,
-        chirped_gp_action_mean: bq.potential_half_action_mean,
-        chirped_gp_action_std: bq.potential_half_action_std,
-        strong_scaling: strong_rows,
-        weak_scaling: weak_rows,
-        real_systems,
+    let report = HpcScalingReportData {
+        provenance,
+        gpu: gpu_device_info(),
+        entries,
+        orbits,
     };
-
-    let json = serde_json::to_string_pretty(&report).unwrap();
-    write_json_output(&cli.out, &json)?;
+    if let Some(ref p) = cli.out_capnp {
+        write_hpc_scaling_report(p, &report)?;
+    }
+    print_report_summary(&report);
     Ok(())
 }

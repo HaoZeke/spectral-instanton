@@ -40,7 +40,20 @@ pub mod chirped_hill;
 pub mod chirped_kernel;
 pub mod dlpack;
 pub mod enzyme_ad;
+pub mod gpu;
 pub mod hpc;
+#[cfg(feature = "capnp-wire")]
+#[allow(dead_code, clippy::all, non_snake_case)]
+pub mod SpectralRate_capnp {
+    include!(concat!(env!("OUT_DIR"), "/SpectralRate_capnp.rs"));
+}
+#[cfg(feature = "capnp-wire")]
+#[allow(dead_code, clippy::all, non_snake_case)]
+pub mod SpectralBench_capnp {
+    include!(concat!(env!("OUT_DIR"), "/SpectralBench_capnp.rs"));
+}
+#[cfg(feature = "capnp-wire")]
+pub mod capnp_io;
 mod cold;
 pub mod pulse;
 pub use pulse::{

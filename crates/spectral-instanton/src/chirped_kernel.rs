@@ -1618,6 +1618,41 @@ impl ChirpedPathHessianKernel {
 }
 
 fn cholesky_lower(a: &[f64], n: usize) -> Result<Vec<f64>, SiError> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if n >= crate::gpu::MIN_GPU_DENSE_ORDER
+        && crate::gpu::gpu_enabled()
+        && crate::gpu::gpu_available()
+    {
+        if let Ok(l) = crate::gpu::gpu_cholesky_lower(a, n) {
+            return Ok(l);
+        }
+    }
+    if n >= 64 {
+        if let Ok(n_i32) = i32::try_from(n) {
+            // Row-major symmetric A equals col-major A; col-major upper factor U
+            // (U^T U = A) read row-major is lower-triangular L = U^T (L L^T = A).
+            let mut buf = a.to_vec();
+            let mut info: i32 = 0;
+            unsafe {
+                lapack::dpotrf(b'U', n_i32, &mut buf, n_i32, &mut info);
+            }
+            if info == 0 {
+                for r in 0..n {
+                    for c in (r + 1)..n {
+                        buf[r * n + c] = 0.0;
+                    }
+                }
+                if buf.iter().all(|v| v.is_finite()) {
+                    return Ok(buf);
+                }
+            }
+            return Err(SiError::runtime(
+                "cholesky_lower: covariance matrix is not positive definite",
+            ));
+        }
+    }
     let mut l = vec![0.0; n * n];
     for i in 0..n {
         for j in 0..=i {
