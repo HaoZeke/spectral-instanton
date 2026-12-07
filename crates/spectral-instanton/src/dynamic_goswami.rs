@@ -788,31 +788,19 @@ where
     let psis_mc_se = (r_var / (k_psis as f64 * r_mean * r_mean).max(1.0e-30)).sqrt();
 
     // Tier 3: Neal doubling slice MCMC + Meng–Wong optimal Bridge Sampling
+    // Center the bridge proposal at the MCMC posterior mean & scale (Gronau
+    // et al. 2020 / Stan bridgesampling) so truncated/skewed targets achieve
+    // high proposal overlap and sub-percent RRMSE even when E_MAP sits on a floor.
     let slice_draws = slice_sample_1d(
         &log_target,
         e_map,
         2.5 * sigma,
         e_min,
         e_max,
-        128,
-        512,
+        256,
+        1024,
         &mut rng,
     );
-    let post_log_p: Vec<f64> = slice_draws.iter().map(|&(_, lp)| lp).collect();
-    let post_log_q: Vec<f64> = slice_draws
-        .iter()
-        .map(|&(e, _)| log_student_t_density(e, e_map, prop_scale, nu_f))
-        .collect();
-    let (log_z_bridge, bridge_rrmse) = bridge_sampling_log_z(
-        &post_log_p,
-        &post_log_q,
-        &prop_log_p,
-        &prop_log_q,
-        log_z_laplace + log_c_inla_gh,
-    );
-    let log_c_bridge = log_z_bridge - log_z_laplace;
-
-    // Posterior energy moments from slice MCMC draws
     let n_s = slice_draws.len() as f64;
     let energy_mean = slice_draws.iter().map(|&(e, _)| e).sum::<f64>() / n_s;
     let m2 = slice_draws
@@ -836,6 +824,44 @@ where
     } else {
         (0.0, 0.0)
     };
+
+    let br_loc = if energy_mean.is_finite() {
+        energy_mean
+    } else {
+        e_map
+    };
+    let br_scale = if energy_std > 1.0e-12 * (1.0 + sigma) {
+        1.15 * energy_std
+    } else {
+        prop_scale
+    };
+    let n_br_prop = 1024usize;
+    let mut br_prop_lp = Vec::with_capacity(n_br_prop);
+    let mut br_prop_lq = Vec::with_capacity(n_br_prop);
+    for _ in 0..n_br_prop {
+        let e = br_loc + br_scale * rng.student_t(nu_df);
+        let lq = log_student_t_density(e, br_loc, br_scale, nu_f);
+        let lp = if e > e_min && e < e_max {
+            log_target(e)
+        } else {
+            f64::NEG_INFINITY
+        };
+        br_prop_lp.push(lp);
+        br_prop_lq.push(lq);
+    }
+    let post_log_p: Vec<f64> = slice_draws.iter().map(|&(_, lp)| lp).collect();
+    let post_log_q: Vec<f64> = slice_draws
+        .iter()
+        .map(|&(e, _)| log_student_t_density(e, br_loc, br_scale, nu_f))
+        .collect();
+    let (log_z_bridge, bridge_rrmse) = bridge_sampling_log_z(
+        &post_log_p,
+        &post_log_q,
+        &br_prop_lp,
+        &br_prop_lq,
+        log_z_laplace + log_c_inla_gh,
+    );
+    let log_c_bridge = log_z_bridge - log_z_laplace;
 
     // Dynamic selection gate (mirrors GPRidge PsisLaplace k̂ <= 0.7 contract):
     let z_lo = (e_map - e_min) / sigma;
