@@ -1,6 +1,6 @@
 [package]
 name = "spectral-instanton"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 authors = ["Rohit Goswami <rgoswami@ieee.org>"]
 description = "Spectral instanton: cosine Galerkin orbit and Hill fluctuation ratio"
@@ -38,7 +38,7 @@ rgmin = { version = "=0.7.0", git = "https://github.com/OmniPotentRPC/rgmin", re
 # used for rgmin::krylov and chirp AAA pole fits. The optimizers stay on the rgmin pin above.
 rgmin-krylov = { package = "rgmin", version = "=0.8.0", git = "https://github.com/OmniPotentRPC/rgmin", rev = "597e48a36d81477b64d12068787f8c357c0982de", default-features = false }
 # Multidimensional Laplace / INLA CCD / PSIS / Slice+Bridge quadrature (rgmin::laplace_quad).
-rgmin-laplace = { package = "rgmin", version = "=1.1.0", git = "https://github.com/OmniPotentRPC/rgmin", tag = "v1.1.0", default-features = false }
+rgmin-laplace = { package = "rgmin", version = "=1.1.1", git = "https://github.com/OmniPotentRPC/rgmin", tag = "v1.1.1", default-features = false }
 rgsaddle = { git = "https://github.com/OmniPotentRPC/rgsaddle", rev = "436858cb2c07147a0647feb33318166aa5705992", default-features = false, features = ["faer"] }
 # Rev pin for rgsaddle 436858cb2c07147a0647feb33318166aa5705992 (feat/el15 merge, OmniPotentRPC/rgsaddle PR 229).
 rgpot-core = { git = "https://github.com/OmniPotentRPC/rgpot", rev = "d8b35c25402a56c2f0cd9ccb3c0d95693be7723d", default-features = false, features = ["engine"] }

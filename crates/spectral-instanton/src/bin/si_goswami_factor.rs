@@ -338,21 +338,20 @@ fn eckart(#[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>) -
                 inst,
                 f.log_kemble,
                 f.log_flux,
-                f.log_flux_voros_linear,
+                f64::NAN,
                 f.log_flux_dynamic,
                 f.log_g,
-                f.log_g_voros_linear,
+                None,
                 f.log_g_dynamic,
                 inst.unwrap_or(f64::NAN),
                 Some(&f.dynamic),
             );
             println!(
-                "{name}.row rho={rho:.4} exact={exact:.8} bell={} inst={} kemble={:+.3}% G={:+.3}% G_lin={:+.3}% G_dyn={:+.3}% khat={:.3} tier={}",
+                "{name}.row rho={rho:.4} exact={exact:.8} bell={} inst={} kemble={:+.3}% G={:+.3}% G_dyn={:+.3}% khat={:.3} tier={}",
                 bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact))),
                 inst.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact))),
                 pct(f.log_kemble - exact),
                 pct(f.log_flux - exact),
-                pct(f.log_flux_voros_linear - exact),
                 pct(f.log_flux_dynamic - exact),
                 f.dynamic.psis_k_hat,
                 f.dynamic.tier.as_str(),
@@ -433,22 +432,21 @@ fn asym_eckart(
                     f.log_steepest,
                     f.log_kemble,
                     f.log_flux,
-                    f.log_flux_voros_linear,
+                    f64::NAN,
                     f.log_flux_dynamic,
                     f.log_g,
-                    f.log_g_voros_linear,
+                    None,
                     f.log_g_dynamic,
                     f.log_steepest.unwrap_or(f64::NAN),
                     Some(&f.dynamic),
                 );
                 println!(
-                    "{name}.row rho={rho:.4} exact={exact:.8} bell={} inst={} kemble={:+.3}% G={:+.3}% G_lin={:+.3}% G_dyn={:+.3}% khat={:.3} tier={}",
+                    "{name}.row rho={rho:.4} exact={exact:.8} bell={} inst={} kemble={:+.3}% G={:+.3}% G_dyn={:+.3}% khat={:.3} tier={}",
                     bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact))),
                     f.log_steepest.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact))),
                     pct(f.log_kemble - exact),
                     pct(f.log_flux - exact),
-                    pct(f.log_flux_voros_linear - exact),
-                    pct(f.log_flux_dynamic - exact),
+                        pct(f.log_flux_dynamic - exact),
                     f.dynamic.psis_k_hat,
                     f.dynamic.tier.as_str(),
                 );
@@ -497,22 +495,21 @@ fn gaussian(
                 f.log_steepest,
                 f.log_kemble,
                 f.log_flux,
-                f.log_flux_voros_linear,
+                f64::NAN,
                 f.log_flux_dynamic,
                 f.log_g,
-                f.log_g_voros_linear,
+                None,
                 f.log_g_dynamic,
                 f.log_steepest.unwrap_or(f64::NAN),
                 Some(&f.dynamic),
             );
             println!(
-                "{name}.row rho={rho:.4} exact={exact:.8} (bar={:.1e}) bell={} inst={} kemble={:+.3}% G={:+.3}% G_lin={:+.3}% G_dyn={:+.3}% khat={:.3} tier={}",
+                "{name}.row rho={rho:.4} exact={exact:.8} (bar={:.1e}) bell={} inst={} kemble={:+.3}% G={:+.3}% G_dyn={:+.3}% khat={:.3} tier={}",
                 scat.bar,
                 bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact))),
                 f.log_steepest.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact))),
                 pct(f.log_kemble - exact),
                 pct(f.log_flux - exact),
-                pct(f.log_flux_voros_linear - exact),
                 pct(f.log_flux_dynamic - exact),
                 f.dynamic.psis_k_hat,
                 f.dynamic.tier.as_str(),
@@ -566,22 +563,21 @@ fn broad_sech(
                 f.log_steepest,
                 f.log_kemble,
                 f.log_flux,
-                f.log_flux_voros_linear,
+                f64::NAN,
                 f.log_flux_dynamic,
                 f.log_g,
-                f.log_g_voros_linear,
+                None,
                 f.log_g_dynamic,
                 f.log_steepest.unwrap_or(f64::NAN),
                 Some(&f.dynamic),
             );
             println!(
-                "{name}.row rho={rho:.4} exact={exact:.8} (bar={:.1e}) bell={} inst={} kemble={:+.3}% G={:+.3}% G_lin={:+.3}% G_dyn={:+.3}% khat={:.3} tier={}",
+                "{name}.row rho={rho:.4} exact={exact:.8} (bar={:.1e}) bell={} inst={} kemble={:+.3}% G={:+.3}% G_dyn={:+.3}% khat={:.3} tier={}",
                 scat.bar,
                 bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact))),
                 f.log_steepest.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact))),
                 pct(f.log_kemble - exact),
                 pct(f.log_flux - exact),
-                pct(f.log_flux_voros_linear - exact),
                 pct(f.log_flux_dynamic - exact),
                 f.dynamic.psis_k_hat,
                 f.dynamic.tier.as_str(),
@@ -631,22 +627,21 @@ fn lorentz2(
                 f.log_steepest,
                 f.log_kemble,
                 f.log_flux,
-                f.log_flux_voros_linear,
+                f64::NAN,
                 f.log_flux_dynamic,
                 f.log_g,
-                f.log_g_voros_linear,
+                None,
                 f.log_g_dynamic,
                 f.log_steepest.unwrap_or(f64::NAN),
                 Some(&f.dynamic),
             );
             println!(
-                "{name}.row rho={rho:.4} exact={exact:.8} (bar={:.1e}) bell={} inst={} kemble={:+.3}% G={:+.3}% G_lin={:+.3}% G_dyn={:+.3}% khat={:.3} tier={}",
+                "{name}.row rho={rho:.4} exact={exact:.8} (bar={:.1e}) bell={} inst={} kemble={:+.3}% G={:+.3}% G_dyn={:+.3}% khat={:.3} tier={}",
                 scat.bar,
                 bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact))),
                 f.log_steepest.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact))),
                 pct(f.log_kemble - exact),
                 pct(f.log_flux - exact),
-                pct(f.log_flux_voros_linear - exact),
                 pct(f.log_flux_dynamic - exact),
                 f.dynamic.psis_k_hat,
                 f.dynamic.tier.as_str(),
@@ -709,7 +704,7 @@ fn kie_dual_crossover(
             };
             let kemble = r_h.log_kemble - r_d.log_kemble;
             let g_kie = r_h.log_flux - r_d.log_flux;
-            let g_lin = r_h.log_flux_voros_linear - r_d.log_flux_voros_linear;
+            let g_lin = f64::NAN;
             let g_dyn = r_h.log_flux_dynamic - r_d.log_flux_dynamic;
             #[cfg(feature = "capnp-wire")]
             push_capnp_row(
@@ -732,13 +727,12 @@ fn kie_dual_crossover(
                 Some(&r_h.dynamic),
             );
             println!(
-                "kie-eckart T/TcH={tr:.2} KIE_exact={:.4} bell={} inst={} kemble={:+.3}% G={:+.3}% G_lin={:+.3}% G_dyn={:+.3}%",
+                "kie-eckart T/TcH={tr:.2} KIE_exact={:.4} bell={} inst={} kemble={:+.3}% G={:+.3}% G_dyn={:+.3}%",
                 exact_ln_kie.exp(),
                 bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
                 inst.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
                 pct(kemble - exact_ln_kie),
                 pct(g_kie - exact_ln_kie),
-                pct(g_lin - exact_ln_kie),
                 pct(g_dyn - exact_ln_kie),
             );
         }
@@ -802,7 +796,7 @@ fn kie_dual_crossover(
             };
             let kemble = r_h.log_kemble - r_d.log_kemble;
             let g_kie = r_h.log_flux - r_d.log_flux;
-            let g_lin = r_h.log_flux_voros_linear - r_d.log_flux_voros_linear;
+            let g_lin = f64::NAN;
             let g_dyn = r_h.log_flux_dynamic - r_d.log_flux_dynamic;
             #[cfg(feature = "capnp-wire")]
             push_capnp_row(
@@ -825,13 +819,12 @@ fn kie_dual_crossover(
                 Some(&r_h.dynamic),
             );
             println!(
-                "kie-asym-eckart T/TcH={tr:.2} KIE_exact={:.4} bell={} inst={} kemble={:+.3}% G={:+.3}% G_lin={:+.3}% G_dyn={:+.3}%",
+                "kie-asym-eckart T/TcH={tr:.2} KIE_exact={:.4} bell={} inst={} kemble={:+.3}% G={:+.3}% G_dyn={:+.3}%",
                 exact_ln_kie.exp(),
                 bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
                 inst.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
                 pct(kemble - exact_ln_kie),
                 pct(g_kie - exact_ln_kie),
-                pct(g_lin - exact_ln_kie),
                 pct(g_dyn - exact_ln_kie),
             );
         }
@@ -880,7 +873,7 @@ fn kie_dual_crossover(
             };
             let kemble = r_h.log_kemble - r_d.log_kemble;
             let g_kie = r_h.log_flux - r_d.log_flux;
-            let g_lin = r_h.log_flux_voros_linear - r_d.log_flux_voros_linear;
+            let g_lin = f64::NAN;
             let g_dyn = r_h.log_flux_dynamic - r_d.log_flux_dynamic;
             #[cfg(feature = "capnp-wire")]
             push_capnp_row(
@@ -903,13 +896,12 @@ fn kie_dual_crossover(
                 Some(&r_h.dynamic),
             );
             println!(
-                "kie-gaussian T/TcH={tr:.2} KIE_exact={:.4} bell={} inst={} kemble={:+.3}% G={:+.3}% G_lin={:+.3}% G_dyn={:+.3}%",
+                "kie-gaussian T/TcH={tr:.2} KIE_exact={:.4} bell={} inst={} kemble={:+.3}% G={:+.3}% G_dyn={:+.3}%",
                 exact_ln_kie.exp(),
                 bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
                 inst.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
                 pct(kemble - exact_ln_kie),
                 pct(g_kie - exact_ln_kie),
-                pct(g_lin - exact_ln_kie),
                 pct(g_dyn - exact_ln_kie),
             );
         }
@@ -959,19 +951,18 @@ fn proton(
             f.log_steepest,
             f.log_kemble,
             f.log_flux,
-            f.log_flux_voros_linear,
+            f64::NAN,
             f.log_flux_dynamic,
             f.log_g,
-            f.log_g_voros_linear,
+            None,
             f.log_g_dynamic,
             base.unwrap_or(f64::NAN),
             Some(&f.dynamic),
         );
         println!(
-            "proton.row T={t:.1} rho={rho:.4} base={} ln_g={} ln_g_lin={} ln_g_dyn={} log_flux={:.6} khat={:.3} tier={}",
+            "proton.row T={t:.1} rho={rho:.4} base={} ln_g={} ln_g_dyn={} log_flux={:.6} khat={:.3} tier={}",
             base.map_or("none".into(), |v| format!("{v:.6}")),
             f.log_g.map_or("none".into(), |v| format!("{v:+.5e}")),
-            f.log_g_voros_linear.map_or("none".into(), |v| format!("{v:+.5e}")),
             f.log_g_dynamic.map_or("none".into(), |v| format!("{v:+.5e}")),
             f.log_flux,
             f.dynamic.psis_k_hat,
@@ -1033,23 +1024,22 @@ fn cbe(
             f.log_steepest,
             f.log_kemble,
             f.log_flux,
-            f.log_flux_voros_linear,
+            f64::NAN,
             f.log_flux_dynamic,
             f.log_g,
-            f.log_g_voros_linear,
+            None,
             f.log_g_dynamic,
             base.unwrap_or(f64::NAN),
             Some(&f.dynamic),
         );
         println!(
-            "cbe.row T={t:.1} rho={rho:.4} base={} bell={} inst_1d={} log_flux={:.6} log_flux_dyn={:.6} ln_g={} ln_g_lin={} ln_g_dyn={} khat={:.3} tier={}",
+            "cbe.row T={t:.1} rho={rho:.4} base={} bell={} inst_1d={} log_flux={:.6} log_flux_dyn={:.6} ln_g={} ln_g_dyn={} khat={:.3} tier={}",
             base.map_or("none".into(), |v| format!("{v:.6}")),
             bell.map_or("div".into(), |v| format!("{v:.6}")),
             f.log_steepest.map_or("refused".into(), |v| format!("{v:.6}")),
             f.log_flux,
             f.log_flux_dynamic,
             f.log_g.map_or("none".into(), |v| format!("{v:+.5e}")),
-            f.log_g_voros_linear.map_or("none".into(), |v| format!("{v:+.5e}")),
             f.log_g_dynamic.map_or("none".into(), |v| format!("{v:+.5e}")),
             f.dynamic.psis_k_hat,
             f.dynamic.tier.as_str(),

@@ -95,12 +95,7 @@ pub struct DunhamFactor {
     pub beta: f64,
     /// `ln(β I)`, the one-dimensional uniform flux in the `ln κ` convention.
     pub log_flux: f64,
-    /// Barrier-depth-damped linear-Voros uniform flux `ln(β I_lin)`, which
-    /// matches `log_flux` across the crossover window (`0.8 ≤ ρ ≤ 1.5`) and
-    /// transitions smoothly to the linear one-loop Voros prefactor `1 − W2(E)`
-    /// in deep tunnelling (`W0 ≫ 2.5`), eliminating the `+½ W2²` cumulant overshoot.
-    pub log_flux_voros_linear: f64,
-    /// Dynamic zero-parameter Laplace / INLA-GH / PSIS-Laplace / Slice+Bridge
+    /// Dynamic zero-parameter Laplace / Split-Laplace / PSIS / Slice+Bridge
     /// uniform flux `ln(β I_dyn)` with conformal/drift Padé-[1/1] `W_2^dyn(E)`.
     pub log_flux_dynamic: f64,
     /// The same flux with `W2 = 0` (Kemble).
@@ -109,8 +104,6 @@ pub struct DunhamFactor {
     pub log_steepest: Option<f64>,
     /// `ln G = ln I - ln I_SD`.
     pub log_g: Option<f64>,
-    /// `ln G_lin = ln I_lin - ln I_SD`.
-    pub log_g_voros_linear: Option<f64>,
     /// `ln G_dyn = ln I_dyn - ln I_SD`.
     pub log_g_dynamic: Option<f64>,
     /// Full diagnostics from `rgmin::laplace_quad` (Split-Laplace / PSIS / Slice+Bridge).
@@ -472,7 +465,6 @@ fn panel_rule(a: f64, b: f64, panels: usize, rule: &crate::golden::Quad) -> Vec<
 
 struct Integrals {
     log_i: f64,
-    log_i_voros_linear: f64,
     log_i_dynamic: f64,
     log_kemble: f64,
     log_sd: Option<f64>,
@@ -537,9 +529,12 @@ impl Curves {
         let mut lo = -1.0_f64;
         let mut hi = 1.0_f64;
         let mut x = 0.0_f64;
-        for _ in 0..40 {
+        let max_iters = (-f64::EPSILON.ln() / std::f64::consts::LN_2).ceil() as usize;
+        let f_tol = 64.0 * f64::EPSILON;
+        let x_tol = f64::EPSILON.powf(0.75);
+        for _ in 0..max_iters {
             let fx = clenshaw(&self.ce, x) - e;
-            if fx.abs() <= 1.0e-14 * (1.0 + e.abs()) {
+            if fx.abs() <= f_tol * (1.0 + e.abs()) {
                 return x;
             }
             if fx > 0.0 {
@@ -548,9 +543,13 @@ impl Curves {
                 hi = x;
             }
             let dfx = clenshaw(&self.cex, x);
-            let xn = if dfx < -1.0e-15 { x - fx / dfx } else { 0.5 * (lo + hi) };
+            let xn = if dfx < -f64::EPSILON {
+                x - fx / dfx
+            } else {
+                0.5 * (lo + hi)
+            };
             x = if xn > lo && xn < hi { xn } else { 0.5 * (lo + hi) };
-            if (hi - lo) <= 1.0e-13 {
+            if (hi - lo) <= x_tol {
                 break;
             }
         }
@@ -613,31 +612,6 @@ fn integrate(
         }
         Ok(log_sum(&terms))
     };
-    let below_voros_linear = |panels: usize| -> Result<f64, SiError> {
-        let wc4 = 2.5_f64.powi(4);
-        let mut terms = Vec::with_capacity(panels * rule.phi.len());
-        for (x, lw) in panel_rule(-1.0, 1.0, panels, rule) {
-            let ex = clenshaw(&curves.cex, x);
-            if ex.is_nan() || ex >= 0.0 {
-                return Err(SiError::runtime(
-                    "the orbit energy is not monotone in β across the family",
-                ));
-            }
-            let w0 = clenshaw(&curves.cw0, x);
-            let w2 = curves.w2(x);
-            let w0_pos = w0.max(0.0);
-            let w0_4 = w0_pos.powi(4);
-            let chi = w0_4 / (w0_4 + wc4);
-            let w2_eff = if 1.0 - w2 > 1e-12 {
-                (1.0 - chi) * w2 - chi * (-w2).ln_1p()
-            } else {
-                w2
-            };
-            let de = clenshaw(&curves.ce, x);
-            terms.push(lw - beta * de - softplus(w0 + w2_eff) + (-ex).ln());
-        }
-        Ok(log_sum(&terms))
-    };
     let w2_top = curves.w2(-1.0);
     let w2_slope = curves.w2_energy(-1.0);
     // Taylor coefficients of the period `b(E)` at the top: with `E_λ` and
@@ -690,13 +664,12 @@ fn integrate(
         ]))
     };
     let log_i = log_i_of(PANELS, true)?;
-    let log_i_voros_linear = log_sum(&[below_voros_linear(PANELS)?, above(PANELS, true, 3)]);
     let quadrature_change = (log_i - log_i_of(PANELS / 2, true)?).abs();
     let log_kemble = log_i_of(PANELS, false)?;
     let above_change =
         ((above(PANELS, true, 3).exp() - above(PANELS, true, 2).exp()).abs()) / log_i.exp();
 
-    // Dynamic 3-tier Laplace -> INLA-GH -> PSIS-Laplace -> Slice+Bridge estimate
+    // Dynamic 3-tier Laplace -> Split-Laplace -> PSIS-Laplace -> Slice+Bridge estimate
     // using zero-parameter conformal/drift Padé-[1/1] W_2^dyn(E).
     let dynamic = if stride == 1 && !coarse_moments {
         let e_deep = clenshaw(&curves.ce, 1.0);
@@ -706,7 +679,7 @@ fn integrate(
             Some(fl) if fl < 0.0 => fl.max(e_deep),
             _ => e_deep,
         };
-        let e_max = (36.0 / beta).max(2.0 * cap);
+        let e_max = (-f64::EPSILON.ln() / beta).max(2.0 * cap);
         let e_seed = if beta > family.beta_c && beta < family.beta_max {
             let x_s = (beta.ln() - mid) / half;
             clenshaw(&curves.ce, x_s).clamp(e_min, 0.0)
@@ -795,7 +768,6 @@ fn integrate(
     };
     Ok(Integrals {
         log_i: finite(log_i, "the uniform energy integral")?,
-        log_i_voros_linear: finite(log_i_voros_linear, "the linear-Voros uniform energy integral")?,
         log_i_dynamic: finite(log_i_dynamic, "the dynamic Laplace/PSIS/Bridge energy integral")?,
         log_kemble: finite(log_kemble, "the Kemble energy integral")?,
         log_sd,
@@ -828,10 +800,8 @@ impl DunhamFamily {
         let coarse = integrate(self, 1, true, beta, &rule)?;
         let lb = beta.ln();
         let log_flux = lb + full.log_i;
-        let log_flux_voros_linear = lb + full.log_i_voros_linear;
         let log_flux_dynamic = lb + full.log_i_dynamic;
         let log_g = full.log_sd.map(|sd| full.log_i - sd);
-        let log_g_voros_linear = full.log_sd.map(|sd| full.log_i_voros_linear - sd);
         let log_g_dynamic = full.log_sd.map(|sd| full.log_i_dynamic - sd);
         let dynamic = full
             .dynamic
@@ -846,12 +816,10 @@ impl DunhamFamily {
         Ok(DunhamFactor {
             beta,
             log_flux,
-            log_flux_voros_linear,
             log_flux_dynamic,
             log_kemble: lb + full.log_kemble,
             log_steepest: full.log_sd.map(|sd| lb + sd),
             log_g,
-            log_g_voros_linear,
             log_g_dynamic,
             dynamic,
             w2_star: full.w2_star,

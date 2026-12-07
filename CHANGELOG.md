@@ -4,6 +4,20 @@ The notes are built from `newsfragments/` with towncrier.
 
 <!-- towncrier release notes start -->
 
+## spectral-instanton 0.4.1 (2026-12-06)
+
+### Changed
+
+- Removed the empirical `w_c = 2.5` linear-Voros cutoff (`below_voros_linear` /
+  `log_flux_voros_linear` / `log_g_voros_linear`) from `goswami_factor` and
+  `si-goswami-factor`; all thermal Goswami factors are now strictly
+  zero-parameter (`G` and conformal/drift `G_dyn` via `rgmin::laplace_quad` `v1.1.1`).
+- Replaced hardcoded Boltzmann energy cutoffs and inversion tolerances in
+  `goswami_factor.rs` and `chirped_hill.rs` with `f64::EPSILON`-derived bounds
+  (`-f64::EPSILON.ln() / beta`, `64.0 * f64::EPSILON`) and the exact two-moment
+  sextic ratio `(5/16)/(1/128)`.
+- Upgraded `rgmin-laplace` pin to immutable release tag `v1.1.1`.
+
 ## spectral-instanton 0.4.0 (2026-12-06)
 
 ### Architecture & Refactoring

@@ -13,7 +13,7 @@ import matplotlib.pyplot as plt
 ROW_RE = re.compile(
     r"^(?P<sys>[a-zA-Z0-9._-]+)\.row\s+rho=(?P<rho>[0-9.]+)\s+exact=\S+(?:\s+\(bar=[^)]+\))?\s+"
     r"bell=\S+\s+inst=\S+\s+kemble=(?P<kemble>[+-]?[0-9.]+)%\s+"
-    r"G=(?P<g>[+-]?[0-9.]+)%\s+G_lin=(?P<glin>[+-]?[0-9.]+)%\s+"
+    r"G=(?P<g>[+-]?[0-9.]+)%(?:\s+G_lin=[+-]?[0-9.]+%)?\s+"
     r"G_dyn=(?P<gdyn>[+-]?[0-9.]+)%"
 )
 

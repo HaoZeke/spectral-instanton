@@ -2169,8 +2169,10 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
             let q1 = 3.0 * (4.0 * d2 - d1);
             let x_inv = ((1.0 + 8.0 * q1).max(0.0).sqrt() - 1.0) / 4.0;
             let z0_inv = ((1.0 + 8.0 * zeta).max(0.0).sqrt() - 1.0) / 4.0;
-            let w_2mom = if z0_inv > 1e-15 {
-                (x_inv / z0_inv) + 40.0 * (eckart_null / eps)
+            let w_2mom = if z0_inv > f64::EPSILON {
+                // Exact ratio (5/16) / (1/128) = 40 canceling (17 a_4^2 + 20 a_6)
+                const TWO_MOMENT_SEXTIC_RATIO: f64 = (5.0 / 16.0) / (1.0 / 128.0);
+                (x_inv / z0_inv) + TWO_MOMENT_SEXTIC_RATIO * (eckart_null / eps)
             } else {
                 0.0
             };
@@ -2206,10 +2208,11 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
     let s0_corr_over_hbar = bounce_action_corrected / input.hbar;
     let sigma_eff = s0_corr_over_hbar + delta_sigma_dunham;
 
-    // Stable evaluation of ln(1 + exp(σ_eff)):
-    let log_one_plus_exp = if sigma_eff > 40.0 {
+    // Stable evaluation of ln(1 + exp(σ_eff)) across the IEEE-754 float64 dynamic range:
+    let exp_cutoff = -f64::EPSILON.ln();
+    let log_one_plus_exp = if sigma_eff > exp_cutoff {
         sigma_eff + (-sigma_eff).exp()
-    } else if sigma_eff < -40.0 {
+    } else if sigma_eff < -exp_cutoff {
         sigma_eff.exp()
     } else {
         sigma_eff.exp().ln_1p()
