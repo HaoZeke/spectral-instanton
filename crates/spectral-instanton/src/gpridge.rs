@@ -196,6 +196,8 @@ pub struct GprModelConfig {
     pub tp_hyperprior_b: f64,
     pub use_zbl_prior_mean: c_int,
     pub use_ff_prior_mean: c_int,
+    /// Trailing ABI 1.18+ posterior solver field (`0=default, 1=HS-SVD, 2=Cholesky`).
+    pub use_hssvd_backend: c_int,
 }
 
 const GPR_MODEL_GP: c_int = 0;
@@ -330,21 +332,29 @@ type AbiCheck = unsafe extern "C" fn(c_int, c_int) -> c_int;
 type LastError = unsafe extern "C" fn() -> *const c_char;
 type ModelMeanHessianBatchChecked = unsafe extern "C" fn(
     *mut c_void,
+    *const c_void,
     *const f64,
+    usize,
+    c_int,
+    c_int,
+    *mut f64,
     usize,
     *mut f64,
     usize,
-    c_int,
-    c_int,
+    *mut c_void,
 ) -> c_int;
 type ModelHessianTraceVarianceChecked = unsafe extern "C" fn(
     *mut c_void,
-    *const f64,
-    usize,
+    *const c_void,
     *const f64,
     usize,
     c_int,
+    c_int,
+    *const f64,
+    usize,
     *mut f64,
+    usize,
+    *mut c_void,
 ) -> c_int;
 type BackendName = unsafe extern "C" fn(c_int) -> *const c_char;
 type MpiInitialized = unsafe extern "C" fn() -> c_int;
@@ -1744,12 +1754,16 @@ impl<O: Pes> GpCurvaturePes<O> {
             let rc = unsafe {
                 batch_fn(
                     self.model,
+                    std::ptr::null(),
                     xs.as_ptr(),
                     xs.len(),
-                    h.as_mut_ptr(),
-                    h.len(),
                     n_c,
                     d_c,
+                    h.as_mut_ptr(),
+                    h.len(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
                 )
             };
             self.timers.curvature += started.elapsed();
@@ -1810,12 +1824,16 @@ impl<O: Pes> GpCurvaturePes<O> {
         let rc = unsafe {
             trace_fn(
                 self.model,
+                std::ptr::null(),
                 x.as_ptr(),
                 x.len(),
+                1,
+                d_c,
                 weight_matrix.as_ptr(),
                 weight_matrix.len(),
-                d_c,
                 &mut out_var,
+                1,
+                std::ptr::null_mut(),
             )
         };
         self.timers.variance += started.elapsed();
@@ -2182,6 +2200,7 @@ mod tests {
             tp_hyperprior_b: 1.0,
             use_zbl_prior_mean: 0,
             use_ff_prior_mean: 0,
+            use_hssvd_backend: 0,
         }
     }
 
@@ -2409,7 +2428,7 @@ mod tests {
         rows_e: Vec<f64>,
     ) -> GpCurvaturePes<Silent> {
         let capi = Capi {
-            _lib: unsafe { Library::new("/lib/x86_64-linux-gnu/libc.so.6") }
+            _lib: unsafe { Library::new("libc.so.6") }
                 .expect("host libc holds the unused capi handle"),
             atoms_create: None,
             atoms_create_simple: stub_atoms_create_simple,
@@ -2507,6 +2526,7 @@ mod tests {
             tp_hyperprior_b: 0.0,
             use_zbl_prior_mean: 0,
             use_ff_prior_mean: 0,
+            use_hssvd_backend: 0,
         }
     }
 
@@ -3648,5 +3668,37 @@ mod tests {
             s.appends + s.appends_refused + s.rows_contradicted
         );
         assert_eq!((pes.held, stored(&pes)), (7, 7));
+    }
+
+    #[test]
+    #[ignore = "needs GPR_CAPI"]
+    fn abi_126_batch_hessian_and_trace_variance_work_against_libgpridge() {
+        let library = library();
+        let mut pes = trained(
+            Harmonic,
+            &library,
+            RefitPolicy::Judged { sigmas: SIGMAS },
+            true,
+        );
+        let xs = [dimer(1.22, 0.01), dimer(1.33, 0.05)].concat();
+        let batch = pes.hessian_batch(&xs, 2).expect("ABI 1.26 batch Hessian");
+        assert_eq!(batch.len(), 2 * 36);
+        assert!(batch.iter().all(|v| v.is_finite()));
+        let single0 = pes.hessian(&xs[..6]).expect("single Hessian");
+        let max_diff = batch[..36]
+            .iter()
+            .zip(&single0)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_diff < 1e-6, "batch vs single Hessian diff {max_diff}");
+
+        let mut eye = vec![0.0_f64; 36];
+        for i in 0..6 {
+            eye[i * 6 + i] = 1.0;
+        }
+        let var = pes
+            .hessian_trace_variance(&xs[..6], &eye)
+            .expect("ABI 1.26 Hessian trace variance");
+        assert!(var.is_finite() && var >= 0.0, "trace variance {var}");
     }
 }
