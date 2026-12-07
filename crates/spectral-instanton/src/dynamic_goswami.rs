@@ -712,16 +712,15 @@ where
     let sigma = (1.0 / h_map).sqrt();
     let log_z_laplace = 0.5 * (2.0 * PI / h_map).ln() + l_map;
 
-    // Tier 1: Asymmetric Split-Laplace mapped quadrature around (E_MAP, σ)
-    // Maps E = E_MAP + σ tan(u), u ∈ [atan((e_min - E_MAP)/σ), atan((e_max - E_MAP)/σ)]
-    // with exact Jacobian dE/du = σ / cos²(u), splitting cleanly at E_MAP and
-    // at E = 0 (the barrier top) when inside the support. Resolves symmetric
-    // Gaussian cores, skewed crossover peaks, exponential tails, AND hard
-    // boundary floors to < 1e-10 with ~32–48 total evaluations (16–24x fewer
-    // than a fixed 64-panel uniform mesh).
+    // Tier 1: Split-Laplace Core + Tail mapped quadrature around (E_MAP, σ)
+    // Places exact linear Gauss–Legendre breakpoints at E_MAP, 0 (barrier top),
+    // and E_MAP ± 6σ (capturing the Gaussian/skewed core to < 1e-13 without
+    // coordinate-map distortion) plus arctan-mapped far-tail segments beyond ±6σ.
     let eval_split_laplace = |m_per_seg: usize| -> Result<f64, SiError> {
         let q = gauss_legendre(m_per_seg)?;
-        let mut breaks = vec![e_min, e_map, e_max];
+        let core_lo = (e_map - 6.0 * sigma).max(e_min);
+        let core_hi = (e_map + 6.0 * sigma).min(e_max);
+        let mut breaks = vec![e_min, core_lo, e_map, core_hi, e_max];
         if 0.0 > e_min && 0.0 < e_max {
             breaks.push(0.0);
         }
@@ -734,25 +733,37 @@ where
             if !(eb > ea) {
                 continue;
             }
-            let ua = ((ea - e_map) / sigma).atan();
-            let ub = ((eb - e_map) / sigma).atan();
-            let du = ub - ua;
-            if !(du > 1.0e-15) {
-                continue;
-            }
-            for (&phi, &w) in q.phi.iter().zip(&q.weight) {
-                let u = ua + du * phi;
-                let cu = u.cos();
-                let e = e_map + sigma * u.tan();
-                if e <= e_min || e >= e_max {
+            let in_core = ea >= core_lo - 1.0e-12 * (1.0 + sigma)
+                && eb <= core_hi + 1.0e-12 * (1.0 + sigma);
+            if in_core {
+                let width = eb - ea;
+                for (&phi, &w) in q.phi.iter().zip(&q.weight) {
+                    let e = ea + width * phi;
+                    let l_val = log_target(e);
+                    if l_val.is_finite() {
+                        terms.push((w * width).ln() + l_val);
+                    }
+                }
+            } else {
+                let ua = ((ea - e_map) / sigma).atan();
+                let ub = ((eb - e_map) / sigma).atan();
+                let du = ub - ua;
+                if !(du > 1.0e-15) {
                     continue;
                 }
-                let l_val = log_target(e);
-                if !l_val.is_finite() {
-                    continue;
+                for (&phi, &w) in q.phi.iter().zip(&q.weight) {
+                    let u = ua + du * phi;
+                    let cu = u.cos();
+                    let e = e_map + sigma * u.tan();
+                    if e <= e_min || e >= e_max {
+                        continue;
+                    }
+                    let l_val = log_target(e);
+                    if l_val.is_finite() {
+                        let log_jac = sigma.ln() - 2.0 * cu.abs().ln();
+                        terms.push((w * du).ln() + log_jac + l_val);
+                    }
                 }
-                let log_jac = sigma.ln() - 2.0 * cu.abs().ln();
-                terms.push((w * du).ln() + log_jac + l_val);
             }
         }
         if terms.is_empty() {
