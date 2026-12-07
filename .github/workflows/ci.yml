@@ -30,7 +30,7 @@ jobs:
       run:
         working-directory: crates/${{ matrix.crate }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install LAPACK, BLAS and CMake
         run: |
           sudo apt-get update
@@ -42,7 +42,7 @@ jobs:
         run: |
           rustup toolchain install 1.89.0 --profile minimal
           rustup override set 1.89.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: crates/${{ matrix.crate }}
       # Release builds: several tests solve orbits and factor matrices that
@@ -63,7 +63,7 @@ jobs:
       run:
         working-directory: crates/${{ matrix.crate }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install LAPACK, BLAS and CMake
         run: |
           sudo apt-get update
@@ -72,7 +72,7 @@ jobs:
         run: |
           rustup toolchain install 1.89.0 --profile minimal --component rustfmt,clippy
           rustup override set 1.89.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: crates/${{ matrix.crate }}
       - name: cargo fmt --check
@@ -84,7 +84,7 @@ jobs:
     name: build the documentation book
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install mdBook
         run: |
           mkdir -p "$HOME/.local/bin"
