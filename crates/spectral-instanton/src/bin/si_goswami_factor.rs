@@ -4,7 +4,7 @@
 //!   - `asym-eckart`: exoergic asymmetric Eckart barriers (ΔV/V0 = -0.5, -1.0; α = 6, 12)
 //!   - `gaussian`: non-Eckart Gaussian barriers V = exp(-x²) (α = 6, 12)
 //!   - `broad-sech`: flat-top non-Eckart barrier V = (1 + 0.5 x²) sech²(x) (α = 8, 12)
-//!   - `steep-gauss`: steep-shoulder quartic-Gaussian V = exp(-x² - 0.5 x⁴) (α = 8, 12)
+//!   - `lorentz2`: algebraic-wing non-Eckart barrier V = (1 + x²)^{-2} (α = 8, 12)
 //!   - `kie`: dual-crossover H/D kinetic isotope effect across Tc(D) < T < Tc(H)
 //!   - `proton`: 2D coupled anharmonic proton-transfer double well
 //!   - `cbe`: 18-DOF H + CH4 -> H2 + CH3 reaction (CBE surface) across Tc = 340.7 K

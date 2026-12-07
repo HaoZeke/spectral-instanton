@@ -4,6 +4,16 @@ The notes are built from `newsfragments/` with towncrier.
 
 <!-- towncrier release notes start -->
 
+## spectral-instanton 0.4.2 (2026-12-06)
+
+### Fixed
+
+- `acc1x::converged_1d_scattering`: referenced the thermal rate exponent to the
+  reactant asymptote `v_left` rather than `max(v_left, v_right)` so endoergic
+  barriers compute the exact forward thermal rate in the public API.
+- `si_goswami_factor.rs`: updated module documentation comment to name the
+  implemented `lorentz2` family (`(1 + x²)^{-2}`).
+
 ## spectral-instanton 0.4.1 (2026-12-06)
 
 ### Changed

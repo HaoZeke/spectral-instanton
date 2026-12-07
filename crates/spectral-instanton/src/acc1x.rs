@@ -1248,7 +1248,7 @@ where
     let coarse_x = eval(h_base, 0.80 * xmax, 16, 12)?;
     let coarse_q = eval(h_base, xmax, 8, 6)?;
     let bar = sum_abs(&[fine - coarse_h, fine - coarse_x, fine - coarse_q])?;
-    let rate = (fine - beta * (v_ts - v_min)).exp() / (2.0 * PI * beta * mass).sqrt();
+    let rate = (fine - beta * (v_ts - v_left)).exp() / (2.0 * PI * beta * mass).sqrt();
     Ok(ScatteringRate {
         rate,
         ln_kappa: fine,
