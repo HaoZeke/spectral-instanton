@@ -108,6 +108,18 @@ pub struct GoswamiFactorRowData {
     pub ln_g: f64,
     pub ln_g_lin_voros: f64,
     pub ln_kappa_base: f64,
+    pub goswami_dynamic_rel_err: f64,
+    pub ln_g_dynamic: f64,
+    pub ln_z_laplace: f64,
+    pub ln_c_dynamic: f64,
+    pub ln_c_psis: f64,
+    pub ln_c_bridge: f64,
+    pub psis_k_hat: f64,
+    pub psis_ess: f64,
+    pub bridge_rrmse: f64,
+    pub energy_map: f64,
+    pub energy_skewness: f64,
+    pub dynamic_tier: String,
 }
 
 fn fill_provenance(
@@ -378,6 +390,18 @@ pub fn write_goswami_factor_report(
             item.set_ln_g(row.ln_g);
             item.set_ln_g_lin_voros(row.ln_g_lin_voros);
             item.set_ln_kappa_base(row.ln_kappa_base);
+            item.set_goswami_dynamic_rel_err(row.goswami_dynamic_rel_err);
+            item.set_ln_g_dynamic(row.ln_g_dynamic);
+            item.set_ln_z_laplace(row.ln_z_laplace);
+            item.set_ln_c_dynamic(row.ln_c_dynamic);
+            item.set_ln_c_psis(row.ln_c_psis);
+            item.set_ln_c_bridge(row.ln_c_bridge);
+            item.set_psis_k_hat(row.psis_k_hat);
+            item.set_psis_ess(row.psis_ess);
+            item.set_bridge_rrmse(row.bridge_rrmse);
+            item.set_energy_map(row.energy_map);
+            item.set_energy_skewness(row.energy_skewness);
+            item.set_dynamic_tier(&row.dynamic_tier);
         }
     }
     write_packed_atomic(path, &msg)

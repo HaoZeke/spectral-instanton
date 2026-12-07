@@ -25,6 +25,9 @@
 use crate::cbe::saddle_modes;
 use crate::chirp::ChirpMap;
 use crate::cold::{cold_path, ColdPath, ColdSystem};
+use crate::dynamic_goswami::{
+    dynamic_laplace_flux_1d, effective_w2_dynamic, DynamicFluxEstimate,
+};
 use crate::error::SiError;
 use crate::golden::gauss_legendre;
 use crate::pes::Pes;
@@ -87,6 +90,9 @@ pub struct DunhamFactor {
     /// transitions smoothly to the linear one-loop Voros prefactor `1 − W2(E)`
     /// in deep tunnelling (`W0 ≫ 2.5`), eliminating the `+½ W2²` cumulant overshoot.
     pub log_flux_voros_linear: f64,
+    /// Dynamic zero-parameter Laplace / INLA-GH / PSIS-Laplace / Slice+Bridge
+    /// uniform flux `ln(β I_dyn)` with conformal/drift Padé-[1/1] `W_2^dyn(E)`.
+    pub log_flux_dynamic: f64,
     /// The same flux with `W2 = 0` (Kemble).
     pub log_kemble: f64,
     /// `ln(β I_SD)`; absent unless `β_c < β < β_max`.
@@ -95,6 +101,10 @@ pub struct DunhamFactor {
     pub log_g: Option<f64>,
     /// `ln G_lin = ln I_lin - ln I_SD`.
     pub log_g_voros_linear: Option<f64>,
+    /// `ln G_dyn = ln I_dyn - ln I_SD`.
+    pub log_g_dynamic: Option<f64>,
+    /// Full diagnostics from the 3-tier dynamic Laplace / PSIS / Slice+Bridge integrator.
+    pub dynamic: DynamicFluxEstimate,
     /// `W2` at the stationary orbit.
     pub w2_star: Option<f64>,
     /// First correction to the steepest-descent energy integral,
@@ -453,6 +463,7 @@ fn panel_rule(a: f64, b: f64, panels: usize, rule: &crate::golden::Quad) -> Vec<
 struct Integrals {
     log_i: f64,
     log_i_voros_linear: f64,
+    log_i_dynamic: f64,
     log_kemble: f64,
     log_sd: Option<f64>,
     w2_star: Option<f64>,
@@ -462,6 +473,7 @@ struct Integrals {
     tail: f64,
     above_change: f64,
     w0_consistency: f64,
+    dynamic: Option<DynamicFluxEstimate>,
 }
 
 struct Curves {
@@ -508,6 +520,31 @@ impl Curves {
         let w2x = (clenshaw(&self.chxx, x) * ex - clenshaw(&self.chx, x) * clenshaw(&self.cexx, x))
             / (24.0 * ex * ex);
         w2x / ex
+    }
+
+    /// Invert monotone decreasing `E(x)` for `x ∈ [-1, 1]` given `e ∈ [E(1), 0]`.
+    fn invert_energy(&self, e: f64) -> f64 {
+        let mut lo = -1.0_f64;
+        let mut hi = 1.0_f64;
+        let mut x = 0.0_f64;
+        for _ in 0..40 {
+            let fx = clenshaw(&self.ce, x) - e;
+            if fx.abs() <= 1.0e-14 * (1.0 + e.abs()) {
+                return x;
+            }
+            if fx > 0.0 {
+                lo = x;
+            } else {
+                hi = x;
+            }
+            let dfx = clenshaw(&self.cex, x);
+            let xn = if dfx < -1.0e-15 { x - fx / dfx } else { 0.5 * (lo + hi) };
+            x = if xn > lo && xn < hi { xn } else { 0.5 * (lo + hi) };
+            if (hi - lo) <= 1.0e-13 {
+                break;
+            }
+        }
+        x
     }
 }
 
@@ -648,6 +685,57 @@ fn integrate(
     let log_kemble = log_i_of(PANELS, false)?;
     let above_change =
         ((above(PANELS, true, 3).exp() - above(PANELS, true, 2).exp()).abs()) / log_i.exp();
+
+    // Dynamic 3-tier Laplace -> INLA-GH -> PSIS-Laplace -> Slice+Bridge estimate
+    // using zero-parameter conformal/drift Padé-[1/1] W_2^dyn(E).
+    let dynamic = if stride == 1 && !coarse_moments {
+        let e_deep = clenshaw(&curves.ce, 1.0);
+        let w0_deep = clenshaw(&curves.cw0, 1.0);
+        let w2_deep_dyn = effective_w2_dynamic(curves.w2(1.0), w2_top);
+        let e_min = match family.energy_floor {
+            Some(fl) if fl < 0.0 => fl.max(e_deep),
+            _ => e_deep,
+        };
+        let e_max = (36.0 / beta).max(2.0 * cap);
+        let e_seed = if beta > family.beta_c && beta < family.beta_max {
+            let x_s = (beta.ln() - mid) / half;
+            clenshaw(&curves.ce, x_s).clamp(e_min, 0.0)
+        } else {
+            0.5 / beta
+        };
+        let beta_c = family.beta_c;
+        let beta_hi_loc = family.beta_max;
+        let log_target = |e: f64| -> f64 {
+            if e < e_min || e > e_max {
+                return f64::NEG_INFINITY;
+            }
+            if e <= 0.0 {
+                let (w0, w2_d) = if e >= e_deep {
+                    let x = curves.invert_energy(e);
+                    (
+                        clenshaw(&curves.cw0, x),
+                        effective_w2_dynamic(curves.w2(x), w2_top),
+                    )
+                } else {
+                    (w0_deep + beta_hi_loc * (e_deep - e), w2_deep_dyn)
+                };
+                -beta * e - softplus(w0 + w2_d)
+            } else if e <= cap {
+                let w0 = -beta_c * e - 0.5 * b1 * e * e - b2 * e * e * e / 6.0;
+                let w2_d = effective_w2_dynamic(w2_top + w2_slope * e, w2_top);
+                -beta * e - softplus(w0 + w2_d)
+            } else {
+                -beta * e
+            }
+        };
+        let seed = 0x51a7_2026_u64 ^ beta.to_bits().rotate_left(13);
+        Some(dynamic_laplace_flux_1d(log_target, e_min, e_max, e_seed, seed)?)
+    } else {
+        None
+    };
+    let log_i_dynamic = dynamic
+        .as_ref()
+        .map_or(log_i, |d| d.log_i_dynamic);
     let beta_hi = family.beta_max;
     let tail = if beta < beta_hi {
         let de = clenshaw(&curves.ce, 1.0);
@@ -693,6 +781,7 @@ fn integrate(
     Ok(Integrals {
         log_i: finite(log_i, "the uniform energy integral")?,
         log_i_voros_linear: finite(log_i_voros_linear, "the linear-Voros uniform energy integral")?,
+        log_i_dynamic: finite(log_i_dynamic, "the dynamic Laplace/PSIS/Bridge energy integral")?,
         log_kemble: finite(log_kemble, "the Kemble energy integral")?,
         log_sd,
         w2_star,
@@ -702,6 +791,7 @@ fn integrate(
         tail,
         above_change,
         w0_consistency,
+        dynamic,
     })
 }
 
@@ -724,8 +814,13 @@ impl DunhamFamily {
         let lb = beta.ln();
         let log_flux = lb + full.log_i;
         let log_flux_voros_linear = lb + full.log_i_voros_linear;
+        let log_flux_dynamic = lb + full.log_i_dynamic;
         let log_g = full.log_sd.map(|sd| full.log_i - sd);
         let log_g_voros_linear = full.log_sd.map(|sd| full.log_i_voros_linear - sd);
+        let log_g_dynamic = full.log_sd.map(|sd| full.log_i_dynamic - sd);
+        let dynamic = full
+            .dynamic
+            .ok_or_else(|| SiError::runtime("missing dynamic flux estimate"))?;
         let family_change = (full.log_i - halved.log_i).abs();
         let family_change_g = match (log_g, halved.log_sd) {
             (Some(g), Some(sd)) => (g - (halved.log_i - sd)).abs(),
@@ -737,10 +832,13 @@ impl DunhamFamily {
             beta,
             log_flux,
             log_flux_voros_linear,
+            log_flux_dynamic,
             log_kemble: lb + full.log_kemble,
             log_steepest: full.log_sd.map(|sd| lb + sd),
             log_g,
             log_g_voros_linear,
+            log_g_dynamic,
+            dynamic,
             w2_star: full.w2_star,
             c1_saddle: full.c1_saddle,
             gamma1: match (full.w2_star, full.c1_saddle) {

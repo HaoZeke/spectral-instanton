@@ -105,6 +105,18 @@ struct GoswamiFactorRow {
   lnG @11 :Float64;
   lnGLinVoros @12 :Float64;
   lnKappaBase @13 :Float64;
+  goswamiDynamicRelErr @14 :Float64;
+  lnGDynamic @15 :Float64;
+  lnZLaplace @16 :Float64;
+  lnCDynamic @17 :Float64;
+  lnCPsis @18 :Float64;
+  lnCBridge @19 :Float64;
+  psisKHat @20 :Float64;
+  psisEss @21 :Float64;
+  bridgeRrmse @22 :Float64;
+  energyMap @23 :Float64;
+  energySkewness @24 :Float64;
+  dynamicTier @25 :Text;
 }
 
 struct GoswamiFactorReport {
