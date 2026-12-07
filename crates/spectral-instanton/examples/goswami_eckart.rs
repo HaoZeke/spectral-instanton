@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for &rho in &[0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 3.0] {
         let beta = rho * beta_c;
         let t_k = tc_k / rho;
-        let exact = exact_eckart_rate(&barrier, beta)?.ln_kappa;
+        let exact = exact_eckart_rate(&barrier, beta)?.log_kappa;
         let f = family.factor(beta)?;
         println!(
             "{:.2}\t{:.1}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{:.4}\t{:.5}\t{}",
