@@ -15,6 +15,7 @@
 
 - [The method on one page](method.md)
 - [Dunham–Kemble Goswami factor](goswami.md)
+- [GPRidge curvature surrogate (ABI 1.18–1.26)](gpridge-abi.md)
 - [Limitations](limitations.md)
 
 # Project

@@ -112,6 +112,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
+name = "capnp"
+version = "0.20.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "053b81915c2ce1629b8fb964f578b18cb39b23ef9d5b24120d0dfc959569a1d9"
+dependencies = [
+ "embedded-io",
+]
+
+[[package]]
+name = "capnpc"
+version = "0.20.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aa3d5f01e69ed11656d2c7c47bf34327ea9bfb5c85c7de787fcd7b6c5e45b61"
+dependencies = [
+ "capnp",
+]
+
+[[package]]
 name = "cbindgen"
 version = "0.29.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -343,6 +361,12 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "embedded-io"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "enum-as-inner"
@@ -860,6 +884,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrology"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7964688f2711cfbc228d8a5b50096323533bf6fc7a0e736020bc4ce64f639757"
+
+[[package]]
 name = "minimage"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1287,8 +1317,8 @@ dependencies = [
 
 [[package]]
 name = "readcon-core"
-version = "0.24.0"
-source = "git+https://github.com/lode-org/readcon-core.git?rev=17d1a1e2120477083cb3a9650d70a5a9399ca1cb#17d1a1e2120477083cb3a9650d70a5a9399ca1cb"
+version = "0.25.1"
+source = "git+https://github.com/lode-org/readcon-core.git?rev=b36fec64344dc30e434dcc0afda2c3d36e30d9a3#b36fec64344dc30e434dcc0afda2c3d36e30d9a3"
 dependencies = [
  "dlpk",
  "fast-float2",
@@ -1297,6 +1327,7 @@ dependencies = [
  "libc",
  "memchr",
  "memmap2",
+ "metrology",
  "ndarray",
  "rustc-hash",
  "ryu",
@@ -1342,6 +1373,19 @@ dependencies = [
 name = "rgmin"
 version = "0.8.0"
 source = "git+https://github.com/OmniPotentRPC/rgmin?rev=597e48a36d81477b64d12068787f8c357c0982de#597e48a36d81477b64d12068787f8c357c0982de"
+dependencies = [
+ "dlpk",
+ "eindir-core",
+ "libm",
+ "ndarray",
+ "rand",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rgmin"
+version = "1.1.1"
+source = "git+https://github.com/OmniPotentRPC/rgmin?tag=v1.1.1#e16068e969183a21b973c15d4056298d502e1a57"
 dependencies = [
  "dlpk",
  "eindir-core",
@@ -1529,10 +1573,13 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "spectral-instanton"
-version = "0.2.0"
+version = "0.4.4"
 dependencies = [
+ "capnp",
+ "capnpc",
  "clap",
  "csv",
+ "dlpk",
  "eindir-core",
  "gauss-jacobi-quad",
  "lapack",
@@ -1544,15 +1591,18 @@ dependencies = [
  "minimage 0.2.3",
  "ndarray",
  "pyo3",
+ "rayon",
  "readcon-core",
  "rgmin 0.7.0 (git+https://github.com/OmniPotentRPC/rgmin?rev=205bb30342bb9e6284fd34cc6c4ebe6f09c6f4d1)",
  "rgmin 0.8.0",
+ "rgmin 1.1.1",
  "rgpot-core",
  "rgsaddle",
  "rug",
  "rustfft",
  "serde",
  "serde_json",
+ "sha2",
  "toml 1.2.2+spec-1.1.0",
  "twofloat",
 ]

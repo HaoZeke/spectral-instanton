@@ -1,6 +1,6 @@
 [package]
 name = "spectral-instanton"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2021"
 authors = ["Rohit Goswami <rgoswami@ieee.org>"]
 description = "Spectral instanton: cosine Galerkin orbit and Hill fluctuation ratio"
@@ -180,6 +180,11 @@ required-features = ["capnp-wire"]
 name = "nq_max_cli"
 path = "tests/nq_max_cli.rs"
 required-features = ["con", "gpridge"]
+
+[[example]]
+name = "gpridge_batch_hessian"
+path = "examples/gpridge_batch_hessian.rs"
+required-features = ["gpridge"]
 
 [[example]]
 name = "surface_rates"

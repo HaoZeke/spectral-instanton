@@ -4,6 +4,33 @@ The notes are built from `newsfragments/` with towncrier.
 
 <!-- towncrier release notes start -->
 
+## spectral-instanton 0.4.4 (2026-12-07)
+
+### Added
+
+- Documentation chapter `docs/src/gpridge-abi.md` (wired into `docs/src/SUMMARY.md`)
+  covering `TheochemUI/gpridge` C ABI `1.18–1.26` integration, `use_hssvd_backend`,
+  checked batch Hessians (`hessian_batch`), and exact Hessian trace variance
+  (`hessian_trace_variance`).
+- Runnable synthetic anharmonic dimer example
+  `crates/spectral-instanton/examples/gpridge_batch_hessian.rs`
+  (`required-features = ["gpridge"]`), measured dataset
+  `docs/measurements/gpridge-abi-126.tsv`, plotting script
+  `scripts/make_gpridge_abi_figure.py`, and figure
+  `docs/src/figures/gpridge-batch-hessian.{svg,png}`.
+
+## spectral-instanton 0.4.3 (2026-12-06)
+
+### Fixed
+
+- Added trailing ABI 1.18+ field `use_hssvd_backend: c_int` to
+  `gpridge::GprModelConfig` matching `gpr/capi/gpr_optim_c.h`.
+- Fixed 11-argument FFI signatures on `ModelMeanHessianBatchChecked` and
+  `ModelHessianTraceVarianceChecked` (ABI 1.20–1.26) and verified live against
+  `libgpridge.so` (`36/36` `gpridge::tests`).
+- Replaced hardcoded Debian `/lib/x86_64-linux-gnu/libc.so.6` test path with
+  portable `"libc.so.6"`.
+
 ## spectral-instanton 0.4.2 (2026-12-06)
 
 ### Fixed
