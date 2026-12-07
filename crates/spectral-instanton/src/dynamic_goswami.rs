@@ -772,8 +772,8 @@ where
             Ok(log_sum_exp(&terms) - log_z_laplace)
         }
     };
-    let log_c_gh9 = eval_split_laplace(8)?;
-    let log_c_inla_gh = eval_split_laplace(16)?;
+    let log_c_gh9 = eval_split_laplace(12)?;
+    let log_c_inla_gh = eval_split_laplace(24)?;
     let gh_gap = (log_c_inla_gh - log_c_gh9).abs();
 
     // Tier 2: PSIS-Laplace with heavy-tailed Student-t(ν = 5, s = 1.15 σ) proposal
