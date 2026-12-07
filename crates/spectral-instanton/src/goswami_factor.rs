@@ -25,13 +25,23 @@
 use crate::cbe::saddle_modes;
 use crate::chirp::ChirpMap;
 use crate::cold::{cold_path, ColdPath, ColdSystem};
-use crate::dynamic_goswami::{
-    dynamic_laplace_flux_1d, effective_w2_dynamic, DynamicFluxEstimate,
-};
 use crate::error::SiError;
 use crate::golden::gauss_legendre;
 use crate::pes::Pes;
 use crate::spectral::PI;
+use rgmin_laplace::laplace_quad::{integrate_laplace_1d, LaplaceQuadEstimate, LaplaceQuadOptions};
+
+/// Zero-parameter conformal/drift Padé-[1/1] second quantum period
+/// `W_2^dyn(E) = W_2(E) / [1 + max(0, W_{2,‡} - W_2(E))]`.
+///
+/// Exact through `O(ħ²)`, identical to `W_2` on parabolic (`W_2 ≡ 0`) and
+/// Eckart (`W_2(E) ≡ W_{2,‡}`) barriers, and free of the deep-tunnelling
+/// cumulant overshoot on rapidly decaying Gaussian barriers.
+#[inline]
+pub fn effective_w2_dynamic(w2: f64, w2_top: f64) -> f64 {
+    let drift = (w2_top - w2).max(0.0);
+    w2 / (1.0 + drift)
+}
 
 /// Gauss–Legendre points per panel of the energy integrals.
 const PANEL_POINTS: usize = 12;
@@ -103,8 +113,8 @@ pub struct DunhamFactor {
     pub log_g_voros_linear: Option<f64>,
     /// `ln G_dyn = ln I_dyn - ln I_SD`.
     pub log_g_dynamic: Option<f64>,
-    /// Full diagnostics from the 3-tier dynamic Laplace / PSIS / Slice+Bridge integrator.
-    pub dynamic: DynamicFluxEstimate,
+    /// Full diagnostics from `rgmin::laplace_quad` (Split-Laplace / PSIS / Slice+Bridge).
+    pub dynamic: LaplaceQuadEstimate,
     /// `W2` at the stationary orbit.
     pub w2_star: Option<f64>,
     /// First correction to the steepest-descent energy integral,
@@ -473,7 +483,7 @@ struct Integrals {
     tail: f64,
     above_change: f64,
     w0_consistency: f64,
-    dynamic: Option<DynamicFluxEstimate>,
+    dynamic: Option<LaplaceQuadEstimate>,
 }
 
 struct Curves {
@@ -729,13 +739,18 @@ fn integrate(
             }
         };
         let seed = 0x51a7_2026_u64 ^ beta.to_bits().rotate_left(13);
-        Some(dynamic_laplace_flux_1d(log_target, e_min, e_max, e_seed, seed)?)
+        let opts = LaplaceQuadOptions::default()
+            .with_breakpoints_1d(vec![0.0])
+            .with_seed(seed);
+        let est = integrate_laplace_1d(log_target, e_min, e_max, e_seed, &opts)
+            .map_err(|err| SiError::runtime(format!("rgmin::laplace_quad: {err}")))?;
+        Some(est)
     } else {
         None
     };
     let log_i_dynamic = dynamic
         .as_ref()
-        .map_or(log_i, |d| d.log_i_dynamic);
+        .map_or(log_i, |d| d.log_z_dynamic);
     let beta_hi = family.beta_max;
     let tail = if beta < beta_hi {
         let de = clenshaw(&curves.ce, 1.0);

@@ -4,6 +4,43 @@ The notes are built from `newsfragments/` with towncrier.
 
 <!-- towncrier release notes start -->
 
+## spectral-instanton 0.4.0 (2026-12-06)
+
+### Architecture & Refactoring
+
+- Removed the crate-local `dynamic_goswami` module (`1,056` lines of generic
+  1D Laplace, quadrature, PSIS, slice MCMC, and bridge sampling) and delegated
+  all Laplace-anchored integration directly to `rgmin::laplace_quad` (`rgmin`
+  `1.1.0`), keeping `spectral-instanton` focused strictly on periodic-orbit
+  spectral instanton physics and the conformal/drift `effective_w2_dynamic`
+  resummation.
+- Re-exported `rgmin::laplace_quad::{DynamicTier, LaplaceQuadEstimate, LaplaceQuadOptions}`
+  from `spectral_instanton` and migrated `DunhamFactor::dynamic` and
+  `si-goswami-factor` directly onto `LaplaceQuadEstimate`.
+
+### Documentation & Examples
+
+- Added runnable example `crates/spectral-instanton/examples/goswami_eckart.rs`
+  benchmarking symmetric Eckart (`α = 12`, `T_c = 300 K`) rates across
+  crossover and deep-tunnelling temperatures.
+- Added the mdBook background chapter `docs/src/goswami.md` (linked in
+  `docs/src/SUMMARY.md`) with multisystem comparison figure
+  `docs/src/figures/goswami-multisystem.{png,svg}` and plotting script
+  `docs/scripts/plot_goswami_multisystem.py`.
+
+## spectral-instanton 0.3.0 (2026-12-06)
+
+### Features
+
+- Added the zero-parameter conformal/drift Padé-[1/1] second quantum period
+  `effective_w2_dynamic(w2, w2_top)` to `goswami_factor`, exact through
+  `O(ħ²)`, identical to `W_2` on parabolic and Eckart barriers, and reducing
+  deep-tunnelling (`ρ = 3`) Gaussian overshoot by 20.2× (`α = 12`) and 10.9×
+  (`α = 6`).
+- Extended `si-goswami-factor` Cap'n Proto serialization (`SpectralBench.capnp`)
+  to emit Laplace, PSIS `k̂`, ESS, Bridge RRMSE, posterior mode/skewness, and
+  adaptive tier diagnostics across all 8 physical barrier families.
+
 ## spectral-instanton 0.2.0 (2026-11-29)
 
 ### Features

@@ -14,6 +14,7 @@
 # Background
 
 - [The method on one page](method.md)
+- [Dunham–Kemble Goswami factor](goswami.md)
 - [Limitations](limitations.md)
 
 # Project

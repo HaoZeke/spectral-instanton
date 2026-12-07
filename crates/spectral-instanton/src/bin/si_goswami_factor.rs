@@ -247,7 +247,7 @@ fn push_capnp_row(
     ln_g_lin: Option<f64>,
     ln_g_dyn: Option<f64>,
     ln_base: f64,
-    dyn_est: Option<&spectral_instanton::DynamicFluxEstimate>,
+    dyn_est: Option<&spectral_instanton::LaplaceQuadEstimate>,
 ) {
     rows.push(GoswamiFactorRowData {
         system: system.to_string(),
@@ -289,8 +289,8 @@ fn push_capnp_row(
         psis_k_hat: dyn_est.map_or(f64::NAN, |d| d.psis_k_hat),
         psis_ess: dyn_est.map_or(f64::NAN, |d| d.psis_ess),
         bridge_rrmse: dyn_est.map_or(f64::NAN, |d| d.bridge_rrmse),
-        energy_map: dyn_est.map_or(f64::NAN, |d| d.e_map),
-        energy_skewness: dyn_est.map_or(f64::NAN, |d| d.energy_skewness),
+        energy_map: dyn_est.map_or(f64::NAN, |d| d.mode.first().copied().unwrap_or(f64::NAN)),
+        energy_skewness: dyn_est.map_or(f64::NAN, |d| d.posterior_skewness.first().copied().unwrap_or(f64::NAN)),
         dynamic_tier: dyn_est.map_or_else(String::new, |d| d.tier.as_str().to_string()),
     });
 }

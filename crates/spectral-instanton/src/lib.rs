@@ -112,14 +112,11 @@ pub use pinned_flux::{
     reactant_correction_1d_scattering, EckartAppendix, ExtrapolatedPinned, PinnedEckart,
 };
 mod golden;
-mod dynamic_goswami;
-pub use dynamic_goswami::{
-    bridge_sampling_log_z, dynamic_laplace_flux_1d, effective_w2_dynamic, find_laplace_mode,
-    fit_gpd_zhang_stephens, gauss_hermite, log_student_t_density, psis_smooth_log_weights,
-    DynamicFluxEstimate, DynamicTier,
-};
 mod goswami_factor;
-pub use goswami_factor::{dunham_family, DunhamFactor, DunhamFamily, OrbitSample};
+pub use goswami_factor::{
+    dunham_family, effective_w2_dynamic, DunhamFactor, DunhamFamily, OrbitSample,
+};
+pub use rgmin_laplace::laplace_quad::{DynamicTier, LaplaceQuadEstimate, LaplaceQuadOptions};
 pub use golden::{
     certified_many_atom_diabatic, golden_rule_rate, DiabaticPair, GoldenOptions, GoldenRuleRate,
     GoldenSeed, SegmentBasis,
