@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render docs/src/figures/gpridge-batch-hessian.{svg,png} from measured
+"""Render docs/_static/figures/gpridge-batch-hessian.{svg,png} from measured
 output of `cargo run --release --features gpridge --example gpridge_batch_hessian`."""
 
 from __future__ import annotations

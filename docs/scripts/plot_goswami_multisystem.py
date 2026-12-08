@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render docs/src/figures/goswami-multisystem.{png,svg} from measured
+"""Render docs/_static/figures/goswami-multisystem.{png,svg} from measured
 `si-goswami-factor` output across Eckart and Gaussian barriers."""
 
 from __future__ import annotations

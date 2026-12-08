@@ -1,0 +1,224 @@
+#+TITLE: Quickstart
+#+OPTIONS: toc:nil num:nil
+
+* Before you start
+Prerequisites for the two analytic examples (Eckart and proton):
+
+- Linux on x86-64, and a Rust toolchain through rustup. The crate pins Rust 1.89.0 in =rust-toolchain.toml=; rustup installs it on first use.
+- A system LAPACK and BLAS (=liblapack-dev libblas-dev= on Debian or Ubuntu), a C compiler, CMake, and =git=.
+- Network access on the first build, for the git-pinned dependencies.
+
+No cargo feature is needed for them, and no Fortran, Python or C++.
+
+*Working directory.* Every command on this page runs from =crates/spectral-instanton= in the repository. The example configurations are named relative to it.
+
+Build the executable once:
+
+#+begin_src sh
+cd crates/spectral-instanton
+cargo build --release --bin spectral-instanton
+#+end_src
+
+The =cargo run --release --bin spectral-instanton -- ...= lines below reuse that build. They pass no =--features=; adding one rebuilds the crate.
+
+* How a run is described
+Every command reads one TOML file per system. Relative paths inside the file are resolved from the file's own directory, not from the shell's working directory. A numerical failure is reported as a typed =refused= row; the program does not emit a partial rate as a success.
+
+=strictness= defaults to ="production"=, matching =ColdOptions::default()=. Set it to ="certified"= for the tighter orbit and determinant bars used by the worked reference checks. =kb_convention= defaults to ="codata2018"=. ="pre_codata"= selects the older Boltzmann constant used by the published proton and H + CH4 reference values, and keeps the nominal temperature in the output.
+
+* Eckart barrier (no extra requirements)
+#+begin_src sh
+cargo run --release --bin spectral-instanton -- \
+  rate examples/config/eckart.toml
+cargo run --release --bin spectral-instanton -- \
+  orbit examples/config/eckart.toml --format csv
+cargo run --release --bin spectral-instanton -- \
+  scan examples/config/eckart.toml
+#+end_src
+
+=rate= and =scan= evaluate the configured temperature list. =orbit= evaluates only its first temperature and returns the orbit diagnostics with the same schema.
+
+Progress lines such as =sector determinant level 5: 35 panels, ...= go to standard error. The first command prints this report on standard output (the =git_sha= value is the commit you built):
+
+#+begin_src json
+{
+  "command": "rate",
+  "geometry": null,
+  "kb_convention": "codata2018",
+  "pes": "eckart",
+  "provenance": {
+    "blas": "OpenBLAS",
+    "crate_version": "0.2.0",
+    "git_sha": "<commit>",
+    "thread_policy": "serial"
+  },
+  "results": [
+    {
+      "components": {
+        "action": -5.999999999999994,
+        "log_determinant": 1.9072290413646442e-9,
+        "phase": 2.161391858098673,
+        "rotation": null,
+        "stable_modes": null
+      },
+      "evaluations": {
+        "determinant_hvps": 619,
+        "forces": 1393,
+        "gpridge": null,
+        "hvps": 3869,
+        "orbit_hvps": 3249,
+        "saddle_hvps": 1,
+        "solver_force_requests": null
+      },
+      "ln_kappa": 8.161391858098668,
+      "orbit": {
+        "cosines": 48,
+        "morse_index": null,
+        "newton_steps": 15,
+        "rejected_steps": 0,
+        "residual_norm": null,
+        "rungs": 5
+      },
+      "refusal": null,
+      "status": "ok",
+      "stopping_bar": {
+        "determinant": 2.9712413296903184e-8,
+        "orbit": 5e-8,
+        "roundoff": 6.268279838263749e-12,
+        "symmetry": 0.0,
+        "total": 7.971868157674145e-8
+      },
+      "temperature_k": 150.0,
+      "wall_seconds": 0.008939645
+    },
+    {
+      "components": {
+        "action": -15.999999999999995,
+        "log_determinant": -0.34657358973375274,
+        "phase": 2.305232894324563,
+        "rotation": null,
+        "stable_modes": null
+      },
+      "evaluations": {
+        "determinant_hvps": 1113,
+        "forces": 2431,
+        "gpridge": null,
+        "hvps": 8102,
+        "orbit_hvps": 6988,
+        "saddle_hvps": 1,
+        "solver_force_requests": null
+      },
+      "ln_kappa": 17.95865930404458,
+      "orbit": {
+        "cosines": 96,
+        "morse_index": null,
+        "newton_steps": 19,
+        "rejected_steps": 0,
+        "residual_norm": null,
+        "rungs": 5
+      },
+      "refusal": null,
+      "status": "ok",
+      "stopping_bar": {
+        "determinant": 6.1534463860899776e-9,
+        "orbit": 5e-8,
+        "roundoff": 2.855338721084662e-11,
+        "symmetry": 0.0,
+        "total": 5.618199977330082e-8
+      },
+      "temperature_k": 100.0,
+      "wall_seconds": 0.053681265
+    }
+  ],
+  "schema_version": 1,
+  "strictness": "certified",
+  "system": "symmetric Eckart toy"
+}
+#+end_src
+
+This is the output of a release build on Linux x86-64 with OpenBLAS 0.3.34. The keys are printed in alphabetical order. =wall_seconds= differs from run to run. The trailing digits of =ln_kappa= and of the bars can differ with another BLAS library or processor; the difference stays inside =stopping_bar.total=.
+
+* Proton-transfer model (no extra requirements)
+The coupled proton model exercises the generic =cold_ln_kappa_with_options= route and its split force and Hessian-vector-product counters. Analytic surfaces omit =system.geometry= and =system.masses_amu=; adding either is rejected instead of being ignored.
+
+#+begin_src sh
+cargo run --release --bin spectral-instanton -- \
+  rate examples/config/proton.toml
+#+end_src
+
+Expected: one row at 150 K with =status= =ok=, =ln_kappa= =1114.3970945222256=, =stopping_bar.total= =6.59605065988202e-8=, =orbit.cosines= 48 and =orbit.morse_index= 1.
+
+* Exit status
+| Status | Meaning                                                          |
+|--------+------------------------------------------------------------------|
+| 0      | The report was written and at least one temperature has a rate.  |
+| 3      | The report was written and every temperature in it was refused.  |
+| 2      | The configuration could not be read, or the run could not start. |
+
+* Optional: H + CH4 on the CBE surface
+*Needs:* =python3= and =gfortran=, to build the potential library from the Fortran sources under =cbe-surface/= of this crate. Build it once, from the repository root:
+
+#+begin_src sh
+(cd ../.. && python3 crates/spectral-instanton/cbe-surface/complex_step.py \
+    crates/spectral-instanton/cbe-surface/pot build/cbe-complex build/libcbe.so)
+#+end_src
+
+The example configuration points at that file (=pes.library = "../../../../build/libcbe.so"=, relative to the configuration). Then:
+
+#+begin_src sh
+cargo run --release --bin spectral-instanton -- \
+  rate examples/config/h-ch4-cbe.toml
+#+end_src
+
+The research programs (=src/bin/si-*=), the examples and the tests find the library at run time. They look, in order, at the path in the =SPECTRAL_INSTANTON_CBE_LIB= environment variable, at the library built by the =cbe-surface= cargo feature, at =build/libcbe.so= under the working directory or any directory above it, and beside the executable. To build the library as part of the crate and run the tests that need it:
+
+#+begin_src sh
+cargo test --features cbe-surface
+#+end_src
+
+* Optional: malonaldehyde with an rgpot xtb engine
+*Needs:* the generic xtb engine shared library from the [[https://github.com/OmniPotentRPC/rgpot][rgpot]] project, built separately. This repository does not build it. Set =pes.engine= in =examples/config/malonaldehyde-xtb.toml= to the path of that library. The engine configuration (=testdata/malonaldehyde_xtb.capnp=) and the saddle geometry (=testdata/malonaldehyde_saddle.con=) are in the repository.
+
+#+begin_src sh
+cargo run --release --bin spectral-instanton -- \
+  scan examples/config/malonaldehyde-xtb.toml
+#+end_src
+
+Any rgpot engine that implements the registered generic engine ABI can replace xtb by changing only =pes.engine= and =pes.config=.
+
+* Optional: gpridge curvature
+*Needs:* the crate built with =--features gpridge=, and the gpridge C API shared library (=libgpr_optim.so=), which is a separate project and is not built or fetched by this repository.
+
+#+begin_src sh
+cargo build --release --bin spectral-instanton --features gpridge
+#+end_src
+
+=kind = "gpridge"= in =[pes]= adds =capi= (the path of that library), =saddle_hessian=, and a nested =oracle= table whose kind is =rgpot= or =cbe=. The Gaussian process supplies curvature while the oracle remains the energy and force surface. Fit, observation, prediction, true-call and Hessian statistics are emitted with each row. Without the feature, a =gpridge= configuration is refused at run time.
+
+The tests behind =--features gpridge= read the library path from the =GPR_CAPI= environment variable and fail if it is unset. Read the limitations page of the documentation (=docs/orgmode/limitations.org= in the repository) before using Gaussian process curvature in a rate.
+
+* Optional: CPMD
+*Needs:* the crate built with =--features con,gpridge=, a CPMD engine shared library and its parameter file, the gpridge C API library, and a saddle geometry in =.con= format. None of these inputs is in the repository. The entry point is the =si-gpridge-cpmd= program (=cargo run --release --features con,gpridge --bin si-gpridge-cpmd -- ...=); its module documentation (=src/bin/si_gpridge_cpmd.rs=) lists the flags. The ignored test =tests/cpmd_ladder.rs= reads =CPMD_ENGINE=, =CPMD_PARAMS=, =CPMD_SADDLE=, =CPMD_HESSIAN=, =CPMD_TEMPERATURES= and =GPR_CAPI= from the environment.
+
+* Output
+JSON keeps nested stopping-bar components, force and Hessian-vector-product counts, rate terms, orbit diagnostics, refusals and provenance. CSV flattens the same fields. Use =--format json|csv= and =--output FILE= (=-= for standard output); command-line values override =[output]= in the TOML file. Provenance includes the source commit and the BLAS implementation found in the executable's dynamic links.
+
+* Python
+*Needs:* Python 3.9 or newer and [[https://www.maturin.rs][maturin]]. Build the same Rust execution layer as a Python extension, in a virtual environment:
+
+#+begin_src sh
+python -m pip install maturin
+maturin develop --release
+#+end_src
+
+The project file enables the =pyo3= and =gpridge= features for this build; the gpridge library is only loaded if a configuration asks for it.
+
+#+begin_src python
+import spectral_instanton
+
+payload = spectral_instanton.run(
+    "examples/config/eckart.toml", command="rate", format="json"
+)
+#+end_src
+
+The call returns exactly the serialized CLI payload as a string. It raises =ValueError= for an unknown command or format and =RuntimeError= when the configuration cannot be read or run. Per-temperature numerical failures stay as =refused= rows in the payload; the call does not raise for them.

@@ -252,7 +252,7 @@ Hessian statistics are emitted with each row. Without the feature, a
 
 The tests behind `--features gpridge` read the library path from the
 `GPR_CAPI` environment variable and fail if it is unset. Read the limitations page of the documentation
-(`docs/src/limitations.md` in the repository) before using Gaussian process
+(`docs/orgmode/limitations.org` in the repository) before using Gaussian process
 curvature in a rate.
 
 ## Optional: CPMD
