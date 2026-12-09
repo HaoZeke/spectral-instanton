@@ -71,6 +71,7 @@ fn main() -> Result<(), SiError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let pairs: usize = args.first().and_then(|v| v.parse().ok()).unwrap_or(2000);
     let population = pairs;
+    let transverse = std::env::var("SI_FLUCTUATION_ALL_STABLE").is_err();
     let mut temperatures: Vec<f64> = args.iter().skip(1).filter_map(|v| v.parse().ok()).collect();
     if temperatures.is_empty() {
         temperatures = vec![300.0];
@@ -130,7 +131,7 @@ fn main() -> Result<(), SiError> {
             let mut annealed = Vec::new();
             for run in 0..3u64 {
                 let s = annealed_fluctuation_factor(
-                    &mut pes, coeff, k, beta, &masses, nq, remove, population, 6, 977 + 31 * run + slot as u64,
+                    &mut pes, coeff, k, beta, &masses, nq, if transverse && slot == 0 { remove - 1 } else { remove }, population, 6, transverse && slot == 0, 977 + 31 * run + slot as u64,
                 )?;
                 println!(
                     "cbe.annealed T={t} path={tag} run={run} ln_f={:+.5} stages={} acceptance={:.3} min_ess={:.1} energies={}",

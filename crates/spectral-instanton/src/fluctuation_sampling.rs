@@ -126,6 +126,7 @@ impl Fluctuations {
         masses: &[f64],
         nq: usize,
         n_remove: usize,
+        transverse: bool,
     ) -> Result<Self, SiError> {
     let d = masses.len();
         if d == 0 || nq < 4 || nq % 2 != 0 || coeff.len() != k_count * d {
@@ -172,6 +173,55 @@ impl Fluctuations {
                     a[(i * d + p) * n + i * d + q] += dt * w[(i * d + p) * d + q];
                 }
             }
+        }
+        // Pointwise projection off the path tangent: the fluctuations along
+        // the path at every imaginary time belong to the one-dimensional
+        // barrier in arc length, whose transmission is computed separately.
+        let mut n_remove = n_remove;
+        if transverse {
+            let mut tangent = vec![0.0; n];
+            for i in 0..nq {
+                let (mut velocity, mut acceleration) = (vec![0.0; d], vec![0.0; d]);
+                for k in 1..k_count {
+                    let nu = omega * k as f64;
+                    let (s, c) = (nu * dt * i as f64).sin_cos();
+                    for p in 0..d {
+                        let amp = coeff[k * d + p] * root[p];
+                        velocity[p] -= nu * amp * s;
+                        acceleration[p] -= nu * nu * amp * c;
+                    }
+                }
+                // At a turning point the tangent is the acceleration.
+                let turning = i == 0 || 2 * i == nq;
+                let along = if turning { &acceleration } else { &velocity };
+                let norm = along.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if !(norm > 0.0) {
+                    return Err(SiError::value("the path has no tangent to project off"));
+                }
+                for p in 0..d {
+                    tangent[i * d + p] = along[p] / norm;
+                }
+            }
+            // A <- P A P with P = 1 - t tᵀ on each node.
+            for i in 0..nq {
+                let t = &tangent[i * d..(i + 1) * d];
+                for col in 0..n {
+                    let dot: f64 = (0..d).map(|p| t[p] * a[(i * d + p) * n + col]).sum();
+                    for p in 0..d {
+                        a[(i * d + p) * n + col] -= t[p] * dot;
+                    }
+                }
+            }
+            for j in 0..nq {
+                let t = &tangent[j * d..(j + 1) * d];
+                for row in 0..n {
+                    let dot: f64 = (0..d).map(|q| a[row * n + j * d + q] * t[q]).sum();
+                    for q in 0..d {
+                        a[row * n + j * d + q] -= dot * t[q];
+                    }
+                }
+            }
+            n_remove += nq;
         }
         let (values, vectors) = eigh(&a, n)?;
         drop(a);
@@ -271,7 +321,7 @@ pub fn anharmonic_fluctuation_factor<P: Pes>(
     if pairs < 2 {
         return Err(SiError::value("the fluctuation draw needs two or more pairs"));
     }
-    let mut fl = Fluctuations::new(pes, coeff, k_count, beta, masses, nq, n_remove)?;
+    let mut fl = Fluctuations::new(pes, coeff, k_count, beta, masses, nq, n_remove, false)?;
     let n = fl.nq * fl.d;
     let mut z = vec![0.0; fl.kept.len()];
     let mut rng = Xoshiro::new(seed);
@@ -353,6 +403,12 @@ pub struct AnnealedFactor {
 /// population, the population is resampled, and each member takes `moves`
 /// preconditioned Crank–Nicolson steps, which leave the Gaussian invariant
 /// and are accepted on the change of `λ ΔS` alone. No gradient is used.
+///
+/// With `transverse` the draw is confined, at every imaginary time, to the
+/// plane perpendicular to the path, and `n_remove` counts the zero modes
+/// other than time translation, which lies along the path. The fluctuations
+/// along the path are those of a one-dimensional barrier in arc length and
+/// are left to its transmission.
 #[allow(clippy::too_many_arguments)]
 pub fn annealed_fluctuation_factor<P: Pes>(
     pes: &mut P,
@@ -364,13 +420,14 @@ pub fn annealed_fluctuation_factor<P: Pes>(
     n_remove: usize,
     population: usize,
     moves: usize,
+    transverse: bool,
     seed: u64,
 ) -> Result<AnnealedFactor, SiError> {
     const ESS_TARGET: f64 = 0.8;
     if population < 8 || moves == 0 {
         return Err(SiError::value("the annealed draw needs eight or more members and a move"));
     }
-    let mut fl = Fluctuations::new(pes, coeff, k_count, beta, masses, nq, n_remove)?;
+    let mut fl = Fluctuations::new(pes, coeff, k_count, beta, masses, nq, n_remove, transverse)?;
     let n = fl.nq * fl.d;
     let m = fl.kept.len();
     let mut rng = Xoshiro::new(seed);
@@ -601,7 +658,15 @@ mod tests {
         let uncoupled = converged_eckart_morse(None).unwrap();
         let sigma_list = [0.5, 1.0, 2.0];
         let mut reference = None;
-        for sigma in [None, Some(sigma_list[0]), Some(sigma_list[1]), Some(sigma_list[2])] {
+        for (sigma, transverse) in [
+            (None, false),
+            (Some(sigma_list[1]), false),
+            (Some(sigma_list[2]), false),
+            (None, true),
+            (Some(sigma_list[0]), true),
+            (Some(sigma_list[1]), true),
+            (Some(sigma_list[2]), true),
+        ] {
             let mut pes = EckartMorse {
                 v0,
                 a: paper.width,
@@ -618,7 +683,7 @@ mod tests {
             let runs: Vec<f64> = (0..3)
                 .map(|r| {
                     annealed_fluctuation_factor(
-                        &mut pes, &coeff, k_count, beta, &masses, 128, 1, 1024, 6, 100 + r,
+                        &mut pes, &coeff, k_count, beta, &masses, 128, if transverse { 0 } else { 1 }, 1024, 6, transverse, 100 + r,
                     )
                     .unwrap()
                     .ln_factor
@@ -626,7 +691,7 @@ mod tests {
                 .collect();
             let mean = runs.iter().sum::<f64>() / 3.0;
             println!(
-                "sigma={sigma:?} plain ln_f={:+.5} bar={:.5} k_hat={:.3} negative={} removed={:.2e} kept={:.2e} annealed={runs:+.5?} mean={mean:+.5}",
+                "sigma={sigma:?} transverse={transverse} plain ln_f={:+.5} bar={:.5} k_hat={:.3} negative={} removed={:.2e} kept={:.2e} annealed={runs:+.5?} mean={mean:+.5}",
                 plain.ln_factor, plain.bar, plain.k_hat, plain.negative, plain.removed_max, plain.kept_min
             );
             match sigma {
@@ -636,7 +701,7 @@ mod tests {
                     let wick = eckart_morse_rate(s).map(|r| r.gamma1_transverse);
                     let (p0, a0) = reference.unwrap();
                     println!(
-                        "sigma={s} exact_shift={:+.5} (bars {:.1e} {:.1e}) sampled_plain={:+.5} sampled_annealed={:+.5} first_order={wick:?}",
+                        "sigma={s} transverse={transverse} exact_shift={:+.5} (bars {:.1e} {:.1e}) sampled_plain={:+.5} sampled_annealed={:+.5} first_order={wick:?}",
                         exact.ln_kappa - uncoupled.ln_kappa,
                         exact.bar,
                         uncoupled.bar,
@@ -660,7 +725,7 @@ mod tests {
         assert_eq!(out.negative, 0);
         assert!(out.k_hat < 0.7, "k_hat {}", out.k_hat);
         let annealed =
-            annealed_fluctuation_factor(&mut pes, &[0.0, 0.0], 1, beta, &[1.0, 1.0], 64, 0, 2000, 4, 11)
+            annealed_fluctuation_factor(&mut pes, &[0.0, 0.0], 1, beta, &[1.0, 1.0], 64, 0, 2000, 4, false, 11)
                 .unwrap();
         assert!(
             (annealed.ln_factor - exact).abs() < 2.0e-2,
