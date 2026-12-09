@@ -95,7 +95,12 @@ fn main() -> Result<(), SiError> {
     for t in temperatures {
         let beta = 1.0 / (KB_DEFAULT * pre_codata_kelvin(t));
         let rate = spectral_kappa(&mut pes, &x_ts, e_ts, pre_codata_kelvin(t))?;
-        let nq = rate.nq;
+        // SI_FLUCTUATION_NQ overrides the grid of the orbit solve, to test
+        // the convergence of the factor in the imaginary-time step.
+        let nq = std::env::var("SI_FLUCTUATION_NQ")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(rate.nq);
         println!(
             "cbe.orbit T={t} ln_kappa={:.6} cosines={} nq={nq}",
             rate.log_kappa, rate.instanton.k_count
