@@ -224,6 +224,31 @@ fn family_line(name: &str, family: &DunhamFamily) {
     }
 }
 
+/// `ln κ` of the barrier the family inverts to, one line per period.
+fn inversion_lines(name: &str, family: &DunhamFamily, reaction: Option<f64>, betas: &[(f64, f64)]) {
+    let barrier = match family.inverted_barrier(reaction) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("{name}.inv-error {e:?}");
+            return;
+        }
+    };
+    let (jl, jr) = barrier.join_heights();
+    println!(
+        "{name}.inv-barrier v_top={:.8e} v_left={:.8e} v_right={:.8e} depth={:.6e} asymmetry={:.4} join_left={:.3e} join_right={:.3e}",
+        barrier.v_top, barrier.v_left, barrier.v_right, barrier.depth, barrier.asymmetry, jl, jr
+    );
+    for &(label, beta) in betas {
+        match barrier.ln_kappa(beta) {
+            Ok(r) => println!(
+                "{name}.inv x={label:.4} beta={beta:.10e} ln_kappa={:.8} bar={:.1e}",
+                r.ln_kappa, r.bar
+            ),
+            Err(e) => println!("{name}.inv-error x={label:.4} {e:?}"),
+        }
+    }
+}
+
 fn factor_line(name: &str, f: &DunhamFactor) {
     println!(
         "{name}.factor beta={:.10e} ln_g={} factor_bar={:.2e} flux_bar={:.2e} w2_top={:.6e} tail={:.2e}",
@@ -403,6 +428,8 @@ fn asym_eckart(
                 .with_energy_floor(-v_top);
             let name = format!("{label}.a{opacity}");
             family_line(&name, &family);
+            let inv_betas: Vec<(f64, f64)> = RHOS_BARRIER.iter().map(|&r| (r, r * beta_c)).collect();
+            inversion_lines(&name, &family, Some(asym_ratio), &inv_betas);
 
             // Cross-check analytical exact_asymmetric_eckart_ln_kappa vs Riccati scattering at rho = 1.2
             let b_chk = 1.2 * beta_c;
@@ -484,6 +511,8 @@ fn gaussian(
             .with_energy_floor(-1.0);
         let name = format!("gaussian.a{opacity}");
         family_line(&name, &family);
+        let inv_betas: Vec<(f64, f64)> = RHOS_BARRIER.iter().map(|&r| (r, r * beta_c)).collect();
+        inversion_lines(&name, &family, Some(0.0), &inv_betas);
         let pot_fn = |x: f64| (-x * x).exp();
         for rho in RHOS_BARRIER {
             let beta = rho * beta_c;
@@ -549,6 +578,8 @@ fn broad_sech(
             .with_energy_floor(-1.0);
         let name = format!("broad-sech.a{opacity}");
         family_line(&name, &family);
+        let inv_betas: Vec<(f64, f64)> = RHOS_BARRIER.iter().map(|&r| (r, r * beta_c)).collect();
+        inversion_lines(&name, &family, Some(0.0), &inv_betas);
         let pot_fn = |x: f64| {
             let ch = x.cosh();
             (1.0 + c * x * x) / (ch * ch)
@@ -616,6 +647,8 @@ fn lorentz2(
             .with_energy_floor(-1.0);
         let name = format!("lorentz2.a{opacity}");
         family_line(&name, &family);
+        let inv_betas: Vec<(f64, f64)> = RHOS_BARRIER.iter().map(|&r| (r, r * beta_c)).collect();
+        inversion_lines(&name, &family, Some(0.0), &inv_betas);
         let pot_fn = |x: f64| 1.0 / (1.0 + x * x).powi(2);
         for rho in RHOS_BARRIER {
             let beta = rho * beta_c;
@@ -1006,6 +1039,11 @@ fn cbe(
     let beta_low = 1.0 / (KB_DEFAULT * pre_codata_kelvin(200.0));
     let family = dunham_family(&mut pes, &system, 2.0 * beta_low, INTERVALS)?;
     family_line("cbe", &family);
+    let inv_betas: Vec<(f64, f64)> = temperatures
+        .iter()
+        .map(|&t| (t, 1.0 / (KB_DEFAULT * pre_codata_kelvin(t))))
+        .collect();
+    inversion_lines("cbe", &family, None, &inv_betas);
     for t in temperatures {
         let temperature = pre_codata_kelvin(t);
         let beta = 1.0 / (KB_DEFAULT * temperature);

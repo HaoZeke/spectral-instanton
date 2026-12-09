@@ -1,0 +1,576 @@
+//! The orbit family inverted into a one-dimensional barrier.
+//!
+//! The thermal factor of [`crate::goswami_factor`] truncates the WKB phase of
+//! the reaction coordinate at second order, `W₀(E) + W₂(E)`. The two functions
+//! it reads off the orbit family hold more than that truncation uses. With
+//! mass-weighted arc length `s` and `x₋(V) < x₊(V)` the two branches of a
+//! barrier `V(s)`, the period and the curvature integral of the orbit at
+//! energy `E` are Abel transforms of the branch slopes:
+//!
+//! ```text
+//! τ(E) = √2 ∫_E^V‡ [−w'(V)] / √(V − E) dV,     w(V) = x₊(V) − x₋(V)
+//! H(E) = √2 ∫_E^V‡   S'(V)  / √(V − E) dV,     S(V) = |V'(x₊)| + |V'(x₋)|
+//! ```
+//!
+//! Both invert in closed form,
+//!
+//! ```text
+//! w(V) =  (1 / √2 π) ∫_V^V‡ τ(E) / √(E − V) dE
+//! S(V) = −(1 / √2 π) ∫_V^V‡ H(E) / √(E − V) dE
+//! ```
+//!
+//! and the pair `(−w', S)` fixes the two slopes at every height, since
+//! `g₊ + g₋ = −w'` and `1/g₊ + 1/g₋ = S` for `g± = |dx±/dV|`. The family
+//! therefore determines, up to reflection, the one barrier whose zeroth- and
+//! second-order phases equal its own at every energy it reaches. The
+//! transmission through that barrier is then solved without a semiclassical
+//! truncation.
+//!
+//! The family reaches down to the higher of the two asymptotes and no
+//! further. Below it the lower side has no orbit, and its profile is a
+//! continuation: an exponential approach to the asymptote that matches the
+//! value, slope and curvature of the reconstructed branch at the join.
+
+use crate::acc1x::{converged_1d_scattering, ScatteringRate};
+use crate::error::SiError;
+use crate::golden::gauss_legendre;
+use crate::goswami_factor::DunhamFamily;
+use crate::spectral::PI;
+
+/// Points of the height grid, uniform in `t = √(V‡ − V)`.
+const HEIGHT_NODES: usize = 480;
+/// Order of the quadrature of each Abel integral.
+const ABEL_ORDER: usize = 64;
+/// Decay lengths of a tail kept inside the scattering box.
+const TAIL_DECAYS: f64 = 40.0;
+
+/// A cubic spline with not-a-knot ends.
+#[derive(Debug, Clone)]
+struct Spline {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    m: Vec<f64>,
+}
+
+impl Spline {
+    fn new(x: Vec<f64>, y: Vec<f64>) -> Result<Self, SiError> {
+        let n = x.len();
+        if n < 4 || y.len() != n {
+            return Err(SiError::value("a spline needs four or more nodes"));
+        }
+        if x.windows(2).any(|p| !(p[1] > p[0])) || y.iter().any(|v| !v.is_finite()) {
+            return Err(SiError::runtime(
+                "the spline abscissae are not strictly increasing",
+            ));
+        }
+        let h: Vec<f64> = x.windows(2).map(|p| p[1] - p[0]).collect();
+        let d: Vec<f64> = (0..n - 1).map(|i| (y[i + 1] - y[i]) / h[i]).collect();
+        // Banded system with two extra entries from the not-a-knot rows.
+        let mut a = vec![0.0; n * n];
+        let mut rhs = vec![0.0; n];
+        a[0] = h[1];
+        a[1] = -(h[0] + h[1]);
+        a[2] = h[0];
+        for i in 1..n - 1 {
+            a[i * n + i - 1] = h[i - 1];
+            a[i * n + i] = 2.0 * (h[i - 1] + h[i]);
+            a[i * n + i + 1] = h[i];
+            rhs[i] = 6.0 * (d[i] - d[i - 1]);
+        }
+        let r = n - 1;
+        a[r * n + n - 3] = h[n - 2];
+        a[r * n + n - 2] = -(h[n - 3] + h[n - 2]);
+        a[r * n + n - 1] = h[n - 3];
+        // Gaussian elimination with partial pivoting inside the band.
+        for col in 0..n {
+            let last = (col + 3).min(n);
+            let mut piv = col;
+            for row in col + 1..last {
+                if a[row * n + col].abs() > a[piv * n + col].abs() {
+                    piv = row;
+                }
+            }
+            if a[piv * n + col].abs() < 1.0e-300 {
+                return Err(SiError::runtime("the spline system is singular"));
+            }
+            if piv != col {
+                for k in 0..n {
+                    a.swap(col * n + k, piv * n + k);
+                }
+                rhs.swap(col, piv);
+            }
+            for row in col + 1..last {
+                let f = a[row * n + col] / a[col * n + col];
+                if f != 0.0 {
+                    for k in col..(col + 5).min(n) {
+                        a[row * n + k] -= f * a[col * n + k];
+                    }
+                    rhs[row] -= f * rhs[col];
+                }
+            }
+        }
+        let mut m = vec![0.0; n];
+        for row in (0..n).rev() {
+            let mut acc = rhs[row];
+            for k in row + 1..(row + 5).min(n) {
+                acc -= a[row * n + k] * m[k];
+            }
+            m[row] = acc / a[row * n + row];
+        }
+        Ok(Self { x, y, m })
+    }
+
+    fn interval(&self, x: f64) -> usize {
+        let n = self.x.len();
+        match self.x.partition_point(|&v| v <= x) {
+            0 => 0,
+            p if p >= n => n - 2,
+            p => p - 1,
+        }
+    }
+
+    /// Value, first and second derivative; the end cubic extends past the ends.
+    fn eval(&self, x: f64) -> (f64, f64, f64) {
+        let i = self.interval(x);
+        let h = self.x[i + 1] - self.x[i];
+        let a = self.x[i + 1] - x;
+        let b = x - self.x[i];
+        let (m0, m1) = (self.m[i], self.m[i + 1]);
+        let c0 = self.y[i] / h - m0 * h / 6.0;
+        let c1 = self.y[i + 1] / h - m1 * h / 6.0;
+        let value = m0 * a * a * a / (6.0 * h) + m1 * b * b * b / (6.0 * h) + c0 * a + c1 * b;
+        let first = -m0 * a * a / (2.0 * h) + m1 * b * b / (2.0 * h) - c0 + c1;
+        let second = (m0 * a + m1 * b) / h;
+        (value, first, second)
+    }
+}
+
+/// One side of the barrier: the reconstructed branch and its continuation.
+#[derive(Debug, Clone)]
+struct Side {
+    /// `t = √(V‡ − V)` against the distance from the top.
+    t_of_x: Spline,
+    x_end: f64,
+    v_end: f64,
+    /// Asymptote the tail approaches.
+    v_inf: f64,
+    /// `V − V∞ = a p + b p²`, `p = exp[−k (x − x_end)]`.
+    a: f64,
+    b: f64,
+    k: f64,
+}
+
+impl Side {
+    fn new(
+        t: &[f64],
+        x: &[f64],
+        v_top: f64,
+        asymptote: Option<f64>,
+        curved: bool,
+    ) -> Result<Self, SiError> {
+        let t_of_x = Spline::new(x.to_vec(), t.to_vec())?;
+        let x_end = *x.last().unwrap();
+        let (te, t1, t2) = t_of_x.eval(x_end);
+        let v_end = v_top - te * te;
+        let slope = -2.0 * te * t1;
+        let curv = -2.0 * (t1 * t1 + te * t2);
+        if !(slope < 0.0) {
+            return Err(SiError::runtime(
+                "the reconstructed branch does not descend at its last orbit",
+            ));
+        }
+        let (v_inf, a, b, k) = match asymptote {
+            Some(v_inf) if v_inf < v_end => {
+                let u0 = v_end - v_inf;
+                let disc = 9.0 * slope * slope - 8.0 * u0 * curv;
+                if curved && disc > 0.0 {
+                    // Value, slope and curvature matched by two exponentials.
+                    let k = (-3.0 * slope + disc.sqrt()) / (4.0 * u0);
+                    let b = -slope / k - u0;
+                    (v_inf, u0 - b, b, k)
+                } else {
+                    (v_inf, u0, 0.0, -slope / u0)
+                }
+            }
+            Some(_) => {
+                return Err(SiError::value(
+                    "an asymptote lies above the lowest orbit of the family",
+                ));
+            }
+            None => {
+                // No asymptote given: the single exponential through the
+                // value, slope and curvature of the branch fixes its own.
+                if !(curv > 0.0) {
+                    return Err(SiError::runtime(
+                        "the family ends above the inflection of the barrier; give the asymptotes",
+                    ));
+                }
+                let k = -curv / slope;
+                let u0 = -slope / k;
+                (v_end - u0, u0, 0.0, k)
+            }
+        };
+        if !(k > 0.0 && k.is_finite()) {
+            return Err(SiError::runtime("the barrier tail does not decay"));
+        }
+        Ok(Self {
+            t_of_x,
+            x_end,
+            v_end,
+            v_inf,
+            a,
+            b,
+            k,
+        })
+    }
+
+    fn value(&self, x: f64, v_top: f64) -> f64 {
+        if x < self.x_end {
+            let t = self.t_of_x.eval(x).0;
+            v_top - t * t
+        } else {
+            let p = (-self.k * (x - self.x_end)).exp();
+            self.v_inf + self.a * p + self.b * p * p
+        }
+    }
+
+    fn reach(&self) -> f64 {
+        self.x_end + TAIL_DECAYS / self.k
+    }
+}
+
+/// The barrier an orbit family determines.
+#[derive(Debug, Clone)]
+pub struct InvertedBarrier {
+    /// Barrier top; the reactant asymptote is the zero of energy when the
+    /// asymptotes were given, and the top is zero otherwise.
+    pub v_top: f64,
+    /// Asymptotes on the reactant (`x < 0`) and product (`x > 0`) sides.
+    pub v_left: f64,
+    pub v_right: f64,
+    /// Largest relative split `|g₊ − g₋| / (g₊ + g₋)` on the height grid.
+    pub asymmetry: f64,
+    /// Lowest height the family reaches, below the top.
+    pub depth: f64,
+    left: Side,
+    right: Side,
+}
+
+impl InvertedBarrier {
+    /// Inverts orbits given as `(E − V‡, τ, H)`, the collapsed orbit at the
+    /// top included. `asymptotes` is `(barrier height above the reactant,
+    /// reaction energy)`; without it each tail fixes its own asymptote and
+    /// the shallower side at the last orbit is taken as the reactant side.
+    pub fn from_orbits(
+        orbits: &[(f64, f64, f64)],
+        asymptotes: Option<(f64, f64)>,
+    ) -> Result<Self, SiError> {
+        let mut nodes: Vec<(f64, f64, f64)> = orbits.to_vec();
+        nodes.sort_by(|p, q| p.0.total_cmp(&q.0));
+        nodes.dedup_by(|p, q| (p.0 - q.0).abs() < 1.0e-14);
+        if nodes.len() < 5 {
+            return Err(SiError::value("the inversion needs five or more orbits"));
+        }
+        let top = *nodes.last().unwrap();
+        if top.0.abs() > 1.0e-12 || !(top.1 > 0.0) {
+            return Err(SiError::value(
+                "the inversion needs the collapsed orbit at the barrier top",
+            ));
+        }
+        if nodes.iter().any(|n| !(n.1 > 0.0) || !n.2.is_finite()) {
+            return Err(SiError::value("an orbit has no period or curvature integral"));
+        }
+        let beta_c = top.1;
+        let energy: Vec<f64> = nodes.iter().map(|n| n.0).collect();
+        // (β_c/τ)² is linear in E on a sech² barrier and smooth elsewhere.
+        let ratio = Spline::new(
+            energy.clone(),
+            nodes.iter().map(|n| (beta_c / n.1).powi(2)).collect(),
+        )?;
+        let curvature = Spline::new(energy.clone(), nodes.iter().map(|n| n.2).collect())?;
+        let period = |e: f64| beta_c / ratio.eval(e).0.max(1.0e-12).sqrt();
+
+        let quad = gauss_legendre(ABEL_ORDER)?;
+        let depth = -energy[0];
+        let t_max = depth.sqrt();
+        let scale = 1.0 / (std::f64::consts::SQRT_2 * PI);
+        let mut t = Vec::with_capacity(HEIGHT_NODES + 1);
+        let mut width = Vec::with_capacity(HEIGHT_NODES + 1);
+        let mut slope_sum = Vec::with_capacity(HEIGHT_NODES + 1);
+        t.push(0.0);
+        width.push(0.0);
+        slope_sum.push(0.0);
+        for j in 1..=HEIGHT_NODES {
+            let tj = t_max * j as f64 / HEIGHT_NODES as f64;
+            let (mut wi, mut si) = (0.0, 0.0);
+            for (phi, wq) in quad.phi.iter().zip(&quad.weight) {
+                // E = V + (V‡ − V) u² removes the endpoint singularity.
+                let u = 0.5 * (phi + 1.0);
+                let e = -tj * tj * (1.0 - u * u);
+                wi += 0.5 * wq * period(e);
+                si += 0.5 * wq * curvature.eval(e).0;
+            }
+            t.push(tj);
+            width.push(scale * 2.0 * tj * wi);
+            slope_sum.push(-scale * 2.0 * tj * si);
+        }
+        let width_of_t = Spline::new(t.clone(), width)?;
+        // dx/dt of the shallow (a) and steep (b) side at each height.
+        let mut ga = vec![0.0; HEIGHT_NODES + 1];
+        let mut gb = vec![0.0; HEIGHT_NODES + 1];
+        let mut asymmetry: f64 = 0.0;
+        for j in 1..=HEIGHT_NODES {
+            let wt = width_of_t.eval(t[j]).1;
+            if !(wt > 0.0) || !(slope_sum[j] > 0.0) {
+                return Err(SiError::runtime(
+                    "the family does not invert to a single barrier",
+                ));
+            }
+            let disc = (wt * wt - 8.0 * t[j] * wt / slope_sum[j]).max(0.0);
+            let root = disc.sqrt();
+            ga[j] = 0.5 * (wt + root);
+            gb[j] = 0.5 * (wt - root);
+            asymmetry = asymmetry.max(root / wt);
+        }
+        ga[0] = ga[1];
+        gb[0] = gb[1];
+        let cumulative = |g: &[f64]| -> Vec<f64> {
+            let mut x = vec![0.0; g.len()];
+            for j in 1..g.len() {
+                x[j] = x[j - 1] + 0.5 * (g[j] + g[j - 1]) * (t[j] - t[j - 1]);
+            }
+            x
+        };
+        let xa = cumulative(&ga);
+        let xb = cumulative(&gb);
+
+        // The family ends at the higher asymptote, where that side flattens.
+        let (v_top, high, low) = match asymptotes {
+            Some((barrier, reaction)) => {
+                if !(barrier > 0.0) || !reaction.is_finite() {
+                    return Err(SiError::value("the barrier height must be positive"));
+                }
+                (barrier, Some(reaction.max(0.0)), Some(reaction.min(0.0)))
+            }
+            None => (0.0, None, None),
+        };
+        let side_a = Side::new(&t, &xa, v_top, high, false)?;
+        let side_b = Side::new(&t, &xb, v_top, low, true)?;
+        let reactant_is_high = asymptotes.map_or(true, |(_, reaction)| reaction <= 0.0);
+        let (left, right) = if reactant_is_high {
+            (side_a, side_b)
+        } else {
+            (side_b, side_a)
+        };
+        Ok(Self {
+            v_top,
+            v_left: left.v_inf,
+            v_right: right.v_inf,
+            asymmetry,
+            depth,
+            left,
+            right,
+        })
+    }
+
+    /// The barrier at mass-weighted position `x`, the top at `x = 0`.
+    pub fn potential(&self, x: f64) -> f64 {
+        if x < 0.0 {
+            self.left.value(-x, self.v_top)
+        } else {
+            self.right.value(x, self.v_top)
+        }
+    }
+
+    /// `ln κ` of the barrier at `beta` from converged scattering.
+    pub fn ln_kappa(&self, beta: f64) -> Result<ScatteringRate, SiError> {
+        if !(beta > 0.0 && beta.is_finite()) {
+            return Err(SiError::value("the inversion needs a finite positive β"));
+        }
+        let xmax = self.left.reach().max(self.right.reach()) / 0.8;
+        let pot = |x: f64| self.potential(x);
+        converged_1d_scattering(&pot, 1.0, beta, self.v_left, self.v_right, self.v_top, xmax)
+    }
+
+    /// Heights of the two ends of the reconstruction above their asymptotes.
+    pub fn join_heights(&self) -> (f64, f64) {
+        (
+            self.left.v_end - self.left.v_inf,
+            self.right.v_end - self.right.v_inf,
+        )
+    }
+}
+
+impl DunhamFamily {
+    /// The barrier this family determines. `reaction_energy` is the product
+    /// asymptote above the reactant one; with it the energy floor of the
+    /// family is read as the higher asymptote. Without it the tails fix
+    /// their own asymptotes.
+    pub fn inverted_barrier(
+        &self,
+        reaction_energy: Option<f64>,
+    ) -> Result<InvertedBarrier, SiError> {
+        let orbits: Vec<(f64, f64, f64)> = self
+            .samples
+            .iter()
+            .map(|s| (s.energy, s.beta, s.h))
+            .collect();
+        let asymptotes = match (reaction_energy, self.energy_floor) {
+            (Some(reaction), Some(floor)) => {
+                // `floor` is the higher asymptote below the top.
+                Some((-floor + reaction.max(0.0), reaction))
+            }
+            (Some(_), None) => {
+                return Err(SiError::value(
+                    "a reaction energy needs the energy floor of the family",
+                ));
+            }
+            (None, _) => None,
+        };
+        InvertedBarrier::from_orbits(&orbits, asymptotes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Period and curvature integral of the orbit at `e` below the top of a
+    /// unit-mass barrier, by Gauss-Chebyshev quadrature between the turning
+    /// points.
+    fn orbit(
+        v: &dyn Fn(f64) -> f64,
+        v2: &dyn Fn(f64) -> f64,
+        x_top: f64,
+        energy: f64,
+        span: f64,
+    ) -> (f64, f64) {
+        let root = |mut lo: f64, mut hi: f64| {
+            for _ in 0..200 {
+                let mid = 0.5 * (lo + hi);
+                if (v(mid) > energy) == (v(lo) > energy) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            0.5 * (lo + hi)
+        };
+        let xl = root(x_top, x_top - span);
+        let xr = root(x_top, x_top + span);
+        let (c, h) = (0.5 * (xl + xr), 0.5 * (xr - xl));
+        let n = 4000;
+        let (mut tau, mut hh) = (0.0, 0.0);
+        for i in 0..n {
+            let s = PI * (i as f64 + 0.5) / n as f64 - 0.5 * PI;
+            let x = c + h * s.sin();
+            let w = h * s.cos() * PI / n as f64 / (v(x) - energy).abs().max(1.0e-300).sqrt();
+            tau += w;
+            hh += w * v2(x);
+        }
+        let k = std::f64::consts::SQRT_2;
+        (k * tau, k * hh)
+    }
+
+    fn family(
+        v: &dyn Fn(f64) -> f64,
+        v2: &dyn Fn(f64) -> f64,
+        x_top: f64,
+        floor: f64,
+        span: f64,
+    ) -> Vec<(f64, f64, f64)> {
+        let v_top = v(x_top);
+        let omega = (-v2(x_top)).sqrt();
+        let beta_c = 2.0 * PI / omega;
+        let mut out = vec![(0.0, beta_c, v2(x_top) * beta_c)];
+        for j in 0..28 {
+            // Heights clustered at both ends of (floor, top).
+            let s = (j as f64 + 0.5) / 28.0;
+            let frac = 0.5 * (1.0 - (PI * s).cos());
+            let e = floor + (v_top - floor) * (0.002 + 0.996 * frac);
+            let (tau, h) = orbit(v, v2, x_top, e, span);
+            out.push((e - v_top, tau, h));
+        }
+        out
+    }
+
+    #[test]
+    fn a_symmetric_gaussian_family_inverts_to_its_barrier() {
+        // V = exp(−x²/2c), unit mass, opacity 2π/ω = 2π √c.
+        let c: f64 = 0.9;
+        let v = move |x: f64| (-x * x / (2.0 * c)).exp();
+        let v2 = move |x: f64| (x * x / (c * c) - 1.0 / c) * (-x * x / (2.0 * c)).exp();
+        let orbits = family(&v, &v2, 0.0, 0.0, 12.0);
+        let barrier = InvertedBarrier::from_orbits(&orbits, Some((1.0, 0.0))).unwrap();
+        for x in [-2.0_f64, -1.0, -0.3, 0.4, 1.3, 2.2] {
+            assert!(
+                (barrier.potential(x) - v(x)).abs() < 2.0e-4,
+                "x = {x}: {} against {}",
+                barrier.potential(x),
+                v(x)
+            );
+        }
+        let beta_c = 2.0 * PI * c.sqrt();
+        for rho in [0.8, 1.0, 1.5, 3.0] {
+            let beta = rho * beta_c;
+            let got = barrier.ln_kappa(beta).unwrap().ln_kappa;
+            let want = converged_1d_scattering(&v, 1.0, beta, 0.0, 0.0, 1.0, 12.0)
+                .unwrap()
+                .ln_kappa;
+            assert!(
+                (got - want).abs() < 2.0e-3,
+                "rho = {rho}: {got} against {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_exoergic_family_inverts_to_both_sides_above_threshold() {
+        // A Gaussian bump on a smooth step; the product asymptote is −d.
+        let d: f64 = 0.4;
+        let c: f64 = 0.9;
+        let step = move |x: f64| 0.5 * (1.0 + (x / 1.3).tanh());
+        let v = move |x: f64| (-x * x / (2.0 * c)).exp() * (1.0 + d * step(x)) - d * step(x);
+        let h = 1.0e-4;
+        let v2 = move |x: f64| (v(x + h) - 2.0 * v(x) + v(x - h)) / (h * h);
+        // Top by bisection on the slope.
+        let (mut lo, mut hi) = (-1.0_f64, 1.0_f64);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if v(mid + 1.0e-6) - v(mid - 1.0e-6) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let x_top = 0.5 * (lo + hi);
+        let v_top = v(x_top);
+        let orbits = family(&v, &v2, x_top, 0.0, 14.0);
+        let barrier = InvertedBarrier::from_orbits(&orbits, Some((v_top, -d))).unwrap();
+        assert!(barrier.asymmetry > 0.05);
+        // Above the reactant asymptote both sides are determined.
+        for x in [-2.5_f64, -1.2, -0.4, 0.3, 0.8] {
+            let want = v(x_top + x);
+            if want > 0.02 {
+                assert!(
+                    (barrier.potential(x) - want).abs() < 5.0e-4,
+                    "x = {x}: {} against {want}",
+                    barrier.potential(x)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_spline_reproduces_a_cubic() {
+        let x: Vec<f64> = (0..9).map(|i| 0.3 * i as f64 + 0.01 * (i * i) as f64).collect();
+        let f = |x: f64| 1.0 - 2.0 * x + 0.5 * x * x * x;
+        let s = Spline::new(x.clone(), x.iter().map(|&v| f(v)).collect()).unwrap();
+        for q in [0.05, 0.7, 1.9, 2.9] {
+            let (v, d1, d2) = s.eval(q);
+            assert!((v - f(q)).abs() < 1.0e-10);
+            assert!((d1 - (-2.0 + 1.5 * q * q)).abs() < 1.0e-9);
+            assert!((d2 - 3.0 * q).abs() < 1.0e-8);
+        }
+    }
+}

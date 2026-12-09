@@ -112,6 +112,8 @@ pub use pinned_flux::{
     reactant_correction_1d_scattering, EckartAppendix, ExtrapolatedPinned, PinnedEckart,
 };
 mod golden;
+mod family_inversion;
+pub use family_inversion::InvertedBarrier;
 mod goswami_factor;
 pub use goswami_factor::{
     dunham_family, effective_w2_dynamic, DunhamFactor, DunhamFamily, OrbitSample,
