@@ -1159,27 +1159,38 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
     let total_dim = n_modes * dof;
     let k_range = block_range(n_modes, comm.size(), comm.rank());
     let mut h_flat = vec![0.0; total_dim * total_dim];
+    // w_m a_m H_m in row-major order, the first product of every assembly term.
+    let weighted_hessians: Vec<Vec<f64>> = (0..m_nodes)
+        .map(|m| {
+            let scale = weights[m] * jac_nodes[m];
+            hessians[m].iter().map(|&h| scale * h).collect()
+        })
+        .collect();
     if !k_range.is_empty() {
         let row_blocks: Vec<(usize, Vec<f64>)> = pool.install(|| {
             (k_range.start..k_range.end)
                 .into_par_iter()
                 .map(|k| {
                     let mut h_rows = vec![0.0; dof * total_dim];
+                    let mut vt_block = vec![0.0; dof * dof];
                     for l in k..n_modes {
                         let kt_val = k_tilde_1d[(k, l)];
+                        // Node-outer accumulation over contiguous d × d blocks. Each
+                        // entry keeps the factor order and the node order of the
+                        // scalar sum, so the result is unchanged bit for bit.
+                        vt_block.fill(0.0);
+                        for m in 0..m_nodes {
+                            let pk = phi_tilde[(k, m)];
+                            let pl = phi_tilde[(l, m)];
+                            for (acc, &wh) in vt_block.iter_mut().zip(&weighted_hessians[m]) {
+                                *acc += wh * pk * pl;
+                            }
+                        }
                         for alpha in 0..dof {
                             for beta in 0..dof {
-                                let mut vt_sum = 0.0;
-                                for m in 0..m_nodes {
-                                    vt_sum += weights[m]
-                                        * jac_nodes[m]
-                                        * hessians[m][(alpha, beta)]
-                                        * phi_tilde[(k, m)]
-                                        * phi_tilde[(l, m)];
-                                }
                                 let kt_kinetic = if alpha == beta { kt_val } else { 0.0 };
                                 let col = l * dof + beta;
-                                let hv = kt_kinetic + vt_sum;
+                                let hv = kt_kinetic + vt_block[alpha * dof + beta];
                                 h_rows[alpha * total_dim + col] = if hv == 0.0 { 0.0 } else { hv };
                             }
                         }
