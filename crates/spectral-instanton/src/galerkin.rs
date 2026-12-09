@@ -1932,8 +1932,6 @@ pub(crate) fn solve_bordered_indexed<P: Pes>(
     Ok((x, negatives))
 }
 
-/// Galerkin Jacobian from one directional product per cartesian direction,
-/// bordered with the rigid generators and factored once.
 /// `Σ_t w_t cos(kθ_t) cos(lθ_t) C_t[a, b]` for every `k, l < k_count`, as a
 /// row-major matrix of side `k_count * d`.
 ///
@@ -1979,6 +1977,8 @@ fn cosine_pair_block(
     block
 }
 
+/// Galerkin Jacobian from one directional product per cartesian direction,
+/// bordered with the rigid generators and factored once.
 fn bordered_matrix<P: Pes>(
     coeff: &[f64],
     m: usize,
@@ -2488,6 +2488,10 @@ pub fn quadrature_self_check(beta: f64, m: usize) -> Result<f64, SiError> {
 
 #[cfg(test)]
 mod matvec_tests {
+    use super::*;
+    use crate::counter::CallCounter;
+    use crate::newton::NewtonHistory;
+    use crate::pes::{Pes, PesDeriv};
 
     #[test]
     fn the_cosine_pair_block_matches_the_double_sum() {
@@ -2505,7 +2509,7 @@ mod matvec_tests {
                 (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
             })
             .collect();
-        let block = super::cosine_pair_block(&theta, &weights, &columns, d, k_count);
+        let block = cosine_pair_block(&theta, &weights, &columns, d, k_count);
         let n = k_count * d;
         let mut worst = 0.0_f64;
         for k in 0..k_count {
@@ -2526,11 +2530,6 @@ mod matvec_tests {
         }
         assert!(worst < 1.0e-13, "largest difference {worst:e}");
     }
-
-    use super::*;
-    use crate::counter::CallCounter;
-    use crate::newton::NewtonHistory;
-    use crate::pes::{Pes, PesDeriv};
 
     /// A quartic well that can withhold its gradient or its Hessian.
     struct Withholding {
