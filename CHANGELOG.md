@@ -4,6 +4,14 @@ The notes are built from `newsfragments/` with towncrier.
 
 <!-- towncrier release notes start -->
 
+## spectral-instanton 0.4.5 (2026-12-08)
+
+### Features
+
+- Add `chirped_hill`: chirp schedules for the half orbit (uniform, centred and barrier sinh, and the deformed-cosine sinh sweep), the chirped cosine Hill fluctuation operator with its Euler-Lagrange residual and a Lobatto aliasing check, a desingularized turning-point quadrature, deep-tunnelling endpoint tails, and the fixed-energy Goswami factor with its action-period consistency check.
+- MPFR intervals enclose a CoupledWell Chebyshev Hessian-vector sample, and a Bernstein remainder sizes the degree. A non-finite input or result is refused. The determinant certificate is not in this change.
+
+
 ## spectral-instanton 0.4.4 (2026-12-07)
 
 ### Added

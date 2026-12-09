@@ -1,6 +1,6 @@
 [tool.towncrier]
 name = "spectral-instanton"
-version = "0.2.0"
+version = "0.4.5"
 directory = "newsfragments"
 filename = "CHANGELOG.md"
 start_string = "<!-- towncrier release notes start -->\n"
