@@ -128,7 +128,7 @@ impl Fluctuations {
         n_remove: usize,
         transverse: bool,
     ) -> Result<Self, SiError> {
-    let d = masses.len();
+        let d = masses.len();
         if d == 0 || nq < 4 || nq % 2 != 0 || coeff.len() != k_count * d {
             return Err(SiError::value(
                 "the fluctuation draw needs coordinates, and an even grid of four or more nodes",
@@ -136,7 +136,9 @@ impl Fluctuations {
         }
         let n = nq * d;
         if n_remove >= n {
-            return Err(SiError::value("more zero modes than fluctuation coordinates"));
+            return Err(SiError::value(
+                "more zero modes than fluctuation coordinates",
+            ));
         }
         let dt = beta / nq as f64;
         let mut counter = CallCounter::default();
@@ -227,7 +229,11 @@ impl Fluctuations {
         drop(a);
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&p, &q| values[p].abs().total_cmp(&values[q].abs()));
-        let removed_max = if n_remove > 0 { values[order[n_remove - 1]].abs() } else { 0.0 };
+        let removed_max = if n_remove > 0 {
+            values[order[n_remove - 1]].abs()
+        } else {
+            0.0
+        };
         let rest = &order[n_remove..];
         let kept_min = values[rest[0]].abs();
         let negative = rest.iter().filter(|&&i| values[i] < 0.0).count();
@@ -319,7 +325,9 @@ pub fn anharmonic_fluctuation_factor<P: Pes>(
     seed: u64,
 ) -> Result<AnharmonicFactor, SiError> {
     if pairs < 2 {
-        return Err(SiError::value("the fluctuation draw needs two or more pairs"));
+        return Err(SiError::value(
+            "the fluctuation draw needs two or more pairs",
+        ));
     }
     let mut fl = Fluctuations::new(pes, coeff, k_count, beta, masses, nq, n_remove, false)?;
     let n = fl.nq * fl.d;
@@ -425,7 +433,9 @@ pub fn annealed_fluctuation_factor<P: Pes>(
 ) -> Result<AnnealedFactor, SiError> {
     const ESS_TARGET: f64 = 0.8;
     if population < 8 || moves == 0 {
-        return Err(SiError::value("the annealed draw needs eight or more members and a move"));
+        return Err(SiError::value(
+            "the annealed draw needs eight or more members and a move",
+        ));
     }
     let mut fl = Fluctuations::new(pes, coeff, k_count, beta, masses, nq, n_remove, transverse)?;
     let n = fl.nq * fl.d;
@@ -445,11 +455,19 @@ pub fn annealed_fluctuation_factor<P: Pes>(
         let lo = ds.iter().cloned().fold(f64::INFINITY, f64::min);
         let (mut s1, mut s2) = (0.0, 0.0);
         for &v in ds {
-            let wgt = if v.is_finite() { (-step * (v - lo)).exp() } else { 0.0 };
+            let wgt = if v.is_finite() {
+                (-step * (v - lo)).exp()
+            } else {
+                0.0
+            };
             s1 += wgt;
             s2 += wgt * wgt;
         }
-        if s2 > 0.0 { s1 * s1 / s2 } else { 0.0 }
+        if s2 > 0.0 {
+            s1 * s1 / s2
+        } else {
+            0.0
+        }
     };
     let mut lambda = 0.0;
     let mut ln_factor = 0.0;
@@ -464,7 +482,11 @@ pub fn annealed_fluctuation_factor<P: Pes>(
             let (mut lo, mut hi) = (0.0, step);
             for _ in 0..50 {
                 let mid = 0.5 * (lo + hi);
-                if ess_of(&ds, mid) < target { hi = mid } else { lo = mid }
+                if ess_of(&ds, mid) < target {
+                    hi = mid
+                } else {
+                    lo = mid
+                }
             }
             step = lo.max(1.0e-6);
         }
@@ -511,7 +533,15 @@ pub fn annealed_fluctuation_factor<P: Pes>(
             }
             // Keep the acceptance near one in four.
             let rate = hit as f64 / tried as f64;
-            rho = (rho * if rate > 0.3 { 1.3 } else if rate < 0.15 { 0.7 } else { 1.0 }).clamp(1.0e-3, 1.0);
+            rho = (rho
+                * if rate > 0.3 {
+                    1.3
+                } else if rate < 0.15 {
+                    0.7
+                } else {
+                    1.0
+                })
+            .clamp(1.0e-3, 1.0);
         }
         accepted += hit;
         proposed += tried;
@@ -602,7 +632,9 @@ mod tests {
     impl EckartMorse {
         fn energy(&self, x: f64, y: f64) -> f64 {
             let chi = match self.sigma {
-                Some(s) => self.chi_inf + (self.chi_0 - self.chi_inf) * (-x * x / (2.0 * s * s)).exp(),
+                Some(s) => {
+                    self.chi_inf + (self.chi_0 - self.chi_inf) * (-x * x / (2.0 * s * s)).exp()
+                }
                 None => self.chi_inf,
             };
             let z = (-(2.0 * self.m * self.omega * chi).sqrt() * y).exp();
@@ -619,10 +651,19 @@ mod tests {
 
     impl Pes for EckartMorse {
         fn evaluate(&mut self, xs: &[f64], n_geom: usize, _n_dof: usize, deriv: u8) -> PesDeriv {
-            let energy = (0..n_geom).map(|g| self.energy(xs[2 * g], xs[2 * g + 1])).collect();
-            let gradient = (deriv >= 1)
-                .then(|| (0..n_geom).flat_map(|g| self.grad(xs[2 * g], xs[2 * g + 1])).collect());
-            PesDeriv { energy, gradient, hessian: None }
+            let energy = (0..n_geom)
+                .map(|g| self.energy(xs[2 * g], xs[2 * g + 1]))
+                .collect();
+            let gradient = (deriv >= 1).then(|| {
+                (0..n_geom)
+                    .flat_map(|g| self.grad(xs[2 * g], xs[2 * g + 1]))
+                    .collect()
+            });
+            PesDeriv {
+                energy,
+                gradient,
+                hessian: None,
+            }
         }
         fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
             let h = 1.0e-3;
@@ -677,13 +718,24 @@ mod tests {
                 sigma,
             };
             let masses = [paper.mass, paper.mass];
-            let plain =
-                anharmonic_fluctuation_factor(&mut pes, &coeff, k_count, beta, &masses, 128, 1, 4000, 5)
-                    .unwrap();
+            let plain = anharmonic_fluctuation_factor(
+                &mut pes, &coeff, k_count, beta, &masses, 128, 1, 4000, 5,
+            )
+            .unwrap();
             let runs: Vec<f64> = (0..3)
                 .map(|r| {
                     annealed_fluctuation_factor(
-                        &mut pes, &coeff, k_count, beta, &masses, 128, if transverse { 0 } else { 1 }, 1024, 6, transverse, 100 + r,
+                        &mut pes,
+                        &coeff,
+                        k_count,
+                        beta,
+                        &masses,
+                        128,
+                        if transverse { 0 } else { 1 },
+                        1024,
+                        6,
+                        transverse,
+                        100 + r,
                     )
                     .unwrap()
                     .ln_factor
@@ -717,16 +769,36 @@ mod tests {
     fn the_factor_matches_a_quartic_oscillator() {
         let (a, b, c, beta) = (1.0, 2.25, 0.05, 3.0);
         let mut pes = Quartic { a, b, c };
-        let out =
-            anharmonic_fluctuation_factor(&mut pes, &[0.0, 0.0], 1, beta, &[1.0, 1.0], 64, 0, 6000, 7)
-                .unwrap();
+        let out = anharmonic_fluctuation_factor(
+            &mut pes,
+            &[0.0, 0.0],
+            1,
+            beta,
+            &[1.0, 1.0],
+            64,
+            0,
+            6000,
+            7,
+        )
+        .unwrap();
         let harmonic = 1.0 / (2.0 * (0.5 * beta * a.sqrt()).sinh());
         let exact = (quartic_partition(a, c, beta) / harmonic).ln();
         assert_eq!(out.negative, 0);
         assert!(out.k_hat < 0.7, "k_hat {}", out.k_hat);
-        let annealed =
-            annealed_fluctuation_factor(&mut pes, &[0.0, 0.0], 1, beta, &[1.0, 1.0], 64, 0, 2000, 4, false, 11)
-                .unwrap();
+        let annealed = annealed_fluctuation_factor(
+            &mut pes,
+            &[0.0, 0.0],
+            1,
+            beta,
+            &[1.0, 1.0],
+            64,
+            0,
+            2000,
+            4,
+            false,
+            11,
+        )
+        .unwrap();
         assert!(
             (annealed.ln_factor - exact).abs() < 2.0e-2,
             "annealed ln f {} exact {}",

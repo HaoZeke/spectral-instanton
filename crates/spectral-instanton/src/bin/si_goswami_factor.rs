@@ -333,12 +333,16 @@ fn push_capnp_row(
         psis_ess: dyn_est.map_or(f64::NAN, |d| d.psis_ess),
         bridge_rrmse: dyn_est.map_or(f64::NAN, |d| d.bridge_rrmse),
         energy_map: dyn_est.map_or(f64::NAN, |d| d.mode.first().copied().unwrap_or(f64::NAN)),
-        energy_skewness: dyn_est.map_or(f64::NAN, |d| d.posterior_skewness.first().copied().unwrap_or(f64::NAN)),
+        energy_skewness: dyn_est.map_or(f64::NAN, |d| {
+            d.posterior_skewness.first().copied().unwrap_or(f64::NAN)
+        }),
         dynamic_tier: dyn_est.map_or_else(String::new, |d| d.tier.as_str().to_string()),
     });
 }
 
-fn eckart(#[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>) -> Result<(), SiError> {
+fn eckart(
+    #[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>,
+) -> Result<(), SiError> {
     let tc = 300.0;
     for opacity in [6.0, 12.0] {
         let barrier = Eckart::from_opacity(opacity, tc)?;
@@ -364,7 +368,9 @@ fn eckart(#[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>) -
             let f = family.factor(beta)?;
             factor_line(&name, &f);
             let inst = if rho > 1.0 {
-                cold_eckart_rate(&barrier, temperature).ok().map(|r| r.log_kappa)
+                cold_eckart_rate(&barrier, temperature)
+                    .ok()
+                    .map(|r| r.log_kappa)
             } else {
                 None
             };
@@ -438,7 +444,8 @@ fn asym_eckart(
                 .with_energy_floor(-v_top);
             let name = format!("{label}.a{opacity}");
             family_line(&name, &family);
-            let inv_betas: Vec<(f64, f64)> = RHOS_BARRIER.iter().map(|&r| (r, r * beta_c)).collect();
+            let inv_betas: Vec<(f64, f64)> =
+                RHOS_BARRIER.iter().map(|&r| (r, r * beta_c)).collect();
             inversion_lines(&name, &family, Some(asym_ratio), &inv_betas);
 
             // Cross-check analytical exact_asymmetric_eckart_ln_kappa vs Riccati scattering at rho = 1.2
@@ -460,7 +467,8 @@ fn asym_eckart(
                     .and_then(|b| b.with_low_side_profile(&path, 14.0 * root_mass)),
                 &inv_betas,
             );
-            let exact_scat = converged_1d_scattering(&pot_fn, mass, b_chk, 0.0, asym_ratio, v_top, 12.0)?;
+            let exact_scat =
+                converged_1d_scattering(&pot_fn, mass, b_chk, 0.0, asym_ratio, v_top, 12.0)?;
             println!(
                 "{name}.xcheck rho=1.2 analytic={exact_ana:.10} riccati={:.10} diff={:.2e} bar={:.2e}",
                 exact_scat.ln_kappa,
@@ -745,8 +753,10 @@ fn kie_dual_crossover(
         };
         let mut ph = bh.clone();
         let mut pd = bd.clone();
-        let fh = dunham_family(&mut ph, &sh, 10.0 * bc_h, INTERVALS)?.with_energy_floor(-bh.barrier);
-        let fd = dunham_family(&mut pd, &sd, 10.0 * bc_h, INTERVALS)?.with_energy_floor(-bd.barrier);
+        let fh =
+            dunham_family(&mut ph, &sh, 10.0 * bc_h, INTERVALS)?.with_energy_floor(-bh.barrier);
+        let fd =
+            dunham_family(&mut pd, &sd, 10.0 * bc_h, INTERVALS)?.with_energy_floor(-bd.barrier);
         for tr in KIE_T_RATIOS {
             let temp = tc_h * tr;
             let beta = 1.0 / (KB_DEFAULT * temp);
@@ -995,7 +1005,9 @@ fn proton(
         let beta = 1.0 / (KB_DEFAULT * pre_codata_kelvin(t));
         let rho = beta / family.beta_c;
         let base = if rho > 1.02 {
-            cold_ln_kappa(&mut pes, &system, beta).ok().map(|r| r.log_kappa)
+            cold_ln_kappa(&mut pes, &system, beta)
+                .ok()
+                .map(|r| r.log_kappa)
         } else {
             None
         };
@@ -1035,9 +1047,7 @@ fn proton(
     Ok(())
 }
 
-fn cbe(
-    #[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>,
-) -> Result<(), SiError> {
+fn cbe(#[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>) -> Result<(), SiError> {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut pes = CbePes::open_located()?;
     let bytes = std::fs::read(root.join("testdata/cbe_saddle_x.f64"))

@@ -119,9 +119,7 @@ pub use fluctuation_sampling::{
     anharmonic_fluctuation_factor, annealed_fluctuation_factor, AnharmonicFactor, AnnealedFactor,
 };
 mod goswami_factor;
-pub use goswami_factor::{
-    dunham_family, effective_w2_dynamic, DunhamFactor, DunhamFamily, OrbitSample,
-};
+pub use goswami_factor::{dunham_family, effective_w2_dynamic, DunhamFactor, DunhamFamily, OrbitSample};
 pub use rgmin_laplace::laplace_quad::{DynamicTier, LaplaceQuadEstimate, LaplaceQuadOptions};
 pub use golden::{
     certified_many_atom_diabatic, golden_rule_rate, DiabaticPair, GoldenOptions, GoldenRuleRate,

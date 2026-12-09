@@ -804,16 +804,9 @@ impl<F: DifferentiableTaylorField> Pes for EnzymeTaylorPes<F> {
 
 type EnzymeEnergyFn = unsafe extern "C" fn(*const f64, c_int) -> f64;
 type EnzymeGradFn = unsafe extern "C" fn(*const f64, c_int, *mut f64) -> f64;
-type EnzymeHvpFn =
-    unsafe extern "C" fn(*const f64, *const f64, c_int, *mut f64, *mut f64) -> f64;
-type EnzymeTowerFn = unsafe extern "C" fn(
-    *const f64,
-    *const f64,
-    c_int,
-    *mut f64,
-    *mut f64,
-    *mut f64,
-) -> c_int;
+type EnzymeHvpFn = unsafe extern "C" fn(*const f64, *const f64, c_int, *mut f64, *mut f64) -> f64;
+type EnzymeTowerFn =
+    unsafe extern "C" fn(*const f64, *const f64, c_int, *mut f64, *mut f64, *mut f64) -> c_int;
 
 /// Runtime-loaded C-ABI surface backed by LLVM Enzyme (`__enzyme_autodiff`
 /// reverse-mode gradients and `__enzyme_fwddiff` forward-over-reverse HVPs).
@@ -846,9 +839,8 @@ impl EnzymeCAbiSurface {
             ))
         })?;
         let eval_energy: EnzymeEnergyFn = unsafe {
-            *lib.get(b"si_enzyme_energy\0").map_err(|e| {
-                SiError::runtime(format!("missing symbol si_enzyme_energy: {e}"))
-            })?
+            *lib.get(b"si_enzyme_energy\0")
+                .map_err(|e| SiError::runtime(format!("missing symbol si_enzyme_energy: {e}")))?
         };
         let eval_grad: EnzymeGradFn = unsafe {
             *lib.get(b"si_enzyme_grad\0")
@@ -926,7 +918,9 @@ impl Pes for EnzymeCAbiSurface {
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         let d = self.dof;
         if x.len() != d || v.len() != d {
-            return Err(SiError::value("EnzymeCAbiSurface::product: length mismatch"));
+            return Err(SiError::value(
+                "EnzymeCAbiSurface::product: length mismatch",
+            ));
         }
         let mut g_tmp = vec![0.0; d];
         let mut hvp = vec![0.0; d];
@@ -983,11 +977,7 @@ impl Pes for EnzymeCAbiSurface {
         } else {
             let value = self.product(x, v)?;
             let scale = value.iter().fold(0.0_f64, |acc, &val| acc.max(val.abs()));
-            Ok(DirectionalProduct::quadratic(
-                value,
-                (8 * d) as u64,
-                scale,
-            ))
+            Ok(DirectionalProduct::quadratic(value, (8 * d) as u64, scale))
         }
     }
 }
@@ -1086,8 +1076,7 @@ pub fn chirped_hill_matvec_ad<P: Pes + Clone + Send + Sync>(
             let p = phi[(n, m)];
             for alpha in 0..dof {
                 q_nodes[m * dof + alpha] += c_modes[n * dof + alpha] * p;
-                dq_cart_nodes[m * dof + alpha] +=
-                    delta_c[n * dof + alpha] * p * inv_sqrt_m[alpha];
+                dq_cart_nodes[m * dof + alpha] += delta_c[n * dof + alpha] * p * inv_sqrt_m[alpha];
             }
         }
     }
@@ -1415,30 +1404,31 @@ pub fn goswami_schedule_ad_sensitivities(
     delta2: f64,
     u: f64,
 ) -> GoswamiScheduleSensitivities {
-    let eval_with = |a: TaylorJet<2>, d1: TaylorJet<2>, d2: TaylorJet<2>| -> (TaylorJet<2>, TaylorJet<2>) {
-        let pi = std::f64::consts::PI;
-        let s1 = TaylorJet::<2>::constant((pi * u).sin());
-        let c1 = TaylorJet::<2>::constant((pi * u).cos());
-        let s2 = TaylorJet::<2>::constant((2.0 * pi * u).sin());
-        let c2 = TaylorJet::<2>::constant((2.0 * pi * u).cos());
-        let u_jet = TaylorJet::<2>::constant(u);
-        let one = TaylorJet::<2>::constant(1.0);
-        let inv_pi = TaylorJet::<2>::constant(1.0 / pi);
-        let inv_2pi = TaylorJet::<2>::constant(1.0 / (2.0 * pi));
-        let hp = TaylorJet::<2>::constant(half_period);
+    let eval_with =
+        |a: TaylorJet<2>, d1: TaylorJet<2>, d2: TaylorJet<2>| -> (TaylorJet<2>, TaylorJet<2>) {
+            let pi = std::f64::consts::PI;
+            let s1 = TaylorJet::<2>::constant((pi * u).sin());
+            let c1 = TaylorJet::<2>::constant((pi * u).cos());
+            let s2 = TaylorJet::<2>::constant((2.0 * pi * u).sin());
+            let c2 = TaylorJet::<2>::constant((2.0 * pi * u).cos());
+            let u_jet = TaylorJet::<2>::constant(u);
+            let one = TaylorJet::<2>::constant(1.0);
+            let inv_pi = TaylorJet::<2>::constant(1.0 / pi);
+            let inv_2pi = TaylorJet::<2>::constant(1.0 / (2.0 * pi));
+            let hp = TaylorJet::<2>::constant(half_period);
 
-        let theta = u_jet - d1 * inv_pi * s1 - d2 * inv_2pi * s2;
-        let dtheta = one - d1 * c1 - d2 * c2;
-        if alpha.abs() < 1e-12 {
-            (hp * theta, hp * dtheta)
-        } else {
-            let (sh_ut, ch_ut) = (a * theta).sinh_cosh();
-            let sh_a = a.sinh();
-            let tau = hp * sh_ut / sh_a;
-            let jac = hp * a * ch_ut * dtheta / sh_a;
-            (tau, jac)
-        }
-    };
+            let theta = u_jet - d1 * inv_pi * s1 - d2 * inv_2pi * s2;
+            let dtheta = one - d1 * c1 - d2 * c2;
+            if alpha.abs() < 1e-12 {
+                (hp * theta, hp * dtheta)
+            } else {
+                let (sh_ut, ch_ut) = (a * theta).sinh_cosh();
+                let sh_a = a.sinh();
+                let tau = hp * sh_ut / sh_a;
+                let jac = hp * a * ch_ut * dtheta / sh_a;
+                (tau, jac)
+            }
+        };
 
     let c = TaylorJet::<2>::constant;
     let v = |x: f64| TaylorJet::<2>::var(x, 1.0);
@@ -1621,12 +1611,12 @@ fn assemble_unweighted_chirped_system<P: Pes>(
         }
         let ev = pes.evaluate(&x_m, 1, d, 2);
         let v_m = ev.energy[0];
-        let g_m = ev
-            .gradient
-            .ok_or_else(|| SiError::value("missing gradient in assemble_unweighted_chirped_system"))?;
-        let hess_m = ev
-            .hessian
-            .ok_or_else(|| SiError::value("missing hessian in assemble_unweighted_chirped_system"))?;
+        let g_m = ev.gradient.ok_or_else(|| {
+            SiError::value("missing gradient in assemble_unweighted_chirped_system")
+        })?;
+        let hess_m = ev.hessian.ok_or_else(|| {
+            SiError::value("missing hessian in assemble_unweighted_chirped_system")
+        })?;
 
         half_action += wm * (kin_m + jm * v_m);
 
@@ -1680,16 +1670,13 @@ pub fn solve_chirped_instanton_ad<P: Pes>(
     let mut c = c_seed.to_vec();
     let total_dim = c.len();
     for _iter in 0..max_iter {
-        let (_, residual, h_s, _, _) =
-            assemble_unweighted_chirped_system(config, &c, masses, pes)?;
-        let res_inf = residual
-            .iter()
-            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let (_, residual, h_s, _, _) = assemble_unweighted_chirped_system(config, &c, masses, pes)?;
+        let res_inf = residual.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
         if res_inf <= tol {
             return Ok(c);
         }
-        let (evals, evecs) = symmetric_eigh(h_s.view())
-            .map_err(|e: SaddleError| SiError::value(e.to_string()))?;
+        let (evals, evecs) =
+            symmetric_eigh(h_s.view()).map_err(|e: SaddleError| SiError::value(e.to_string()))?;
         let mut step = vec![0.0; total_dim];
         for r in 0..total_dim {
             let lam = evals[r];
@@ -1744,9 +1731,7 @@ pub fn chirped_instanton_implicit_mass_sensitivities<P: Pes>(
 
     let (half_action, residual, h_s, k_1d, g_1d) =
         assemble_unweighted_chirped_system(config, c_star, masses, pes)?;
-    let residual_inf_norm = residual
-        .iter()
-        .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let residual_inf_norm = residual.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
 
     // Assemble unweighted reference matrix H_{S,0} = diag(m) (x) K_{1D} + V''_ref (x) G_{1D}
     let mut h_s0 = Array2::<f64>::zeros((total_dim, total_dim));
@@ -1763,10 +1748,10 @@ pub fn chirped_instanton_implicit_mass_sensitivities<P: Pes>(
         }
     }
 
-    let (evals, evecs) = symmetric_eigh(h_s.view())
-        .map_err(|e: SaddleError| SiError::value(e.to_string()))?;
-    let (evals0, evecs0) = symmetric_eigh(h_s0.view())
-        .map_err(|e: SaddleError| SiError::value(e.to_string()))?;
+    let (evals, evecs) =
+        symmetric_eigh(h_s.view()).map_err(|e: SaddleError| SiError::value(e.to_string()))?;
+    let (evals0, evecs0) =
+        symmetric_eigh(h_s0.view()).map_err(|e: SaddleError| SiError::value(e.to_string()))?;
 
     let mut log_abs_det_ratio = 0.0;
     for r in 0..total_dim {
@@ -1851,7 +1836,8 @@ pub fn chirped_instanton_implicit_mass_sensitivities<P: Pes>(
         for r in 0..n_modes {
             for c in 0..n_modes {
                 let kval = k_1d[(r, c)];
-                tr_diff += kval * (h_s_inv[(r * d + a, c * d + a)] - h_s0_inv[(r * d + a, c * d + a)]);
+                tr_diff +=
+                    kval * (h_s_inv[(r * d + a, c * d + a)] - h_s0_inv[(r * d + a, c * d + a)]);
             }
         }
         d_log_det_ratio_d_mass_direct[a] = tr_diff;
@@ -2140,7 +2126,11 @@ mod tests {
         for n in 0..n_modes {
             for m in 0..m_nodes {
                 let u = m as f64 * h;
-                let wu = if m == 0 || m + 1 == m_nodes { 0.5 * h } else { h };
+                let wu = if m == 0 || m + 1 == m_nodes {
+                    0.5 * h
+                } else {
+                    h
+                };
                 let tau = sched.tau(u);
                 let q0 = -tau.tanh();
                 let phi = if n == 0 {
@@ -2205,16 +2195,9 @@ mod tests {
 
         // Verify two-loop anharmonic action jet J_2, J_3, J_4 along delta_c
         // matches <delta_c, A delta_c> to machine precision!
-        let a_delta_c = chirped_hill_matvec_ad(
-            &cfg,
-            &c_modes,
-            &delta_c,
-            &masses,
-            &mut ad_pes,
-            &comm,
-            &pool,
-        )
-        .unwrap();
+        let a_delta_c =
+            chirped_hill_matvec_ad(&cfg, &c_modes, &delta_c, &masses, &mut ad_pes, &comm, &pool)
+                .unwrap();
         let expected_j2: f64 = delta_c
             .iter()
             .zip(a_delta_c.iter())
@@ -2242,9 +2225,8 @@ mod tests {
         let g_minus = 2.0 * (q0_turn - h_fd) * ((q0_turn - h_fd).powi(2) - 1.0);
         fd_midpoint_hessians[0][(0, 0)] = (g_plus - g_minus) / (2.0 * h_fd);
         let fd_hill = chirped_cosine_hill(&cfg, &fd_midpoint_hessians, ref_h.view()).unwrap();
-        let fd_logdet_err = (fd_hill.log_abs_det_ratio_fredholm
-            - dense_hill.log_abs_det_ratio_fredholm)
-            .abs();
+        let fd_logdet_err =
+            (fd_hill.log_abs_det_ratio_fredholm - dense_hill.log_abs_det_ratio_fredholm).abs();
         assert!(
             fd_logdet_err > 1e-5,
             "single-node FD Hessian defect shifted log_det by {fd_logdet_err:e}"
@@ -2412,7 +2394,11 @@ mod tests {
         for n in 0..n_modes {
             for m in 0..m_nodes {
                 let u = m as f64 * h;
-                let wu = if m == 0 || m + 1 == m_nodes { 0.5 * h } else { h };
+                let wu = if m == 0 || m + 1 == m_nodes {
+                    0.5 * h
+                } else {
+                    h
+                };
                 let tau = sched.tau(u);
                 let sech = 1.0 / (0.5 * tau).cosh();
                 let x0 = 1.5 * sech * sech;
@@ -2431,7 +2417,8 @@ mod tests {
         }
 
         // Solve stationary chirped instanton R(c^*; m) = 0 to 1e-13
-        let c_star = solve_chirped_instanton_ad(&cfg, &c_seed, &masses, &mut ad_pes, 1e-13, 25).unwrap();
+        let c_star =
+            solve_chirped_instanton_ad(&cfg, &c_seed, &masses, &mut ad_pes, 1e-13, 25).unwrap();
         let sens = chirped_instanton_implicit_mass_sensitivities(
             &cfg,
             &c_star,
@@ -2450,8 +2437,11 @@ mod tests {
             m_plus[a] += eps;
             m_minus[a] -= eps;
 
-            let c_plus = solve_chirped_instanton_ad(&cfg, &c_star, &m_plus, &mut ad_pes, 1e-13, 20).unwrap();
-            let c_minus = solve_chirped_instanton_ad(&cfg, &c_star, &m_minus, &mut ad_pes, 1e-13, 20).unwrap();
+            let c_plus =
+                solve_chirped_instanton_ad(&cfg, &c_star, &m_plus, &mut ad_pes, 1e-13, 20).unwrap();
+            let c_minus =
+                solve_chirped_instanton_ad(&cfg, &c_star, &m_minus, &mut ad_pes, 1e-13, 20)
+                    .unwrap();
 
             let s_plus = chirped_instanton_implicit_mass_sensitivities(
                 &cfg,
@@ -2471,9 +2461,11 @@ mod tests {
             .unwrap();
 
             let fd_ds = (s_plus.half_action - s_minus.half_action) / (2.0 * eps);
-            let fd_d2s = (s_plus.d_half_action_d_mass[a] - s_minus.d_half_action_d_mass[a]) / (2.0 * eps);
+            let fd_d2s =
+                (s_plus.d_half_action_d_mass[a] - s_minus.d_half_action_d_mass[a]) / (2.0 * eps);
             let fd_dl = (s_plus.log_abs_det_ratio - s_minus.log_abs_det_ratio) / (2.0 * eps);
-            let fd_dkappa = (s_plus.ln_kappa_semiclassical - s_minus.ln_kappa_semiclassical) / (2.0 * eps);
+            let fd_dkappa =
+                (s_plus.ln_kappa_semiclassical - s_minus.ln_kappa_semiclassical) / (2.0 * eps);
 
             assert!(
                 (sens.d_half_action_d_mass[a] - fd_ds).abs() < 1e-10,

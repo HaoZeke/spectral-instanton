@@ -313,14 +313,8 @@ enum MpiBackend {
     Mpich {
         rank: usize,
         size: usize,
-        allreduce: unsafe extern "C" fn(
-            *const c_void,
-            *mut c_void,
-            c_int,
-            c_int,
-            c_int,
-            c_int,
-        ) -> c_int,
+        allreduce:
+            unsafe extern "C" fn(*const c_void, *mut c_void, c_int, c_int, c_int, c_int) -> c_int,
         barrier: unsafe extern "C" fn(c_int) -> c_int,
     },
 }
@@ -434,7 +428,8 @@ fn try_init_native_mpi() -> Option<&'static NativeMpiRuntime> {
                     let barrier: unsafe extern "C" fn(*mut c_void) -> c_int =
                         *lib.get(b"MPI_Barrier\0").ok()?;
                     let (mut rank, mut size) = (0 as c_int, 1 as c_int);
-                    if comm_rank(comm_world, &mut rank) == 0 && comm_size(comm_world, &mut size) == 0
+                    if comm_rank(comm_world, &mut rank) == 0
+                        && comm_size(comm_world, &mut size) == 0
                     {
                         return Some(NativeMpiRuntime {
                             _lib: lib,
@@ -841,16 +836,7 @@ pub fn lapack_symmetric_eigenvalues_only(matrix: ArrayView2<f64>) -> Result<Arra
     info = 0;
     unsafe {
         lapack::dsyevd(
-            b'N',
-            b'L',
-            n_i32,
-            &mut a,
-            n_i32,
-            &mut w,
-            &mut work,
-            lwork,
-            &mut iwork,
-            liwork,
+            b'N', b'L', n_i32, &mut a, n_i32, &mut w, &mut work, lwork, &mut iwork, liwork,
             &mut info,
         );
     }
@@ -1058,33 +1044,33 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
             }
         } else {
             let pes_ref: &P = &*pes;
-            let sub_evals: Result<Vec<(std::ops::Range<usize>, Vec<f64>, Vec<f64>, Vec<f64>)>, SiError> =
-                pool.install(|| {
-                    (0..n_thr)
-                        .into_par_iter()
-                        .map(|t| {
-                            let sub = block_range(local_m, n_thr, t);
-                            if sub.is_empty() {
-                                return Ok((0..0, Vec::new(), Vec::new(), Vec::new()));
-                            }
-                            let glob = (m_range.start + sub.start)..(m_range.start + sub.end);
-                            let q_slice = &q_nodes[glob.start * dof..glob.end * dof];
-                            let mut p_thr = pes_ref.clone();
-                            let eval = p_thr.try_evaluate(q_slice, glob.len(), dof, 2)?;
-                            let g_slice = eval.gradient.ok_or_else(|| {
-                                SiError::runtime(
-                                    "chirped_cosine_hill_hpc: surface returned no gradient",
-                                )
-                            })?;
-                            let h_slice = eval.hessian.ok_or_else(|| {
-                                SiError::runtime(
-                                    "chirped_cosine_hill_hpc: surface returned no Hessian",
-                                )
-                            })?;
-                            Ok((glob, eval.energy, g_slice, h_slice))
-                        })
-                        .collect()
-                });
+            let sub_evals: Result<
+                Vec<(std::ops::Range<usize>, Vec<f64>, Vec<f64>, Vec<f64>)>,
+                SiError,
+            > = pool.install(|| {
+                (0..n_thr)
+                    .into_par_iter()
+                    .map(|t| {
+                        let sub = block_range(local_m, n_thr, t);
+                        if sub.is_empty() {
+                            return Ok((0..0, Vec::new(), Vec::new(), Vec::new()));
+                        }
+                        let glob = (m_range.start + sub.start)..(m_range.start + sub.end);
+                        let q_slice = &q_nodes[glob.start * dof..glob.end * dof];
+                        let mut p_thr = pes_ref.clone();
+                        let eval = p_thr.try_evaluate(q_slice, glob.len(), dof, 2)?;
+                        let g_slice = eval.gradient.ok_or_else(|| {
+                            SiError::runtime(
+                                "chirped_cosine_hill_hpc: surface returned no gradient",
+                            )
+                        })?;
+                        let h_slice = eval.hessian.ok_or_else(|| {
+                            SiError::runtime("chirped_cosine_hill_hpc: surface returned no Hessian")
+                        })?;
+                        Ok((glob, eval.energy, g_slice, h_slice))
+                    })
+                    .collect()
+            });
             for (glob, e_sub, g_sub, h_sub) in sub_evals? {
                 if glob.is_empty() {
                     continue;
@@ -1127,8 +1113,8 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
         let base = m * dof * dof;
         for r in 0..dof {
             for c in 0..dof {
-                let sym = 0.5
-                    * (hessians_flat[base + r * dof + c] + hessians_flat[base + c * dof + r]);
+                let sym =
+                    0.5 * (hessians_flat[base + r * dof + c] + hessians_flat[base + c * dof + r]);
                 h_mat[(r, c)] = sym * inv_sqrt_m[r] * inv_sqrt_m[c];
             }
         }
@@ -1518,15 +1504,18 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
                 let mut row_cont = 0.0;
                 for n in m..m_nodes {
                     let wn_jn = weights[n] * jac_nodes[n];
-                    let pair_weight = if m == n { wm_jm * wn_jn } else { 2.0 * wm_jm * wn_jn };
+                    let pair_weight = if m == n {
+                        wm_jm * wn_jn
+                    } else {
+                        2.0 * wm_jm * wn_jn
+                    };
                     let mut mode_disc = 0.0;
                     let mut mode_cont = 0.0;
                     for alpha in 0..dof {
                         let g_da = g_disc[alpha][(m, n)];
                         let g_ca = g_cont[alpha][(m, n)];
                         for beta in 0..dof {
-                            let dw_prod =
-                                dw_proj[m][(alpha, beta)] * dw_proj[n][(beta, alpha)];
+                            let dw_prod = dw_proj[m][(alpha, beta)] * dw_proj[n][(beta, alpha)];
                             mode_disc += g_da * g_disc[beta][(m, n)] * dw_prod;
                             mode_cont += g_ca * g_cont[beta][(m, n)] * dw_prod;
                         }
@@ -2061,10 +2050,13 @@ mod tests {
             // Quartic double-well V(q) = 0.5 * (q^2 - 1)^2, omega_ref = 2.0 at q = +-1
             let _ = self.omega_ref;
             let energy: Vec<f64> = xs.iter().map(|&q| 0.5 * (q * q - 1.0).powi(2)).collect();
-            let gradient = (deriv >= 1)
-                .then(|| xs.iter().map(|&q| 2.0 * q * (q * q - 1.0)).collect::<Vec<f64>>());
-            let hessian = (deriv >= 2)
-                .then(|| xs.iter().map(|&q| 6.0 * q * q - 2.0).collect::<Vec<f64>>());
+            let gradient = (deriv >= 1).then(|| {
+                xs.iter()
+                    .map(|&q| 2.0 * q * (q * q - 1.0))
+                    .collect::<Vec<f64>>()
+            });
+            let hessian =
+                (deriv >= 2).then(|| xs.iter().map(|&q| 6.0 * q * q - 2.0).collect::<Vec<f64>>());
             assert_eq!(energy.len(), n_geom);
             PesDeriv {
                 energy,
@@ -2088,7 +2080,11 @@ mod tests {
         for (k, c) in c_modes.iter_mut().enumerate() {
             for m in 0..m_nodes {
                 let u = m as f64 * h;
-                let w = if m == 0 || m + 1 == m_nodes { 0.5 * h } else { h };
+                let w = if m == 0 || m + 1 == m_nodes {
+                    0.5 * h
+                } else {
+                    h
+                };
                 let phi = if k == 0 {
                     1.0
                 } else {
@@ -2125,7 +2121,10 @@ mod tests {
                 .abs();
             assert!(delta < 1.0e-11, "log determinant differs by {delta:e}");
         }
-        assert_eq!(ComputeBackend::parse("cpu-ldlt").unwrap(), ComputeBackend::CpuLdlt);
+        assert_eq!(
+            ComputeBackend::parse("cpu-ldlt").unwrap(),
+            ComputeBackend::CpuLdlt
+        );
     }
 
     #[test]
@@ -2161,7 +2160,11 @@ mod tests {
             let mut sum = 0.0;
             for m in 0..m_nodes {
                 let u = m as f64 * h;
-                let w = if m == 0 || m + 1 == m_nodes { 0.5 * h } else { h };
+                let w = if m == 0 || m + 1 == m_nodes {
+                    0.5 * h
+                } else {
+                    h
+                };
                 let q = -sched.tau(u).tanh();
                 let phi = if k == 0 {
                     1.0
@@ -2240,7 +2243,11 @@ mod tests {
                 let mut sum = 0.0;
                 for m in 0..m_nodes {
                     let u = m as f64 * h;
-                    let w = if m == 0 || m + 1 == m_nodes { 0.5 * h } else { h };
+                    let w = if m == 0 || m + 1 == m_nodes {
+                        0.5 * h
+                    } else {
+                        h
+                    };
                     let q = -sched.tau(u).tanh();
                     let phi = if k == 0 {
                         1.0

@@ -433,7 +433,9 @@ impl InvertedBarrier {
             ));
         }
         if nodes.iter().any(|n| !(n.1 > 0.0) || !n.2.is_finite()) {
-            return Err(SiError::value("an orbit has no period or curvature integral"));
+            return Err(SiError::value(
+                "an orbit has no period or curvature integral",
+            ));
         }
         let beta_c = top.1;
         let energy: Vec<f64> = nodes.iter().map(|n| n.0).collect();
@@ -494,7 +496,11 @@ impl InvertedBarrier {
         let asymmetry = mean_square.sqrt();
         let symmetric = asymmetry < SYMMETRY_THRESHOLD;
         for j in 1..=HEIGHT_NODES {
-            let root = if symmetric { 0.0 } else { wt[j] * split[j].sqrt() };
+            let root = if symmetric {
+                0.0
+            } else {
+                wt[j] * split[j].sqrt()
+            };
             ga[j] = 0.5 * (wt[j] + root);
             gb[j] = 0.5 * (wt[j] - root);
         }
@@ -802,9 +808,12 @@ mod tests {
     fn diag_rational_fit() {
         let path = std::env::var("SI_ORBIT_DUMP").unwrap();
         let text = std::fs::read_to_string(path).unwrap();
-        let mut families: std::collections::BTreeMap<String, Vec<(f64, f64, f64)>> = Default::default();
+        let mut families: std::collections::BTreeMap<String, Vec<(f64, f64, f64)>> =
+            Default::default();
         for line in text.lines() {
-            let Some((name, rest)) = line.split_once(".orbit ") else { continue };
+            let Some((name, rest)) = line.split_once(".orbit ") else {
+                continue;
+            };
             let get = |key: &str| -> f64 {
                 rest.split_whitespace()
                     .find_map(|kv| kv.strip_prefix(key))
@@ -812,7 +821,11 @@ mod tests {
                     .parse()
                     .unwrap()
             };
-            families.entry(name.to_string()).or_default().push((get("energy="), get("beta="), get("h=")));
+            families.entry(name.to_string()).or_default().push((
+                get("energy="),
+                get("beta="),
+                get("h="),
+            ));
         }
         for (name, mut nodes) in families {
             nodes.sort_by(|p, q| p.0.total_cmp(&q.0));
@@ -855,7 +868,9 @@ mod tests {
 
     #[test]
     fn the_spline_reproduces_a_cubic() {
-        let x: Vec<f64> = (0..9).map(|i| 0.3 * i as f64 + 0.01 * (i * i) as f64).collect();
+        let x: Vec<f64> = (0..9)
+            .map(|i| 0.3 * i as f64 + 0.01 * (i * i) as f64)
+            .collect();
         let f = |x: f64| 1.0 - 2.0 * x + 0.5 * x * x * x;
         let s = Spline::new(x.clone(), x.iter().map(|&v| f(v)).collect()).unwrap();
         for q in [0.05, 0.7, 1.9, 2.9] {
