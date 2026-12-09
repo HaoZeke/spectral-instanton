@@ -80,16 +80,11 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --locked --all-targets
 
-  book:
-    name: build the documentation book
+  docs:
+    name: build the Org-mode Sphinx documentation
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install mdBook
-        run: |
-          mkdir -p "$HOME/.local/bin"
-          curl -sSL https://github.com/rust-lang/mdBook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-unknown-linux-gnu.tar.gz \
-            | tar -xz -C "$HOME/.local/bin"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Build the book
-        run: mdbook build
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+      - name: Build the documentation
+        run: uv run --script docs/build.py --output target/site

@@ -1,8 +1,0 @@
-# spectral-instanton
-
-> Spectral-element ring-polymer instanton solver and semiclassical tunneling rate library in Rust (`spectral-instanton`, `generic-pes-rate`).
-
-## Docs
-
-- [GitHub Repository](https://github.com/lode-org/spectral-instanton)
-- [Full Reference](https://lode-org.github.io/spectral-instanton/llms-full.txt)

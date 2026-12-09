@@ -1,9 +1,0 @@
-[book]
-title = "spectral-instanton"
-authors = ["Rohit Goswami"]
-language = "en"
-src = "docs/src"
-
-[build]
-build-dir = "target/book"
-create-missing = false

@@ -107,10 +107,11 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
 
 - [Quickstart](crates/spectral-instanton/QUICKSTART.md): all examples,
   including the optional ones and what each needs.
-- [Documentation book](docs/src/SUMMARY.md): installation, configuration
-  and output reference, Python interface, the method on one page,
-  limitations, and environment variables. Build it with
-  `mdbook build` from the repository root.
+- [Documentation manual](docs/orgmode/index.org): installation, configuration
+  and output reference, Python interface, the method on one page, Goswami
+  factor, GPRidge curvature surrogate, limitations, and environment variables.
+  Build it with `uv run --script docs/build.py --output target/site` from the
+  repository root.
 - [Changelog](CHANGELOG.md).
 - [`crates/generic-pes-rate`](crates/generic-pes-rate/README.md): the
   bead-space companion crate.
@@ -133,7 +134,7 @@ built with `--features cbe-surface`, which needs `python3` and `gfortran`.
 One test (`tests/golden_rule.rs`) runs a reference script and needs
 `python3` with `mpmath`, `numpy` and `scipy`. A few tests compare results
 bit for bit against values recorded with one OpenBLAS build and can fail
-with another; see [limitations](docs/src/limitations.md).
+with another; see [limitations](docs/orgmode/limitations.org).
 
 ## Citing
 

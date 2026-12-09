@@ -3,3 +3,7 @@ Allow: /
 Content-Signal: search=yes, ai-input=yes, ai-train=yes
 
 Sitemap: https://lode-org.github.io/spectral-instanton/sitemap.xml
+
+# Machine-readable documentation indices:
+#   https://lode-org.github.io/spectral-instanton/llms.txt
+#   https://lode-org.github.io/spectral-instanton/llms-full.txt
