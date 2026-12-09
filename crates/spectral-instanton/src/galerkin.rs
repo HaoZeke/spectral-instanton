@@ -1838,22 +1838,7 @@ fn build_soft_scale<P: Pes>(
     let omega = 2.0 * PI / beta;
     let k_coarse = soft_cosine_count(k_count, omega, beta, masses, reactant)?;
     let n_c = k_coarse * d;
-    let mut block = vec![0.0; n_c * n_c];
-    for k in 0..k_coarse {
-        for l in 0..k_coarse {
-            for a in 0..d {
-                for b in 0..d {
-                    let mut sum = 0.0;
-                    for t in 0..nodes {
-                        let weight =
-                            weights[t] * (theta[t] * k as f64).cos() * (theta[t] * l as f64).cos();
-                        sum += weight * columns[(t * d + a) * d + b];
-                    }
-                    block[(k * d + a) * n_c + (l * d + b)] = sum;
-                }
-            }
-        }
-    }
+    let mut block = cosine_pair_block(&theta, &weights, &columns, d, k_coarse);
     for k in 1..k_coarse {
         let fac = (omega * k as f64).powi(2) * (beta / 2.0);
         for a in 0..d {
@@ -1949,6 +1934,51 @@ pub(crate) fn solve_bordered_indexed<P: Pes>(
 
 /// Galerkin Jacobian from one directional product per cartesian direction,
 /// bordered with the rigid generators and factored once.
+/// `Σ_t w_t cos(kθ_t) cos(lθ_t) C_t[a, b]` for every `k, l < k_count`, as a
+/// row-major matrix of side `k_count * d`.
+///
+/// `cos kθ cos lθ = ½[cos(k−l)θ + cos(k+l)θ]` holds at each node, so one
+/// cosine transform of the weighted samples at orders `0..2 k_count − 1`
+/// gives every entry. The work is `O(k_count · nodes · d²)` where the double
+/// loop over `k` and `l` is `O(k_count² · nodes · d²)`.
+fn cosine_pair_block(
+    theta: &[f64],
+    weights: &[f64],
+    columns: &[f64],
+    d: usize,
+    k_count: usize,
+) -> Vec<f64> {
+    let n = k_count * d;
+    let mut block = vec![0.0; n * n];
+    if k_count == 0 || d == 0 {
+        return block;
+    }
+    let cell = d * d;
+    let orders = 2 * k_count - 1;
+    let mut transform = vec![0.0; orders * cell];
+    for (order, out) in transform.chunks_exact_mut(cell).enumerate() {
+        for (t, samples) in columns.chunks_exact(cell).enumerate() {
+            let factor = weights[t] * (theta[t] * order as f64).cos();
+            for (acc, value) in out.iter_mut().zip(samples) {
+                *acc += factor * value;
+            }
+        }
+    }
+    for k in 0..k_count {
+        for l in 0..k_count {
+            let difference = &transform[k.abs_diff(l) * cell..][..cell];
+            let sum = &transform[(k + l) * cell..][..cell];
+            for a in 0..d {
+                let row = &mut block[(k * d + a) * n + l * d..][..d];
+                for b in 0..d {
+                    row[b] = 0.5 * (difference[a * d + b] + sum[a * d + b]);
+                }
+            }
+        }
+    }
+    block
+}
+
 fn bordered_matrix<P: Pes>(
     coeff: &[f64],
     m: usize,
@@ -1980,23 +2010,8 @@ fn bordered_matrix<P: Pes>(
             }
         }
     }
-    let mut jac = vec![0.0; n * n];
+    let mut jac = cosine_pair_block(&theta, &weights, &columns, d, k_count);
     let omega = 2.0 * PI / beta;
-    for k in 0..k_count {
-        for l in 0..k_count {
-            for a in 0..d {
-                for b in 0..d {
-                    let mut sum = 0.0;
-                    for t in 0..nodes {
-                        let weight =
-                            weights[t] * (theta[t] * k as f64).cos() * (theta[t] * l as f64).cos();
-                        sum += weight * columns[(t * d + a) * d + b];
-                    }
-                    jac[(k * d + a) * n + (l * d + b)] = sum;
-                }
-            }
-        }
-    }
     for k in 1..k_count {
         let fac = (omega * k as f64).powi(2) * (beta / 2.0);
         for a in 0..d {
@@ -2473,6 +2488,45 @@ pub fn quadrature_self_check(beta: f64, m: usize) -> Result<f64, SiError> {
 
 #[cfg(test)]
 mod matvec_tests {
+
+    #[test]
+    fn the_cosine_pair_block_matches_the_double_sum() {
+        let (d, k_count, nodes) = (3usize, 7usize, 15usize);
+        let theta: Vec<f64> = (0..nodes)
+            .map(|t| std::f64::consts::PI * t as f64 / (nodes - 1) as f64)
+            .collect();
+        let weights: Vec<f64> = (0..nodes).map(|t| 0.3 + 0.01 * t as f64).collect();
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let columns: Vec<f64> = (0..nodes * d * d)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+            })
+            .collect();
+        let block = super::cosine_pair_block(&theta, &weights, &columns, d, k_count);
+        let n = k_count * d;
+        let mut worst = 0.0_f64;
+        for k in 0..k_count {
+            for l in 0..k_count {
+                for a in 0..d {
+                    for b in 0..d {
+                        let mut sum = 0.0;
+                        for t in 0..nodes {
+                            sum += weights[t]
+                                * (theta[t] * k as f64).cos()
+                                * (theta[t] * l as f64).cos()
+                                * columns[(t * d + a) * d + b];
+                        }
+                        worst = worst.max((block[(k * d + a) * n + l * d + b] - sum).abs());
+                    }
+                }
+            }
+        }
+        assert!(worst < 1.0e-13, "largest difference {worst:e}");
+    }
+
     use super::*;
     use crate::counter::CallCounter;
     use crate::newton::NewtonHistory;
