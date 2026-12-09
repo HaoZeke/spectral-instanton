@@ -214,6 +214,14 @@ fn family_line(name: &str, family: &DunhamFamily) {
         family.hvps,
         spread
     );
+    // One line per orbit, so the period-energy relation can be inverted
+    // outside this binary.
+    for s in &family.samples {
+        println!(
+            "{name}.orbit node={} beta={:.12e} energy={:.12e} w0={:.12e} f={:.12e} h={:.12e}",
+            s.node, s.beta, s.energy, s.w0, s.f, s.h
+        );
+    }
 }
 
 fn factor_line(name: &str, f: &DunhamFactor) {
