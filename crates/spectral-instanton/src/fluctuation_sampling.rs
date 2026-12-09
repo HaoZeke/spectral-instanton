@@ -530,6 +530,124 @@ mod tests {
         values.iter().map(|e| (-beta * e).exp()).sum()
     }
 
+    /// Eckart barrier in `x` with a Morse mode in `y` whose anharmonicity
+    /// depends on `x`; derivatives by central differences of the energy.
+    struct EckartMorse {
+        v0: f64,
+        a: f64,
+        m: f64,
+        omega: f64,
+        chi_inf: f64,
+        chi_0: f64,
+        sigma: Option<f64>,
+    }
+
+    impl EckartMorse {
+        fn energy(&self, x: f64, y: f64) -> f64 {
+            let chi = match self.sigma {
+                Some(s) => self.chi_inf + (self.chi_0 - self.chi_inf) * (-x * x / (2.0 * s * s)).exp(),
+                None => self.chi_inf,
+            };
+            let z = (-(2.0 * self.m * self.omega * chi).sqrt() * y).exp();
+            self.v0 / (x / self.a).cosh().powi(2) + self.omega / (4.0 * chi) * (1.0 - z) * (1.0 - z)
+        }
+        fn grad(&self, x: f64, y: f64) -> [f64; 2] {
+            let h = 1.0e-4;
+            [
+                (self.energy(x + h, y) - self.energy(x - h, y)) / (2.0 * h),
+                (self.energy(x, y + h) - self.energy(x, y - h)) / (2.0 * h),
+            ]
+        }
+    }
+
+    impl Pes for EckartMorse {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, _n_dof: usize, deriv: u8) -> PesDeriv {
+            let energy = (0..n_geom).map(|g| self.energy(xs[2 * g], xs[2 * g + 1])).collect();
+            let gradient = (deriv >= 1)
+                .then(|| (0..n_geom).flat_map(|g| self.grad(xs[2 * g], xs[2 * g + 1])).collect());
+            PesDeriv { energy, gradient, hessian: None }
+        }
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let h = 1.0e-3;
+            Ok(x.chunks(2)
+                .zip(v.chunks(2))
+                .flat_map(|(p, q)| {
+                    let up = self.grad(p[0] + h * q[0], p[1] + h * q[1]);
+                    let dn = self.grad(p[0] - h * q[0], p[1] - h * q[1]);
+                    [(up[0] - dn[0]) / (2.0 * h), (up[1] - dn[1]) / (2.0 * h)]
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    #[ignore = "diagnostic: the sampled transverse factor beside the coupled-channel rate"]
+    fn diag_eckart_morse() {
+        use crate::acc1x::{converged_eckart_morse, eckart_morse_rate, paper_eckart};
+        let paper = paper_eckart();
+        let (beta, v0) = (paper.beta(), paper.barrier());
+        let nodes = 512;
+        let amplitude = (paper.reduced_beta * paper.reduced_beta - 1.0).sqrt();
+        let k_count = 32;
+        let mut coeff = vec![0.0; 2 * k_count];
+        for i in 0..nodes {
+            let phase = 2.0 * PI * i as f64 / nodes as f64;
+            let x = paper.width * (amplitude * phase.cos()).asinh();
+            for k in 0..k_count {
+                let weight = if k == 0 { 1.0 } else { 2.0 } / nodes as f64;
+                coeff[2 * k] += weight * x * (k as f64 * phase).cos();
+            }
+        }
+        let uncoupled = converged_eckart_morse(None).unwrap();
+        let sigma_list = [0.5, 1.0, 2.0];
+        let mut reference = None;
+        for sigma in [None, Some(sigma_list[0]), Some(sigma_list[1]), Some(sigma_list[2])] {
+            let mut pes = EckartMorse {
+                v0,
+                a: paper.width,
+                m: paper.mass,
+                omega: paper.omega,
+                chi_inf: paper.chi_inf,
+                chi_0: paper.chi_0,
+                sigma,
+            };
+            let masses = [paper.mass, paper.mass];
+            let plain =
+                anharmonic_fluctuation_factor(&mut pes, &coeff, k_count, beta, &masses, 128, 1, 4000, 5)
+                    .unwrap();
+            let runs: Vec<f64> = (0..3)
+                .map(|r| {
+                    annealed_fluctuation_factor(
+                        &mut pes, &coeff, k_count, beta, &masses, 128, 1, 1024, 6, 100 + r,
+                    )
+                    .unwrap()
+                    .ln_factor
+                })
+                .collect();
+            let mean = runs.iter().sum::<f64>() / 3.0;
+            println!(
+                "sigma={sigma:?} plain ln_f={:+.5} bar={:.5} k_hat={:.3} negative={} removed={:.2e} kept={:.2e} annealed={runs:+.5?} mean={mean:+.5}",
+                plain.ln_factor, plain.bar, plain.k_hat, plain.negative, plain.removed_max, plain.kept_min
+            );
+            match sigma {
+                None => reference = Some((plain.ln_factor, mean)),
+                Some(s) => {
+                    let exact = converged_eckart_morse(Some(s)).unwrap();
+                    let wick = eckart_morse_rate(s).map(|r| r.gamma1_transverse);
+                    let (p0, a0) = reference.unwrap();
+                    println!(
+                        "sigma={s} exact_shift={:+.5} (bars {:.1e} {:.1e}) sampled_plain={:+.5} sampled_annealed={:+.5} first_order={wick:?}",
+                        exact.ln_kappa - uncoupled.ln_kappa,
+                        exact.bar,
+                        uncoupled.bar,
+                        plain.ln_factor - p0,
+                        mean - a0
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_factor_matches_a_quartic_oscillator() {
         let (a, b, c, beta) = (1.0, 2.25, 0.05, 3.0);
