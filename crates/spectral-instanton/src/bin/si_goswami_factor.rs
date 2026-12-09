@@ -226,25 +226,35 @@ fn family_line(name: &str, family: &DunhamFamily) {
 
 /// `ln κ` of the barrier the family inverts to, one line per period.
 fn inversion_lines(name: &str, family: &DunhamFamily, reaction: Option<f64>, betas: &[(f64, f64)]) {
-    let barrier = match family.inverted_barrier(reaction) {
+    barrier_lines(name, "inv", family.inverted_barrier(reaction), betas);
+}
+
+/// The same for a barrier already built, under the line tag `tag`.
+fn barrier_lines(
+    name: &str,
+    tag: &str,
+    barrier: Result<spectral_instanton::InvertedBarrier, SiError>,
+    betas: &[(f64, f64)],
+) {
+    let barrier = match barrier {
         Ok(b) => b,
         Err(e) => {
-            println!("{name}.inv-error {e:?}");
+            println!("{name}.{tag}-error {e:?}");
             return;
         }
     };
     let (jl, jr) = barrier.join_heights();
     println!(
-        "{name}.inv-barrier v_top={:.8e} v_left={:.8e} v_right={:.8e} depth={:.6e} asymmetry={:.4} join_left={:.3e} join_right={:.3e} rational={:?}",
+        "{name}.{tag}-barrier v_top={:.8e} v_left={:.8e} v_right={:.8e} depth={:.6e} asymmetry={:.4} join_left={:.3e} join_right={:.3e} rational={:?}",
         barrier.v_top, barrier.v_left, barrier.v_right, barrier.depth, barrier.asymmetry, jl, jr, barrier.rational
     );
     for &(label, beta) in betas {
         match barrier.ln_kappa(beta) {
             Ok(r) => println!(
-                "{name}.inv x={label:.4} beta={beta:.10e} ln_kappa={:.8} bar={:.1e}",
+                "{name}.{tag} x={label:.4} beta={beta:.10e} ln_kappa={:.8} bar={:.1e}",
                 r.ln_kappa, r.bar
             ),
-            Err(e) => println!("{name}.inv-error x={label:.4} {e:?}"),
+            Err(e) => println!("{name}.{tag}-error x={label:.4} {e:?}"),
         }
     }
 }
@@ -438,6 +448,18 @@ fn asym_eckart(
                 let mut p = barrier.clone();
                 p.evaluate(&[x], 1, 1, 0).energy[0]
             };
+            // Below the reactant threshold the product side has no orbit;
+            // here it follows the barrier itself, as a downhill path would.
+            let root_mass = mass.sqrt();
+            let path = |s: f64| pot_fn(x_top + s / root_mass);
+            barrier_lines(
+                &name,
+                "inv-path",
+                family
+                    .inverted_barrier(Some(asym_ratio))
+                    .and_then(|b| b.with_low_side_profile(&path, 14.0 * root_mass)),
+                &inv_betas,
+            );
             let exact_scat = converged_1d_scattering(&pot_fn, mass, b_chk, 0.0, asym_ratio, v_top, 12.0)?;
             println!(
                 "{name}.xcheck rho=1.2 analytic={exact_ana:.10} riccati={:.10} diff={:.2e} bar={:.2e}",

@@ -44,6 +44,11 @@ const HEIGHT_NODES: usize = 480;
 const ABEL_ORDER: usize = 64;
 /// Decay lengths of a tail kept inside the scattering box.
 const TAIL_DECAYS: f64 = 40.0;
+/// Distance from the orbit energies, in units of their span, inside which a
+/// pole of the rational fit disqualifies it.
+const POLE_MARGIN: f64 = 0.02;
+/// Points tabulating a supplied profile of the lower side.
+const PROFILE_NODES: usize = 400;
 /// Root-mean-square relative split of the two side slopes below which a
 /// family is inverted as a symmetric barrier.
 const SYMMETRY_THRESHOLD: f64 = 0.03;
@@ -102,9 +107,17 @@ impl OrbitFunction {
     fn fit(x: &[f64], y: &[f64]) -> Result<Self, SiError> {
         let params = AaaParams::new(RATIONAL_TOL, x.len().saturating_sub(2).max(1));
         if let Ok(r) = aaa(x, y, params) {
+            // A pole at the end of the family is the function's own (the
+            // period diverges at an asymptote); one on the orbits is not.
+            let (lo, hi) = (x[0], x[x.len() - 1]);
+            let margin = POLE_MARGIN * (hi - lo);
             let clean = r
                 .poles_near_interval()
-                .map(|poles| poles.iter().all(|p| p.doublet))
+                .map(|poles| {
+                    poles.iter().all(|p| {
+                        p.doublet || p.im.abs() > margin || p.re < lo || p.re > hi + margin
+                    })
+                })
                 .unwrap_or(false);
             if clean && x.iter().all(|&v| r.eval(v).is_some_and(f64::is_finite)) {
                 return Ok(Self::Rational(r));
@@ -239,6 +252,9 @@ struct Side {
     a: f64,
     b: f64,
     k: f64,
+    /// A supplied profile past the join, against the distance from it, and
+    /// its extent; it replaces the exponential continuation.
+    profile: Option<(Spline, f64)>,
 }
 
 impl Side {
@@ -302,13 +318,53 @@ impl Side {
             a,
             b,
             k,
+            profile: None,
         })
+    }
+
+    /// Continues the side past its last orbit along `profile`, a descending
+    /// barrier profile against mass-weighted distance from the top, known
+    /// out to `extent`. The profile is entered at the height of the join.
+    fn follow(&mut self, profile: &dyn Fn(f64) -> f64, extent: f64) -> Result<(), SiError> {
+        if !(extent > 0.0) || !(profile(0.0) > self.v_end) || !(profile(extent) < self.v_end) {
+            return Err(SiError::value(
+                "the supplied profile does not cross the height of the last orbit",
+            ));
+        }
+        let (mut lo, mut hi) = (0.0, extent);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if profile(mid) > self.v_end {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let start = 0.5 * (lo + hi);
+        let length = extent - start;
+        let d: Vec<f64> = (0..=PROFILE_NODES)
+            .map(|i| length * i as f64 / PROFILE_NODES as f64)
+            .collect();
+        let v: Vec<f64> = d.iter().map(|&s| profile(start + s)).collect();
+        if v.iter().any(|x| !x.is_finite()) {
+            return Err(SiError::runtime("the supplied profile is not finite"));
+        }
+        self.v_inf = *v.last().unwrap();
+        self.profile = Some((Spline::new(d, v)?, length));
+        Ok(())
     }
 
     fn value(&self, x: f64, v_top: f64) -> f64 {
         if x < self.x_end {
             let t = self.t_of_x.eval(x).0;
             v_top - t * t
+        } else if let Some((spline, length)) = &self.profile {
+            let s = x - self.x_end;
+            if s < *length {
+                spline.eval(s).0
+            } else {
+                self.v_inf
+            }
         } else {
             let p = (-self.k * (x - self.x_end)).exp();
             self.v_inf + self.a * p + self.b * p * p
@@ -316,7 +372,10 @@ impl Side {
     }
 
     fn reach(&self) -> f64 {
-        self.x_end + TAIL_DECAYS / self.k
+        match &self.profile {
+            Some((_, length)) => self.x_end + length,
+            None => self.x_end + TAIL_DECAYS / self.k,
+        }
     }
 }
 
@@ -337,6 +396,7 @@ pub struct InvertedBarrier {
     /// Whether the period and the curvature integral were each continued
     /// by a rational fit; the cubic spline otherwise.
     pub rational: (bool, bool),
+    low_is_right: bool,
     left: Side,
     right: Side,
 }
@@ -465,6 +525,7 @@ impl InvertedBarrier {
             asymmetry,
             depth,
             rational: (ratio.is_rational(), curvature.is_rational()),
+            low_is_right: reactant_is_high,
             left,
             right,
         })
@@ -487,6 +548,26 @@ impl InvertedBarrier {
         let xmax = self.left.reach().max(self.right.reach()) / 0.8;
         let pot = |x: f64| self.potential(x);
         converged_1d_scattering(&pot, 1.0, beta, self.v_left, self.v_right, self.v_top, xmax)
+    }
+
+    /// The same barrier with its lower side continued, below the last orbit,
+    /// along `profile`: a descending profile of that side against
+    /// mass-weighted distance from the top, known out to `extent`. No orbit
+    /// exists on that side below the higher asymptote, and a path walked
+    /// downhill from the saddle supplies what the family cannot.
+    pub fn with_low_side_profile(
+        mut self,
+        profile: &dyn Fn(f64) -> f64,
+        extent: f64,
+    ) -> Result<Self, SiError> {
+        if self.low_is_right {
+            self.right.follow(profile, extent)?;
+            self.v_right = self.right.v_inf;
+        } else {
+            self.left.follow(profile, extent)?;
+            self.v_left = self.left.v_inf;
+        }
+        Ok(self)
     }
 
     /// Heights of the two ends of the reconstruction above their asymptotes.
@@ -664,6 +745,45 @@ mod tests {
                     barrier.potential(x)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_path_profile_below_threshold_recovers_the_exoergic_rate() {
+        let d: f64 = 0.4;
+        let c: f64 = 0.9;
+        let step = move |x: f64| 0.5 * (1.0 + (x / 1.3).tanh());
+        let v = move |x: f64| (-x * x / (2.0 * c)).exp() * (1.0 + d * step(x)) - d * step(x);
+        let h = 1.0e-4;
+        let v2 = move |x: f64| (v(x + h) - 2.0 * v(x) + v(x - h)) / (h * h);
+        let (mut lo, mut hi) = (-1.0_f64, 1.0_f64);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if v(mid + 1.0e-6) - v(mid - 1.0e-6) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let x_top = 0.5 * (lo + hi);
+        let v_top = v(x_top);
+        let orbits = family(&v, &v2, x_top, 0.0, 14.0);
+        let barrier = InvertedBarrier::from_orbits(&orbits, Some((v_top, -d)))
+            .unwrap()
+            .with_low_side_profile(&|s| v(x_top + s), 14.0)
+            .unwrap();
+        let beta_c = 2.0 * PI / (-v2(x_top)).sqrt();
+        let shifted = move |x: f64| v(x_top + x);
+        for rho in [1.0, 2.0, 3.0] {
+            let beta = rho * beta_c;
+            let got = barrier.ln_kappa(beta).unwrap().ln_kappa;
+            let want = converged_1d_scattering(&shifted, 1.0, beta, 0.0, -d, v_top, 14.0)
+                .unwrap()
+                .ln_kappa;
+            assert!(
+                (got - want).abs() < 3.0e-3,
+                "rho = {rho}: {got} against {want}"
+            );
         }
     }
 
