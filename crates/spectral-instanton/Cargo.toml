@@ -151,6 +151,10 @@ name = "si-goswami-factor"
 path = "src/bin/si_goswami_factor.rs"
 
 [[bin]]
+name = "si-fluctuation-factor"
+path = "src/bin/si_fluctuation_factor.rs"
+
+[[bin]]
 name = "si-uniform-crossover"
 path = "src/bin/si_uniform_crossover.rs"
 

@@ -113,7 +113,11 @@ pub use pinned_flux::{
 };
 mod golden;
 mod family_inversion;
+mod fluctuation_sampling;
 pub use family_inversion::{InvertedBarrier, OrbitDatum, OrbitFamily};
+pub use fluctuation_sampling::{
+    anharmonic_fluctuation_factor, annealed_fluctuation_factor, AnharmonicFactor, AnnealedFactor,
+};
 mod goswami_factor;
 pub use goswami_factor::{
     dunham_family, effective_w2_dynamic, DunhamFactor, DunhamFamily, OrbitSample,
