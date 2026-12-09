@@ -113,7 +113,7 @@ pub use pinned_flux::{
 };
 mod golden;
 mod family_inversion;
-pub use family_inversion::InvertedBarrier;
+pub use family_inversion::{InvertedBarrier, OrbitDatum, OrbitFamily};
 mod goswami_factor;
 pub use goswami_factor::{
     dunham_family, effective_w2_dynamic, DunhamFactor, DunhamFamily, OrbitSample,

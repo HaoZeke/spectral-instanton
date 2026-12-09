@@ -235,8 +235,8 @@ fn inversion_lines(name: &str, family: &DunhamFamily, reaction: Option<f64>, bet
     };
     let (jl, jr) = barrier.join_heights();
     println!(
-        "{name}.inv-barrier v_top={:.8e} v_left={:.8e} v_right={:.8e} depth={:.6e} asymmetry={:.4} join_left={:.3e} join_right={:.3e}",
-        barrier.v_top, barrier.v_left, barrier.v_right, barrier.depth, barrier.asymmetry, jl, jr
+        "{name}.inv-barrier v_top={:.8e} v_left={:.8e} v_right={:.8e} depth={:.6e} asymmetry={:.4} join_left={:.3e} join_right={:.3e} rational={:?}",
+        barrier.v_top, barrier.v_left, barrier.v_right, barrier.depth, barrier.asymmetry, jl, jr, barrier.rational
     );
     for &(label, beta) in betas {
         match barrier.ln_kappa(beta) {

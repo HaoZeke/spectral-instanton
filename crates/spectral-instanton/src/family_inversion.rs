@@ -33,9 +33,10 @@
 
 use crate::acc1x::{converged_1d_scattering, ScatteringRate};
 use crate::error::SiError;
-use crate::golden::gauss_legendre;
 use crate::goswami_factor::DunhamFamily;
 use crate::spectral::PI;
+use rgmin_laplace::aaa::{aaa, AaaParams, Barycentric};
+use rgmin_laplace::quadrature::gauss_legendre;
 
 /// Points of the height grid, uniform in `t = √(V‡ − V)`.
 const HEIGHT_NODES: usize = 480;
@@ -43,6 +44,86 @@ const HEIGHT_NODES: usize = 480;
 const ABEL_ORDER: usize = 64;
 /// Decay lengths of a tail kept inside the scattering box.
 const TAIL_DECAYS: f64 = 40.0;
+/// Root-mean-square relative split of the two side slopes below which a
+/// family is inverted as a symmetric barrier.
+const SYMMETRY_THRESHOLD: f64 = 0.03;
+/// Residual at which the rational fit of an orbit function stops growing,
+/// relative to its largest value. It sits above the energy spread of the
+/// solved orbits, so the fit does not chase their noise.
+const RATIONAL_TOL: f64 = 1.0e-9;
+
+/// One orbit of a family: the three numbers the inversion reads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrbitDatum {
+    /// `E − V‡`, zero for the collapsed orbit at the barrier top.
+    pub energy: f64,
+    /// Period `τ(E)`.
+    pub period: f64,
+    /// `∮ d²V/ds² dτ` in mass-weighted arc length.
+    pub curvature: f64,
+}
+
+/// A family of periodic orbits under a barrier, as the inversion sees it.
+pub trait OrbitFamily {
+    /// Every orbit, the collapsed one at the top included, in any order.
+    fn orbit_data(&self) -> Vec<OrbitDatum>;
+    /// The higher asymptote below the top, `V_high − V‡ < 0`, when known.
+    fn floor(&self) -> Option<f64> {
+        None
+    }
+}
+
+impl OrbitFamily for DunhamFamily {
+    fn orbit_data(&self) -> Vec<OrbitDatum> {
+        self.samples
+            .iter()
+            .map(|s| OrbitDatum {
+                energy: s.energy,
+                period: s.beta,
+                curvature: s.h,
+            })
+            .collect()
+    }
+    fn floor(&self) -> Option<f64> {
+        self.energy_floor
+    }
+}
+
+/// A function of the orbit energy known at the orbits: the AAA rational
+/// through them, or the cubic spline where the rational has a pole on the
+/// interval.
+#[derive(Debug, Clone)]
+enum OrbitFunction {
+    Rational(Barycentric),
+    Cubic(Spline),
+}
+
+impl OrbitFunction {
+    fn fit(x: &[f64], y: &[f64]) -> Result<Self, SiError> {
+        let params = AaaParams::new(RATIONAL_TOL, x.len().saturating_sub(2).max(1));
+        if let Ok(r) = aaa(x, y, params) {
+            let clean = r
+                .poles_near_interval()
+                .map(|poles| poles.iter().all(|p| p.doublet))
+                .unwrap_or(false);
+            if clean && x.iter().all(|&v| r.eval(v).is_some_and(f64::is_finite)) {
+                return Ok(Self::Rational(r));
+            }
+        }
+        Ok(Self::Cubic(Spline::new(x.to_vec(), y.to_vec())?))
+    }
+
+    fn eval(&self, x: f64) -> f64 {
+        match self {
+            Self::Rational(r) => r.eval(x).unwrap_or(f64::NAN),
+            Self::Cubic(s) => s.eval(x).0,
+        }
+    }
+
+    fn is_rational(&self) -> bool {
+        matches!(self, Self::Rational(_))
+    }
+}
 
 /// A cubic spline with not-a-knot ends.
 #[derive(Debug, Clone)]
@@ -248,10 +329,14 @@ pub struct InvertedBarrier {
     /// Asymptotes on the reactant (`x < 0`) and product (`x > 0`) sides.
     pub v_left: f64,
     pub v_right: f64,
-    /// Largest relative split `|g₊ − g₋| / (g₊ + g₋)` on the height grid.
+    /// Root-mean-square relative split `|g₊ − g₋| / (g₊ + g₋)` over the
+    /// height grid.
     pub asymmetry: f64,
     /// Lowest height the family reaches, below the top.
     pub depth: f64,
+    /// Whether the period and the curvature integral were each continued
+    /// by a rational fit; the cubic spline otherwise.
+    pub rational: (bool, bool),
     left: Side,
     right: Side,
 }
@@ -283,14 +368,14 @@ impl InvertedBarrier {
         let beta_c = top.1;
         let energy: Vec<f64> = nodes.iter().map(|n| n.0).collect();
         // (β_c/τ)² is linear in E on a sech² barrier and smooth elsewhere.
-        let ratio = Spline::new(
-            energy.clone(),
-            nodes.iter().map(|n| (beta_c / n.1).powi(2)).collect(),
-        )?;
-        let curvature = Spline::new(energy.clone(), nodes.iter().map(|n| n.2).collect())?;
-        let period = |e: f64| beta_c / ratio.eval(e).0.max(1.0e-12).sqrt();
+        let ratio_values: Vec<f64> = nodes.iter().map(|n| (beta_c / n.1).powi(2)).collect();
+        let curvature_values: Vec<f64> = nodes.iter().map(|n| n.2).collect();
+        let ratio = OrbitFunction::fit(&energy, &ratio_values)?;
+        let curvature = OrbitFunction::fit(&energy, &curvature_values)?;
+        let period = |e: f64| beta_c / ratio.eval(e).max(1.0e-12).sqrt();
 
-        let quad = gauss_legendre(ABEL_ORDER)?;
+        let quad = gauss_legendre(ABEL_ORDER)
+            .map_err(|err| SiError::runtime(format!("rgmin::quadrature: {err}")))?;
         let depth = -energy[0];
         let t_max = depth.sqrt();
         let scale = 1.0 / (std::f64::consts::SQRT_2 * PI);
@@ -303,12 +388,12 @@ impl InvertedBarrier {
         for j in 1..=HEIGHT_NODES {
             let tj = t_max * j as f64 / HEIGHT_NODES as f64;
             let (mut wi, mut si) = (0.0, 0.0);
-            for (phi, wq) in quad.phi.iter().zip(&quad.weight) {
+            for (phi, wq) in quad.nodes.iter().zip(&quad.weights) {
                 // E = V + (V‡ − V) u² removes the endpoint singularity.
                 let u = 0.5 * (phi + 1.0);
                 let e = -tj * tj * (1.0 - u * u);
                 wi += 0.5 * wq * period(e);
-                si += 0.5 * wq * curvature.eval(e).0;
+                si += 0.5 * wq * curvature.eval(e);
             }
             t.push(tj);
             width.push(scale * 2.0 * tj * wi);
@@ -318,19 +403,30 @@ impl InvertedBarrier {
         // dx/dt of the shallow (a) and steep (b) side at each height.
         let mut ga = vec![0.0; HEIGHT_NODES + 1];
         let mut gb = vec![0.0; HEIGHT_NODES + 1];
-        let mut asymmetry: f64 = 0.0;
+        let mut wt = vec![0.0; HEIGHT_NODES + 1];
+        let mut split = vec![0.0; HEIGHT_NODES + 1];
+        let mut mean_square = 0.0;
         for j in 1..=HEIGHT_NODES {
-            let wt = width_of_t.eval(t[j]).1;
-            if !(wt > 0.0) || !(slope_sum[j] > 0.0) {
+            wt[j] = width_of_t.eval(t[j]).1;
+            if !(wt[j] > 0.0) || !(slope_sum[j] > 0.0) || !wt[j].is_finite() {
                 return Err(SiError::runtime(
                     "the family does not invert to a single barrier",
                 ));
             }
-            let disc = (wt * wt - 8.0 * t[j] * wt / slope_sum[j]).max(0.0);
-            let root = disc.sqrt();
-            ga[j] = 0.5 * (wt + root);
-            gb[j] = 0.5 * (wt - root);
-            asymmetry = asymmetry.max(root / wt);
+            // (g₊ − g₋)² / (g₊ + g₋)², zero on a symmetric barrier.
+            split[j] = (1.0 - 8.0 * t[j] / (wt[j] * slope_sum[j])).max(0.0);
+            mean_square += split[j] / HEIGHT_NODES as f64;
+        }
+        // The split enters through its square root, which turns rounding in
+        // a symmetric family into a spurious tilt. A family whose split
+        // stays below the threshold is inverted as symmetric; the slope sum
+        // it then implies differs from the measured one by the split itself.
+        let asymmetry = mean_square.sqrt();
+        let symmetric = asymmetry < SYMMETRY_THRESHOLD;
+        for j in 1..=HEIGHT_NODES {
+            let root = if symmetric { 0.0 } else { wt[j] * split[j].sqrt() };
+            ga[j] = 0.5 * (wt[j] + root);
+            gb[j] = 0.5 * (wt[j] - root);
         }
         ga[0] = ga[1];
         gb[0] = gb[1];
@@ -368,6 +464,7 @@ impl InvertedBarrier {
             v_right: right.v_inf,
             asymmetry,
             depth,
+            rational: (ratio.is_rational(), curvature.is_rational()),
             left,
             right,
         })
@@ -401,6 +498,32 @@ impl InvertedBarrier {
     }
 }
 
+impl InvertedBarrier {
+    /// The barrier any orbit family determines; see
+    /// [`DunhamFamily::inverted_barrier`] for `reaction_energy`.
+    pub fn from_family<F: OrbitFamily + ?Sized>(
+        family: &F,
+        reaction_energy: Option<f64>,
+    ) -> Result<Self, SiError> {
+        let orbits: Vec<(f64, f64, f64)> = family
+            .orbit_data()
+            .iter()
+            .map(|o| (o.energy, o.period, o.curvature))
+            .collect();
+        let asymptotes = match (reaction_energy, family.floor()) {
+            // The floor is the higher asymptote below the top.
+            (Some(reaction), Some(floor)) => Some((-floor + reaction.max(0.0), reaction)),
+            (Some(_), None) => {
+                return Err(SiError::value(
+                    "a reaction energy needs the energy floor of the family",
+                ));
+            }
+            (None, _) => None,
+        };
+        Self::from_orbits(&orbits, asymptotes)
+    }
+}
+
 impl DunhamFamily {
     /// The barrier this family determines. `reaction_energy` is the product
     /// asymptote above the reactant one; with it the energy floor of the
@@ -410,24 +533,7 @@ impl DunhamFamily {
         &self,
         reaction_energy: Option<f64>,
     ) -> Result<InvertedBarrier, SiError> {
-        let orbits: Vec<(f64, f64, f64)> = self
-            .samples
-            .iter()
-            .map(|s| (s.energy, s.beta, s.h))
-            .collect();
-        let asymptotes = match (reaction_energy, self.energy_floor) {
-            (Some(reaction), Some(floor)) => {
-                // `floor` is the higher asymptote below the top.
-                Some((-floor + reaction.max(0.0), reaction))
-            }
-            (Some(_), None) => {
-                return Err(SiError::value(
-                    "a reaction energy needs the energy floor of the family",
-                ));
-            }
-            (None, _) => None,
-        };
-        InvertedBarrier::from_orbits(&orbits, asymptotes)
+        InvertedBarrier::from_family(self, reaction_energy)
     }
 }
 
