@@ -52,10 +52,13 @@ const PROFILE_NODES: usize = 400;
 /// Root-mean-square relative split of the two side slopes below which a
 /// family is inverted as a symmetric barrier.
 const SYMMETRY_THRESHOLD: f64 = 0.03;
-/// Residual at which the rational fit of an orbit function stops growing,
-/// relative to its largest value. It sits above the energy spread of the
-/// solved orbits, so the fit does not chase their noise.
-const RATIONAL_TOL: f64 = 1.0e-9;
+/// Tolerances tried in turn for the rational fit of an orbit function,
+/// relative to its largest value. The first sits near the energy spread of
+/// well-converged orbits.
+const RATIONAL_TOLERANCES: [f64; 5] = [1.0e-9, 1.0e-8, 1.0e-7, 1.0e-6, 1.0e-5];
+/// Largest residual on the orbits, relative to the largest value, at which
+/// a rational fit is accepted in place of the spline.
+const RATIONAL_ACCEPT: f64 = 1.0e-4;
 
 /// One orbit of a family: the three numbers the inversion reads.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -105,12 +108,17 @@ enum OrbitFunction {
 
 impl OrbitFunction {
     fn fit(x: &[f64], y: &[f64]) -> Result<Self, SiError> {
-        let params = AaaParams::new(RATIONAL_TOL, x.len().saturating_sub(2).max(1));
-        if let Ok(r) = aaa(x, y, params) {
-            // A pole at the end of the family is the function's own (the
-            // period diverges at an asymptote); one on the orbits is not.
-            let (lo, hi) = (x[0], x[x.len() - 1]);
-            let margin = POLE_MARGIN * (hi - lo);
+        // The orbits carry solver noise, and a rational pushed to interpolate
+        // it grows poles between them. The support is therefore capped at
+        // half the orbits and the tolerance is raised along a ladder until
+        // the fit has no pole on the orbit energies; a doublet is judged at
+        // the same tolerance as the fit.
+        let cap = (x.len() / 2).max(3);
+        let (lo, hi) = (x[0], x[x.len() - 1]);
+        let margin = POLE_MARGIN * (hi - lo);
+        for tol in RATIONAL_TOLERANCES {
+            let params = AaaParams::new(tol, cap).with_cleanup_tol(tol);
+            let Ok(r) = aaa(x, y, params) else { continue };
             let clean = r
                 .poles_near_interval()
                 .map(|poles| {
@@ -119,7 +127,9 @@ impl OrbitFunction {
                     })
                 })
                 .unwrap_or(false);
-            if clean && x.iter().all(|&v| r.eval(v).is_some_and(f64::is_finite)) {
+            let peak = y.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            let resolved = r.max_residual() <= RATIONAL_ACCEPT * peak;
+            if clean && resolved && x.iter().all(|&v| r.eval(v).is_some_and(f64::is_finite)) {
                 return Ok(Self::Rational(r));
             }
         }
@@ -784,6 +794,62 @@ mod tests {
                 (got - want).abs() < 3.0e-3,
                 "rho = {rho}: {got} against {want}"
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "diagnostic: prints the rational fits of a dumped family"]
+    fn diag_rational_fit() {
+        let path = std::env::var("SI_ORBIT_DUMP").unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut families: std::collections::BTreeMap<String, Vec<(f64, f64, f64)>> = Default::default();
+        for line in text.lines() {
+            let Some((name, rest)) = line.split_once(".orbit ") else { continue };
+            let get = |key: &str| -> f64 {
+                rest.split_whitespace()
+                    .find_map(|kv| kv.strip_prefix(key))
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            families.entry(name.to_string()).or_default().push((get("energy="), get("beta="), get("h=")));
+        }
+        for (name, mut nodes) in families {
+            nodes.sort_by(|p, q| p.0.total_cmp(&q.0));
+            let bc = nodes.last().unwrap().1;
+            let x: Vec<f64> = nodes.iter().map(|n| n.0).collect();
+            let ratio: Vec<f64> = nodes.iter().map(|n| (bc / n.1).powi(2)).collect();
+            let h: Vec<f64> = nodes.iter().map(|n| n.2).collect();
+            for (label, y) in [("ratio", &ratio), ("h", &h)] {
+                for (tol, cap, ctol) in [
+                    (1.0e-9, x.len() - 2, 1.0e-13),
+                    (1.0e-9, x.len() / 2, 1.0e-9),
+                    (1.0e-7, x.len() / 2, 1.0e-7),
+                    (1.0e-5, x.len() / 2, 1.0e-5),
+                ] {
+                    match aaa(&x, y, AaaParams::new(tol, cap).with_cleanup_tol(ctol)) {
+                        Err(e) => println!("{name} {label} tol={tol:e} ERR {e}"),
+                        Ok(r) => {
+                            let poles = r.poles_near_interval();
+                            println!(
+                                "{name} {label} tol={tol:e} cap={cap} n={} support={} resid={:.2e} span=[{:.4},{:.4}]",
+                                x.len(), r.len(), r.max_residual(), x[0], x[x.len() - 1]
+                            );
+                            match poles {
+                                Err(e) => println!("    poles ERR {e}"),
+                                Ok(ps) => {
+                                    for p in ps {
+                                        println!(
+                                            "    pole re={:+.5} im={:+.5} res=({:+.2e},{:+.2e}) doublet={}",
+                                            p.re, p.im, p.residue_re, p.residue_im, p.doublet
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
