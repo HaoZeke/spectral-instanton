@@ -172,6 +172,52 @@ pub fn active_thread_policy(n_ranks: usize, n_threads: usize) -> String {
     }
 }
 
+/// Holds the OpenBLAS thread count at a chosen value and restores the earlier
+/// one on drop. A process whose BLAS is not OpenBLAS has neither symbol and
+/// the guard does nothing.
+pub struct BlasThreadScope {
+    restore: Option<(unsafe extern "C" fn(c_int), c_int)>,
+}
+
+impl BlasThreadScope {
+    pub fn new(n_threads: usize) -> Self {
+        type Setter = unsafe extern "C" fn(c_int);
+        type Getter = unsafe extern "C" fn() -> c_int;
+        // SAFETY: both names are looked up in the images already loaded, and
+        // OpenBLAS declares them with exactly these C signatures.
+        let (set, get) = unsafe {
+            let set = libc::dlsym(libc::RTLD_DEFAULT, c"openblas_set_num_threads".as_ptr());
+            let get = libc::dlsym(libc::RTLD_DEFAULT, c"openblas_get_num_threads".as_ptr());
+            if set.is_null() || get.is_null() {
+                return Self { restore: None };
+            }
+            (
+                std::mem::transmute::<*mut libc::c_void, Setter>(set),
+                std::mem::transmute::<*mut libc::c_void, Getter>(get),
+            )
+        };
+        let wanted = n_threads.max(1).min(i32::MAX as usize) as c_int;
+        // SAFETY: plain calls into the loaded OpenBLAS.
+        let before = unsafe { get() };
+        if before == wanted {
+            return Self { restore: None };
+        }
+        unsafe { set(wanted) };
+        Self {
+            restore: Some((set, before)),
+        }
+    }
+}
+
+impl Drop for BlasThreadScope {
+    fn drop(&mut self) {
+        if let Some((set, before)) = self.restore {
+            // SAFETY: the setter came from the loaded OpenBLAS in `new`.
+            unsafe { set(before) };
+        }
+    }
+}
+
 /// Coordinated OpenMP + Rayon thread pool for a single MPI rank or process.
 pub struct HpcThreadPool {
     n_threads: usize,
@@ -714,6 +760,10 @@ pub enum ComputeBackend {
     CpuCanonical,
     /// Blocked BLAS-3 LAPACK divide-and-conquer (`dsyevd`, eigenvalues only).
     CpuLapack,
+    /// Bunch-Kaufman `LDLᵀ` (`dsytrf`): `ln|det|` and the inertia from one
+    /// factorization, with no spectrum. A run that deflates zero modes needs
+    /// the spectrum to pick them and uses `dsyevd` in its place.
+    CpuLdlt,
     /// Runtime-loaded CUDA / cuSOLVER (`cusolverDnDsyevd`, requires a live GPU).
     Gpu,
     /// Use GPU cuSOLVER when available and matrix order >= `MIN_GPU_DENSE_ORDER`,
@@ -726,6 +776,7 @@ impl ComputeBackend {
         match self {
             Self::CpuCanonical => "cpu-canonical",
             Self::CpuLapack => "cpu-lapack",
+            Self::CpuLdlt => "cpu-ldlt",
             Self::Gpu => "gpu-cusolver",
             Self::Auto => "auto",
         }
@@ -735,10 +786,11 @@ impl ComputeBackend {
         match s.trim().to_ascii_lowercase().as_str() {
             "cpu" | "cpu-canonical" | "canonical" => Ok(Self::CpuCanonical),
             "lapack" | "cpu-lapack" => Ok(Self::CpuLapack),
+            "ldlt" | "cpu-ldlt" => Ok(Self::CpuLdlt),
             "gpu" | "cuda" | "cusolver" | "gpu-cusolver" => Ok(Self::Gpu),
             "auto" => Ok(Self::Auto),
             other => Err(SiError::value(format!(
-                "unknown compute backend '{other}' (expected cpu-canonical|cpu-lapack|gpu|auto)"
+                "unknown compute backend '{other}' (expected cpu-canonical|cpu-lapack|cpu-ldlt|gpu|auto)"
             ))),
         }
     }
@@ -1233,12 +1285,29 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
     // Step 3: Dense symmetric eigensolve (GPU cuSOLVER / LAPACK dsyevd / canonical Householder)
     // + Kronecker–Mercer Green's traces + WKB tail
     let eig_start = Instant::now();
+    // One orbit on a pool of its own lets the dense kernel use the pool's
+    // threads. A rung inside a ladder runs on a rayon worker and stays serial.
+    let blas_scope = rayon::current_thread_index()
+        .is_none()
+        .then(|| BlasThreadScope::new(pool.num_threads()));
+    let mut factored: Option<(f64, usize)> = None;
     let (eigenvalues, backend_used): (Array1<f64>, &'static str) = match backend {
         ComputeBackend::CpuCanonical => (
             symmetric_eigenvalues_only_par(h_tilde.view(), pool).map_err(map_saddle_err)?,
             "cpu-canonical",
         ),
         ComputeBackend::CpuLapack => (
+            lapack_symmetric_eigenvalues_only(h_tilde.view())?,
+            "cpu-lapack",
+        ),
+        ComputeBackend::CpuLdlt if config.deflate_zero_modes == 0 => {
+            let flat = h_tilde
+                .as_slice()
+                .ok_or_else(|| SiError::runtime("Hill matrix is not contiguous"))?;
+            factored = Some(crate::linalg::ldl_logabs_inertia(flat, total_dim, 0.0)?);
+            (Array1::zeros(0), "cpu-ldlt")
+        }
+        ComputeBackend::CpuLdlt => (
             lapack_symmetric_eigenvalues_only(h_tilde.view())?,
             "cpu-lapack",
         ),
@@ -1267,6 +1336,7 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
             }
         }
     };
+    drop(blas_scope);
     let stiffness_eigenvalues = eigenvalues.clone();
 
     let mut h0_tilde_evals = Vec::with_capacity(total_dim);
@@ -1282,7 +1352,7 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
         }
     }
 
-    let mut order: Vec<usize> = (0..total_dim).collect();
+    let mut order: Vec<usize> = (0..eigenvalues.len()).collect();
     order.sort_by(|&i, &j| {
         eigenvalues[i]
             .abs()
@@ -1294,21 +1364,23 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
         is_deflated[idx] = true;
     }
 
-    let mut neg_h = 0usize;
-    for i in 0..total_dim {
-        if is_deflated[i] {
-            continue;
-        }
-        if eigenvalues[i] < 0.0 {
-            neg_h += 1;
-        }
-    }
-
     let log_det_h0: f64 = h0_tilde_evals.iter().map(|&ev| ev.ln()).sum();
-    let log_det_h_kept: f64 = (0..total_dim)
-        .filter(|&i| !is_deflated[i])
-        .map(|i| eigenvalues[i].abs().ln())
-        .sum();
+    let (log_det_h_kept, neg_h) = match factored {
+        Some(pair) => pair,
+        None => {
+            let mut negatives = 0usize;
+            for i in 0..total_dim {
+                if !is_deflated[i] && eigenvalues[i] < 0.0 {
+                    negatives += 1;
+                }
+            }
+            let kept: f64 = (0..total_dim)
+                .filter(|&i| !is_deflated[i])
+                .map(|i| eigenvalues[i].abs().ln())
+                .sum();
+            (kept, negatives)
+        }
+    };
     let log_abs_det_ratio_raw = log_det_h_kept - log_det_h0;
 
     let dw_proj: Vec<Array2<f64>> = pool.install(|| {
@@ -1852,7 +1924,9 @@ where
     let m_nodes = 2 * n_modes + 1;
     let r_range = block_range(n_rungs, comm.size(), comm.rank());
 
-    // Evaluate all rungs owned by this MPI rank in parallel across the rank's thread pool
+    // Evaluate all rungs owned by this MPI rank in parallel across the rank's thread pool.
+    // Every rung is one serial dense solve, so the BLAS stays at one thread throughout.
+    let _serial_blas = BlasThreadScope::new(1);
     let local_rungs: Result<Vec<ChirpedLadderRung>, SiError> = pool.install(|| {
         (r_range.start..r_range.end)
             .into_par_iter()
@@ -1998,6 +2072,60 @@ mod tests {
                 hessian,
             }
         }
+    }
+
+    #[test]
+    fn the_factored_determinant_matches_the_spectral_one() {
+        let half_period = 12.0_f64;
+        let omega_ref = 2.0_f64;
+        let sched = ChirpSchedule::goswami(half_period, omega_ref, 0.25, 0.05).unwrap();
+        let n_modes = 24;
+        let m_nodes = 2 * n_modes + 1;
+        let cfg = ChirpedHillConfig::new(sched, HillSector::EvenNeumann, n_modes);
+        let h = 1.0 / (2 * n_modes) as f64;
+        let pi = std::f64::consts::PI;
+        let mut c_modes = vec![0.0; n_modes];
+        for (k, c) in c_modes.iter_mut().enumerate() {
+            for m in 0..m_nodes {
+                let u = m as f64 * h;
+                let w = if m == 0 || m + 1 == m_nodes { 0.5 * h } else { h };
+                let phi = if k == 0 {
+                    1.0
+                } else {
+                    std::f64::consts::SQRT_2 * (k as f64 * pi * u).cos()
+                };
+                *c += w * -sched.tau(u).tanh() * phi;
+            }
+        }
+        let ref_h = Array2::from_elem((1, 1), omega_ref * omega_ref);
+        let comm = MpiComm::serial();
+        let run = |backend: ComputeBackend, threads: usize| {
+            let pool = HpcThreadPool::new(threads).unwrap();
+            let mut pes = PoeschlTeller1D { omega_ref };
+            chirped_cosine_hill_hpc_with_backend(
+                &cfg,
+                &c_modes,
+                &[1.0],
+                ref_h.view(),
+                &mut pes,
+                &comm,
+                &pool,
+                backend,
+            )
+            .unwrap()
+        };
+        let spectral = run(ComputeBackend::CpuLapack, 1);
+        for threads in [1, 3] {
+            let factored = run(ComputeBackend::CpuLdlt, threads);
+            assert_eq!(factored.backend_used, "cpu-ldlt");
+            assert!(factored.hill.eigenvalues.is_empty());
+            assert_eq!(factored.hill.negative_modes, spectral.hill.negative_modes);
+            let delta = (factored.hill.log_abs_det_ratio_fredholm
+                - spectral.hill.log_abs_det_ratio_fredholm)
+                .abs();
+            assert!(delta < 1.0e-11, "log determinant differs by {delta:e}");
+        }
+        assert_eq!(ComputeBackend::parse("cpu-ldlt").unwrap(), ComputeBackend::CpuLdlt);
     }
 
     #[test]
