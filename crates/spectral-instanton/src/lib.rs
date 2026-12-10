@@ -115,7 +115,9 @@ pub use reaction_measure::{
 pub use matched_thermal::{
     endpoint_mismatch, first_amplitude, matched_thermal, principal_part, MatchedThermal, Primitive,
 };
-pub use qnf::{saddle_normal_form, NormalForm, QnfRefusal};
+pub use qnf::{
+    saddle_normal_form, saddle_thermal_form, NormalForm, QnfRefusal, ThermalForm, ThermalTrace,
+};
 pub use resonant_blocks::{logistic_slope, logistic_transmission, thermal_coefficients, ResonantBlock};
 pub use scattering_composition::{
     coherent_range, delta_barrier, free_segment, phase_averaged, Complex, ScatteringBlock,
