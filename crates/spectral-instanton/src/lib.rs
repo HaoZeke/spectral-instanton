@@ -102,6 +102,12 @@ mod hvp_cheb;
 mod hvp_jet;
 mod next_order;
 mod pinned_flux;
+mod projected_nlo;
+pub use projected_nlo::{
+    projected_nlo, ActionChart, Amplitude, BoundaryChart, Jet, JetSource, NloDiagnostics,
+    NloOptions, NloRefusal, NloResult, NloTerms, PinnedBasis, ProjectedNlo, SampledAction,
+    SurfaceChart,
+};
 pub use hvp_jet::{hvp_tower_from_force, HvpTower, Tay};
 pub use next_order::{
     action_diagrams, apply_first_order, quartic_hvp_coefficient, quartic_window_gamma,
