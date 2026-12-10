@@ -122,6 +122,12 @@ impl OrbitFunction {
             let clean = r
                 .poles_near_interval()
                 .map(|poles| {
+                    // A pole below the deepest orbit is kept without a margin:
+                    // the period diverges logarithmically at the higher
+                    // asymptote under the family, and the rational resolves
+                    // that branch point by poles and zeros placed just below
+                    // it. A margin on that side would reject every fit of a
+                    // family that reaches near its floor.
                     poles.iter().all(|p| {
                         p.doublet || p.im.abs() > margin || p.re < lo || p.re > hi + margin
                     })
@@ -760,6 +766,56 @@ mod tests {
                     "x = {x}: {} against {want}",
                     barrier.potential(x)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn an_endoergic_family_is_the_mirror_of_the_exoergic_one() {
+        // Reflecting the exoergic barrier makes the product the higher
+        // asymptote at +d; the orbits are unchanged and the floor stays at
+        // the higher asymptote, −v_top below the top.
+        struct Orbits(Vec<(f64, f64, f64)>, f64);
+        impl OrbitFamily for Orbits {
+            fn orbit_data(&self) -> Vec<OrbitDatum> {
+                self.0
+                    .iter()
+                    .map(|&(energy, period, curvature)| OrbitDatum {
+                        energy,
+                        period,
+                        curvature,
+                    })
+                    .collect()
+            }
+            fn floor(&self) -> Option<f64> {
+                Some(self.1)
+            }
+        }
+        let d: f64 = 0.4;
+        let c: f64 = 0.9;
+        let step = move |x: f64| 0.5 * (1.0 + (x / 1.3).tanh());
+        let v = move |x: f64| (-x * x / (2.0 * c)).exp() * (1.0 + d * step(x)) - d * step(x);
+        let h = 1.0e-4;
+        let v2 = move |x: f64| (v(x + h) - 2.0 * v(x) + v(x - h)) / (h * h);
+        let (mut lo, mut hi) = (-1.0_f64, 1.0_f64);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if v(mid + 1.0e-6) - v(mid - 1.0e-6) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let x_top = 0.5 * (lo + hi);
+        let v_top = v(x_top);
+        let orbits = family(&v, &v2, x_top, 0.0, 14.0);
+        let barrier = InvertedBarrier::from_family(&Orbits(orbits, -v_top), Some(d)).unwrap();
+        assert!((barrier.v_top - (v_top + d)).abs() < 1e-12);
+        for x in [-0.8_f64, -0.3, 0.4, 1.2, 2.5] {
+            let want = v(x_top - x) + d;
+            if want > d + 0.02 {
+                let got = barrier.potential(x);
+                assert!((got - want).abs() < 5.0e-4, "x = {x}: {got} against {want}");
             }
         }
     }
