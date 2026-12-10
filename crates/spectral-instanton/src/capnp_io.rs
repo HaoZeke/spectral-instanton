@@ -147,20 +147,52 @@ fn read_provenance(
 ) -> Result<HostProvenanceData, SiError> {
     let map_e = |e: capnp::Error| SiError::runtime(format!("capnp provenance: {e}"));
     Ok(HostProvenanceData {
-        hostname: r.get_hostname().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
-        git_sha: r.get_git_sha().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
-        slurm_job_id: r.get_slurm_job_id().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
-        slurm_partition: r.get_slurm_partition().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
-        slurm_nodelist: r.get_slurm_nodelist().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
+        hostname: r
+            .get_hostname()
+            .map_err(map_e)?
+            .to_string()
+            .map_err(|e| SiError::runtime(format!("{e}")))?,
+        git_sha: r
+            .get_git_sha()
+            .map_err(map_e)?
+            .to_string()
+            .map_err(|e| SiError::runtime(format!("{e}")))?,
+        slurm_job_id: r
+            .get_slurm_job_id()
+            .map_err(map_e)?
+            .to_string()
+            .map_err(|e| SiError::runtime(format!("{e}")))?,
+        slurm_partition: r
+            .get_slurm_partition()
+            .map_err(map_e)?
+            .to_string()
+            .map_err(|e| SiError::runtime(format!("{e}")))?,
+        slurm_nodelist: r
+            .get_slurm_nodelist()
+            .map_err(map_e)?
+            .to_string()
+            .map_err(|e| SiError::runtime(format!("{e}")))?,
         slurm_nodes: r.get_slurm_nodes(),
         slurm_ntasks: r.get_slurm_ntasks(),
         slurm_cpus_per_task: r.get_slurm_cpus_per_task(),
         slurm_gpus_per_node: r.get_slurm_gpus_per_node(),
-        mpi_backend: r.get_mpi_backend().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
+        mpi_backend: r
+            .get_mpi_backend()
+            .map_err(map_e)?
+            .to_string()
+            .map_err(|e| SiError::runtime(format!("{e}")))?,
         mpi_world_size: r.get_mpi_world_size(),
         omp_max_threads: r.get_omp_max_threads(),
-        stackhands_modules: r.get_stackhands_modules().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
-        timestamp_utc: r.get_timestamp_utc().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
+        stackhands_modules: r
+            .get_stackhands_modules()
+            .map_err(map_e)?
+            .to_string()
+            .map_err(|e| SiError::runtime(format!("{e}")))?,
+        timestamp_utc: r
+            .get_timestamp_utc()
+            .map_err(map_e)?
+            .to_string()
+            .map_err(|e| SiError::runtime(format!("{e}")))?,
     })
 }
 
@@ -188,7 +220,11 @@ fn read_gpu(
     Ok(GpuDeviceInfo {
         available: r.get_available(),
         device_id: r.get_device_id(),
-        device_name: r.get_device_name().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
+        device_name: r
+            .get_device_name()
+            .map_err(map_e)?
+            .to_string()
+            .map_err(|e| SiError::runtime(format!("{e}")))?,
         compute_cap_major: r.get_compute_cap_major(),
         compute_cap_minor: r.get_compute_cap_minor(),
         multiprocessor_count: r.get_multiprocessor_count(),
@@ -197,9 +233,21 @@ fn read_gpu(
         peak_scratch_bytes: r.get_peak_scratch_bytes(),
         driver_version: r.get_driver_version(),
         runtime_version: r.get_runtime_version(),
-        cuda_soname: r.get_cuda_soname().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
-        cusolver_soname: r.get_cusolver_soname().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
-        cublas_soname: r.get_cublas_soname().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
+        cuda_soname: r
+            .get_cuda_soname()
+            .map_err(map_e)?
+            .to_string()
+            .map_err(|e| SiError::runtime(format!("{e}")))?,
+        cusolver_soname: r
+            .get_cusolver_soname()
+            .map_err(map_e)?
+            .to_string()
+            .map_err(|e| SiError::runtime(format!("{e}")))?,
+        cublas_soname: r
+            .get_cublas_soname()
+            .map_err(map_e)?
+            .to_string()
+            .map_err(|e| SiError::runtime(format!("{e}")))?,
     })
 }
 
@@ -215,9 +263,7 @@ fn write_packed_atomic<A: capnp::message::Allocator>(
     }
     let part = path.with_extension(format!(
         "{}.part",
-        path.extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("capnp")
+        path.extension().and_then(|s| s.to_str()).unwrap_or("capnp")
     ));
     {
         let file = File::create(&part)
@@ -226,15 +272,17 @@ fn write_packed_atomic<A: capnp::message::Allocator>(
         serialize_packed::write_message(&mut writer, msg)
             .map_err(|e| SiError::runtime(format!("capnp write_packed {}: {e}", part.display())))?;
     }
-    std::fs::rename(&part, path)
-        .map_err(|e| SiError::runtime(format!("rename {} -> {}: {e}", part.display(), path.display())))
+    std::fs::rename(&part, path).map_err(|e| {
+        SiError::runtime(format!(
+            "rename {} -> {}: {e}",
+            part.display(),
+            path.display()
+        ))
+    })
 }
 
 /// Write a packed `SpectralBench.capnp::HpcScalingReport` atomically.
-pub fn write_hpc_scaling_report(
-    path: &Path,
-    report: &HpcScalingReportData,
-) -> Result<(), SiError> {
+pub fn write_hpc_scaling_report(path: &Path, report: &HpcScalingReportData) -> Result<(), SiError> {
     let mut msg = Builder::new_default();
     {
         let mut root = msg.init_root::<spectral_bench_capnp::hpc_scaling_report::Builder<'_>>();
@@ -242,9 +290,7 @@ pub fn write_hpc_scaling_report(
         fill_provenance(root.reborrow().init_provenance(), &report.provenance);
         fill_gpu(root.reborrow().init_gpu(), &report.gpu);
         {
-            let mut entries = root
-                .reborrow()
-                .init_entries(report.entries.len() as u32);
+            let mut entries = root.reborrow().init_entries(report.entries.len() as u32);
             for (i, e) in report.entries.iter().enumerate() {
                 let mut eb = entries.reborrow().get(i as u32);
                 eb.set_system(&e.system);
@@ -296,8 +342,8 @@ pub fn write_hpc_scaling_report(
 
 /// Read a packed `SpectralBench.capnp::HpcScalingReport`.
 pub fn read_hpc_scaling_report(path: &Path) -> Result<HpcScalingReportData, SiError> {
-    let file = File::open(path)
-        .map_err(|e| SiError::runtime(format!("open {}: {e}", path.display())))?;
+    let file =
+        File::open(path).map_err(|e| SiError::runtime(format!("open {}: {e}", path.display())))?;
     let mut reader = BufReader::new(file);
     let mut opts = ReaderOptions::new();
     opts.traversal_limit_in_words(Some(64 * 1024 * 1024));
@@ -312,15 +358,27 @@ pub fn read_hpc_scaling_report(path: &Path) -> Result<HpcScalingReportData, SiEr
     let mut entries = Vec::new();
     for er in root.get_entries().map_err(map_e)?.iter() {
         entries.push(HpcScalingEntryData {
-            system: er.get_system().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
+            system: er
+                .get_system()
+                .map_err(map_e)?
+                .to_string()
+                .map_err(|e| SiError::runtime(format!("{e}")))?,
             dof: er.get_dof(),
             n_modes: er.get_n_modes(),
             matrix_dim: er.get_matrix_dim(),
             mpi_ranks: er.get_mpi_ranks(),
             threads: er.get_threads(),
             workers: er.get_workers(),
-            backend: er.get_backend().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
-            thread_policy: er.get_thread_policy().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
+            backend: er
+                .get_backend()
+                .map_err(map_e)?
+                .to_string()
+                .map_err(|e| SiError::runtime(format!("{e}")))?,
+            thread_policy: er
+                .get_thread_policy()
+                .map_err(map_e)?
+                .to_string()
+                .map_err(|e| SiError::runtime(format!("{e}")))?,
             trials: er.get_trials(),
             single_orbit_seconds: er.get_single_orbit_seconds(),
             surface_eval_seconds: er.get_surface_eval_seconds(),
@@ -344,14 +402,30 @@ pub fn read_hpc_scaling_report(path: &Path) -> Result<HpcScalingReportData, SiEr
     let mut orbits = Vec::new();
     for or in root.get_orbits().map_err(map_e)?.iter() {
         orbits.push(ConOrbitRefData {
-            system: or.get_system().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
+            system: or
+                .get_system()
+                .map_err(map_e)?
+                .to_string()
+                .map_err(|e| SiError::runtime(format!("{e}")))?,
             temperature_k: or.get_temperature_k(),
             n_frames: or.get_n_frames(),
             n_atoms: or.get_n_atoms(),
             con_spec_version: or.get_con_spec_version(),
-            con_path: or.get_con_path().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
-            con_sha256: or.get_con_sha256().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
-            readcon_db_path: or.get_readcon_db_path().map_err(map_e)?.to_string().map_err(|e| SiError::runtime(format!("{e}")))?,
+            con_path: or
+                .get_con_path()
+                .map_err(map_e)?
+                .to_string()
+                .map_err(|e| SiError::runtime(format!("{e}")))?,
+            con_sha256: or
+                .get_con_sha256()
+                .map_err(map_e)?
+                .to_string()
+                .map_err(|e| SiError::runtime(format!("{e}")))?,
+            readcon_db_path: or
+                .get_readcon_db_path()
+                .map_err(map_e)?
+                .to_string()
+                .map_err(|e| SiError::runtime(format!("{e}")))?,
         });
     }
     Ok(HpcScalingReportData {

@@ -214,6 +214,49 @@ fn family_line(name: &str, family: &DunhamFamily) {
         family.hvps,
         spread
     );
+    // One line per orbit, so the period-energy relation can be inverted
+    // outside this binary.
+    for s in &family.samples {
+        println!(
+            "{name}.orbit node={} beta={:.12e} energy={:.12e} w0={:.12e} f={:.12e} h={:.12e}",
+            s.node, s.beta, s.energy, s.w0, s.f, s.h
+        );
+    }
+}
+
+/// `ln κ` of the barrier the family inverts to, one line per period.
+fn inversion_lines(name: &str, family: &DunhamFamily, reaction: Option<f64>, betas: &[(f64, f64)]) {
+    barrier_lines(name, "inv", family.inverted_barrier(reaction), betas);
+}
+
+/// The same for a barrier already built, under the line tag `tag`.
+fn barrier_lines(
+    name: &str,
+    tag: &str,
+    barrier: Result<spectral_instanton::InvertedBarrier, SiError>,
+    betas: &[(f64, f64)],
+) {
+    let barrier = match barrier {
+        Ok(b) => b,
+        Err(e) => {
+            println!("{name}.{tag}-error {e:?}");
+            return;
+        }
+    };
+    let (jl, jr) = barrier.join_heights();
+    println!(
+        "{name}.{tag}-barrier v_top={:.8e} v_left={:.8e} v_right={:.8e} depth={:.6e} asymmetry={:.4} join_left={:.3e} join_right={:.3e} rational={:?}",
+        barrier.v_top, barrier.v_left, barrier.v_right, barrier.depth, barrier.asymmetry, jl, jr, barrier.rational
+    );
+    for &(label, beta) in betas {
+        match barrier.ln_kappa(beta) {
+            Ok(r) => println!(
+                "{name}.{tag} x={label:.4} beta={beta:.10e} ln_kappa={:.8} bar={:.1e}",
+                r.ln_kappa, r.bar
+            ),
+            Err(e) => println!("{name}.{tag}-error x={label:.4} {e:?}"),
+        }
+    }
 }
 
 fn factor_line(name: &str, f: &DunhamFactor) {
@@ -290,12 +333,16 @@ fn push_capnp_row(
         psis_ess: dyn_est.map_or(f64::NAN, |d| d.psis_ess),
         bridge_rrmse: dyn_est.map_or(f64::NAN, |d| d.bridge_rrmse),
         energy_map: dyn_est.map_or(f64::NAN, |d| d.mode.first().copied().unwrap_or(f64::NAN)),
-        energy_skewness: dyn_est.map_or(f64::NAN, |d| d.posterior_skewness.first().copied().unwrap_or(f64::NAN)),
+        energy_skewness: dyn_est.map_or(f64::NAN, |d| {
+            d.posterior_skewness.first().copied().unwrap_or(f64::NAN)
+        }),
         dynamic_tier: dyn_est.map_or_else(String::new, |d| d.tier.as_str().to_string()),
     });
 }
 
-fn eckart(#[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>) -> Result<(), SiError> {
+fn eckart(
+    #[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>,
+) -> Result<(), SiError> {
     let tc = 300.0;
     for opacity in [6.0, 12.0] {
         let barrier = Eckart::from_opacity(opacity, tc)?;
@@ -321,7 +368,9 @@ fn eckart(#[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>) -
             let f = family.factor(beta)?;
             factor_line(&name, &f);
             let inst = if rho > 1.0 {
-                cold_eckart_rate(&barrier, temperature).ok().map(|r| r.log_kappa)
+                cold_eckart_rate(&barrier, temperature)
+                    .ok()
+                    .map(|r| r.log_kappa)
             } else {
                 None
             };
@@ -395,6 +444,9 @@ fn asym_eckart(
                 .with_energy_floor(-v_top);
             let name = format!("{label}.a{opacity}");
             family_line(&name, &family);
+            let inv_betas: Vec<(f64, f64)> =
+                RHOS_BARRIER.iter().map(|&r| (r, r * beta_c)).collect();
+            inversion_lines(&name, &family, Some(asym_ratio), &inv_betas);
 
             // Cross-check analytical exact_asymmetric_eckart_ln_kappa vs Riccati scattering at rho = 1.2
             let b_chk = 1.2 * beta_c;
@@ -403,7 +455,20 @@ fn asym_eckart(
                 let mut p = barrier.clone();
                 p.evaluate(&[x], 1, 1, 0).energy[0]
             };
-            let exact_scat = converged_1d_scattering(&pot_fn, mass, b_chk, 0.0, asym_ratio, v_top, 12.0)?;
+            // Below the reactant threshold the product side has no orbit;
+            // here it follows the barrier itself, as a downhill path would.
+            let root_mass = mass.sqrt();
+            let path = |s: f64| pot_fn(x_top + s / root_mass);
+            barrier_lines(
+                &name,
+                "inv-path",
+                family
+                    .inverted_barrier(Some(asym_ratio))
+                    .and_then(|b| b.with_low_side_profile(&path, 14.0 * root_mass)),
+                &inv_betas,
+            );
+            let exact_scat =
+                converged_1d_scattering(&pot_fn, mass, b_chk, 0.0, asym_ratio, v_top, 12.0)?;
             println!(
                 "{name}.xcheck rho=1.2 analytic={exact_ana:.10} riccati={:.10} diff={:.2e} bar={:.2e}",
                 exact_scat.ln_kappa,
@@ -476,6 +541,8 @@ fn gaussian(
             .with_energy_floor(-1.0);
         let name = format!("gaussian.a{opacity}");
         family_line(&name, &family);
+        let inv_betas: Vec<(f64, f64)> = RHOS_BARRIER.iter().map(|&r| (r, r * beta_c)).collect();
+        inversion_lines(&name, &family, Some(0.0), &inv_betas);
         let pot_fn = |x: f64| (-x * x).exp();
         for rho in RHOS_BARRIER {
             let beta = rho * beta_c;
@@ -541,6 +608,8 @@ fn broad_sech(
             .with_energy_floor(-1.0);
         let name = format!("broad-sech.a{opacity}");
         family_line(&name, &family);
+        let inv_betas: Vec<(f64, f64)> = RHOS_BARRIER.iter().map(|&r| (r, r * beta_c)).collect();
+        inversion_lines(&name, &family, Some(0.0), &inv_betas);
         let pot_fn = |x: f64| {
             let ch = x.cosh();
             (1.0 + c * x * x) / (ch * ch)
@@ -608,6 +677,8 @@ fn lorentz2(
             .with_energy_floor(-1.0);
         let name = format!("lorentz2.a{opacity}");
         family_line(&name, &family);
+        let inv_betas: Vec<(f64, f64)> = RHOS_BARRIER.iter().map(|&r| (r, r * beta_c)).collect();
+        inversion_lines(&name, &family, Some(0.0), &inv_betas);
         let pot_fn = |x: f64| 1.0 / (1.0 + x * x).powi(2);
         for rho in RHOS_BARRIER {
             let beta = rho * beta_c;
@@ -682,8 +753,10 @@ fn kie_dual_crossover(
         };
         let mut ph = bh.clone();
         let mut pd = bd.clone();
-        let fh = dunham_family(&mut ph, &sh, 10.0 * bc_h, INTERVALS)?.with_energy_floor(-bh.barrier);
-        let fd = dunham_family(&mut pd, &sd, 10.0 * bc_h, INTERVALS)?.with_energy_floor(-bd.barrier);
+        let fh =
+            dunham_family(&mut ph, &sh, 10.0 * bc_h, INTERVALS)?.with_energy_floor(-bh.barrier);
+        let fd =
+            dunham_family(&mut pd, &sd, 10.0 * bc_h, INTERVALS)?.with_energy_floor(-bd.barrier);
         for tr in KIE_T_RATIOS {
             let temp = tc_h * tr;
             let beta = 1.0 / (KB_DEFAULT * temp);
@@ -932,7 +1005,9 @@ fn proton(
         let beta = 1.0 / (KB_DEFAULT * pre_codata_kelvin(t));
         let rho = beta / family.beta_c;
         let base = if rho > 1.02 {
-            cold_ln_kappa(&mut pes, &system, beta).ok().map(|r| r.log_kappa)
+            cold_ln_kappa(&mut pes, &system, beta)
+                .ok()
+                .map(|r| r.log_kappa)
         } else {
             None
         };
@@ -972,9 +1047,7 @@ fn proton(
     Ok(())
 }
 
-fn cbe(
-    #[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>,
-) -> Result<(), SiError> {
+fn cbe(#[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>) -> Result<(), SiError> {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut pes = CbePes::open_located()?;
     let bytes = std::fs::read(root.join("testdata/cbe_saddle_x.f64"))
@@ -998,6 +1071,11 @@ fn cbe(
     let beta_low = 1.0 / (KB_DEFAULT * pre_codata_kelvin(200.0));
     let family = dunham_family(&mut pes, &system, 2.0 * beta_low, INTERVALS)?;
     family_line("cbe", &family);
+    let inv_betas: Vec<(f64, f64)> = temperatures
+        .iter()
+        .map(|&t| (t, 1.0 / (KB_DEFAULT * pre_codata_kelvin(t))))
+        .collect();
+    inversion_lines("cbe", &family, None, &inv_betas);
     for t in temperatures {
         let temperature = pre_codata_kelvin(t);
         let beta = 1.0 / (KB_DEFAULT * temperature);

@@ -119,7 +119,12 @@ fn compile_capnp_schemas() {
         let pixi_capnp = PathBuf::from(home).join(".pixi/bin/capnp");
         if pixi_capnp.is_file() {
             // Prefer working pixi capnp on hosts where ~/.local/bin/capnp is broken.
-            if Command::new(&pixi_capnp).arg("--version").status().map(|s| s.success()).unwrap_or(false) {
+            if Command::new(&pixi_capnp)
+                .arg("--version")
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
                 cmd.capnp_executable(pixi_capnp);
             }
         }

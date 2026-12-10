@@ -548,7 +548,11 @@ impl Curves {
             } else {
                 0.5 * (lo + hi)
             };
-            x = if xn > lo && xn < hi { xn } else { 0.5 * (lo + hi) };
+            x = if xn > lo && xn < hi {
+                xn
+            } else {
+                0.5 * (lo + hi)
+            };
             if (hi - lo) <= x_tol {
                 break;
             }
@@ -721,9 +725,7 @@ fn integrate(
     } else {
         None
     };
-    let log_i_dynamic = dynamic
-        .as_ref()
-        .map_or(log_i, |d| d.log_z_dynamic);
+    let log_i_dynamic = dynamic.as_ref().map_or(log_i, |d| d.log_z_dynamic);
     let beta_hi = family.beta_max;
     let tail = if beta < beta_hi {
         let de = clenshaw(&curves.ce, 1.0);
@@ -768,7 +770,10 @@ fn integrate(
     };
     Ok(Integrals {
         log_i: finite(log_i, "the uniform energy integral")?,
-        log_i_dynamic: finite(log_i_dynamic, "the dynamic Laplace/PSIS/Bridge energy integral")?,
+        log_i_dynamic: finite(
+            log_i_dynamic,
+            "the dynamic Laplace/PSIS/Bridge energy integral",
+        )?,
         log_kemble: finite(log_kemble, "the Kemble energy integral")?,
         log_sd,
         w2_star,

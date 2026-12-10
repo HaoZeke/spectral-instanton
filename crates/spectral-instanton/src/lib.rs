@@ -102,6 +102,30 @@ mod hvp_cheb;
 mod hvp_jet;
 mod next_order;
 mod pinned_flux;
+mod reaction_measure;
+mod matched_thermal;
+mod qnf;
+mod resonant_blocks;
+mod scattering_composition;
+mod semiseparable;
+pub use reaction_measure::{
+    compression_rank, cumulative_certificate, lanczos, log_laplace, thermal_bracket, Atoms, Jacobi,
+};
+pub use matched_thermal::{
+    endpoint_mismatch, first_amplitude, matched_thermal, principal_part, MatchedThermal, Primitive,
+};
+pub use qnf::{saddle_normal_form, NormalForm, QnfRefusal};
+pub use resonant_blocks::{logistic_slope, logistic_transmission, thermal_coefficients, ResonantBlock};
+pub use scattering_composition::{
+    coherent_range, delta_barrier, free_segment, phase_averaged, Complex, ScatteringBlock,
+};
+pub use semiseparable::{ordered_loops, OrderedLoops, Sample};
+mod projected_nlo;
+pub use projected_nlo::{
+    projected_nlo, ActionChart, Amplitude, BoundaryChart, Jet, JetSource, NloDiagnostics,
+    NloOptions, NloRefusal, NloResult, NloTerms, PinnedBasis, ProjectedNlo, SampledAction,
+    SurfaceChart,
+};
 pub use hvp_jet::{hvp_tower_from_force, HvpTower, Tay};
 pub use next_order::{
     action_diagrams, apply_first_order, quartic_hvp_coefficient, quartic_window_gamma,
@@ -112,10 +136,14 @@ pub use pinned_flux::{
     reactant_correction_1d_scattering, EckartAppendix, ExtrapolatedPinned, PinnedEckart,
 };
 mod golden;
-mod goswami_factor;
-pub use goswami_factor::{
-    dunham_family, effective_w2_dynamic, DunhamFactor, DunhamFamily, OrbitSample,
+mod family_inversion;
+mod fluctuation_sampling;
+pub use family_inversion::{InvertedBarrier, OrbitDatum, OrbitFamily};
+pub use fluctuation_sampling::{
+    anharmonic_fluctuation_factor, annealed_fluctuation_factor, AnharmonicFactor, AnnealedFactor,
 };
+mod goswami_factor;
+pub use goswami_factor::{dunham_family, effective_w2_dynamic, DunhamFactor, DunhamFamily, OrbitSample};
 pub use rgmin_laplace::laplace_quad::{DynamicTier, LaplaceQuadEstimate, LaplaceQuadOptions};
 pub use golden::{
     certified_many_atom_diabatic, golden_rule_rate, DiabaticPair, GoldenOptions, GoldenRuleRate,

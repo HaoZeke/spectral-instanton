@@ -5,9 +5,7 @@
 //! Run with:
 //! `cargo run --release --example goswami_eckart`
 
-use spectral_instanton::{
-    dunham_family, exact_eckart_rate, ColdSystem, Eckart, KB_DEFAULT,
-};
+use spectral_instanton::{dunham_family, exact_eckart_rate, ColdSystem, Eckart, KB_DEFAULT};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let alpha = 12.0;
@@ -24,8 +22,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let beta_c = 1.0 / (KB_DEFAULT * tc_k);
     let mut pes = barrier.clone();
-    let family = dunham_family(&mut pes, &system, 6.0 * beta_c, 24)?
-        .with_energy_floor(-barrier.barrier);
+    let family =
+        dunham_family(&mut pes, &system, 6.0 * beta_c, 24)?.with_energy_floor(-barrier.barrier);
 
     println!("rho\tT_K\tln_exact\tln_kemble\tln_goswami\tln_dynamic\tk_hat\trrmse\ttier");
     for &rho in &[0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 3.0] {
