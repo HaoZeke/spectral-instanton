@@ -106,69 +106,61 @@ Longitudinal piece: the symmetric Eckart instanton at `b = 2` (`m = 1` in
 `transverse_jet`. Rates below use the paper TST factor at `m = 1836`, so
 the leading order is 2.39895×10^{−11} on every row. `neg = 1`.
 
-The exact column is `converged_eckart_morse`, an uncertified oracle. Asymptotic
-Morse channels are a Colbert–Miller sinc DVR (120 points on `y ∈ [−8, 28]`,
-6 channels). The log-derivative matrix is propagated in `x` and matched to
-flux-normalised open waves and decaying closed waves. The thermal integral
-uses 32 Boltzmann nodes on `u ∈ (0, 36)`. The bar is the sum of the gaps from
-the wing-step comparison, shortening the range to 0.75 of `x_max`, halving
-the energy nodes, dropping to 4 channels, and `β` times the ground DVR miss.
-The Boltzmann weight uses the DVR eigenvalue and the reactant partition uses
-the analytic Morse levels, so that miss shifts `ln κ` by `β` times itself.
-Every wing step used for the rate or the bound is at most `1/√(2 m ω)`,
-because a longer constant-curvature step is a different propagator. When
-doubling the wing would pass that limit the comparison uses half the step.
-A miss whose image in `ln κ` is not below `10^{−5}` is
-`Acc1xRefusal::DvrGroundMiss`, not a rate.
+The exact column is `converged_eckart_morse`, an uncertified oracle.
+Asymptotic Morse channels are a Colbert–Miller sinc DVR (240 points on
+`y ∈ [−8, 28]`, 16 channels). The log-derivative matrix is propagated in `x`
+with the potential constant over each step, so `ln κ(h) = ln κ + c h² + c′h⁴`;
+the reported value is the Richardson extrapolant of `(h/2, h/4)`, and its
+change from the extrapolant of `(h, h/2)` is the step bar. The thermal
+integral runs on order-8 Gauss–Legendre panels cut at the channel thresholds
+`u = β(ε_n − ε_0)`, where the integrand has a kink. The bar sums the step
+bar, the gaps from shortening the range to 0.75 of `x_max`, halving the
+energy panels, dropping to 12 channels and to 180 DVR points, and `β` times
+the ground DVR miss.
 
-| σ_e | +1 / 10^{−11} | cum / 10^{−11} | oracle / 10^{−11} | err LO | err +1 | err cum | Γ₁ / % | bar exact |
+Two limits are closed. The uncoupled row is separable, and its `ln κ` is the
+one-dimensional Eckart factor from the closed transmission,
+8.364754238581662; the oracle gives 8.36475422970568 (`9e−9`, bar `1e−7`).
+For `σ_e → ∞` channel `n` crosses the barrier on a plateau
+`ε_n(χ₀) − ε_n(χ_∞) < 0`, so its flux is the Eckart transmission at
+`E − ε_n(χ₀)` above its reactant threshold `ε_n(χ_∞)` and zero below:
+
+```text
+κ(∞)/κ(0) = Σ_n e^{−βε_n(χ₀)} ∫_{Δ_n}^∞ P(E′)e^{−βE′}dE′ / [Q(χ_∞) ∫_0^∞ P(E′)e^{−βE′}dE′],
+Δ_n = ε_n(χ_∞) − ε_n(χ₀),
+```
+
+`eckart_morse_adiabatic_ln_ratio`, 0.19042986913546. The ratio of Morse
+partition functions, 0.19059647031383, counts the closed strip and is
+1.7e−4 too high: deep tunnelling weights the lowest energies, where the strip
+sits. The oracle shift converges as `1/σ_e²` (successive differences shrink
+by 4.00), and Richardson from `σ_e = 64, 128` gives 0.1904297855, `9e−8`
+from the closed form. The test `a_wide_coupling_reaches_the_adiabatic_limit`
+holds the `σ_e = 256` row to the limit within the summed bar.
+
+| σ_e | oracle / 10^{−11} | ln κ | bar | err LO | err +1 | err cum | Table II | ln(Table II / oracle) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| uncoupled | 2.89221 | 2.94659 | 2.94086 | −0.20367 | −0.01668 | +0.00195 | 20.56 | 1.13e−3 |
-| 1/4 | 2.93601 | 3.00087 | 3.00228 | −0.22434 | −0.02232 | −0.00047 | 22.39 | 1.83e−3 |
-| 1/2 | 3.09661 | 3.20864 | 3.17940 | −0.28166 | −0.02639 | +0.00915 | 29.08 | 1.79e−3 |
-| 1 | 3.26206 | 3.43775 | 3.42291 | −0.35546 | −0.04813 | +0.00433 | 35.98 | 2.09e−3 |
-| 2 | 3.32468 | 3.52867 | 3.52199 | −0.38400 | −0.05765 | +0.00189 | 38.59 | 2.04e−3 |
-| 4 | 3.34211 | 3.55440 | 3.54736 | −0.39117 | −0.05960 | +0.00198 | 39.32 | 2.24e−3 |
-| 8 | 3.34659 | 3.56104 | 3.55383 | −0.39300 | −0.06008 | +0.00203 | 39.50 | 2.17e−3 |
-| 16 | 3.34772 | 3.56272 | 3.55545 | −0.39345 | −0.06020 | +0.00204 | 39.55 | 2.18e−3 |
-| 32 | 3.34800 | 3.56314 | 3.55586 | −0.39357 | −0.06023 | +0.00204 | 39.56 | 2.18e−3 |
-| 64 | 3.34807 | 3.56324 | 3.55596 | −0.39360 | −0.06024 | +0.00205 | 39.56 | 2.19e−3 |
-| 128 | 3.34809 | 3.56327 | 3.55599 | −0.39360 | −0.06024 | +0.00205 | 39.56 | 2.19e−3 |
-| 256 | 3.34809 | 3.56327 | 3.55599 | −0.39360 | −0.06024 | +0.00205 | 39.56 | 2.18e−3 |
+| uncoupled | 2.93995 | 8.364754 | 9.8e-08 | -0.20336 | -0.01637 | +0.00225 | 2.94 | +0.0000 |
+| 1/4 | 3.00145 | 8.385456 | 3.0e-07 | -0.22406 | -0.02204 | -0.00019 | 3.00 | -0.0005 |
+| 1/2 | 3.17871 | 8.442838 | 9.5e-07 | -0.28145 | -0.02617 | +0.00937 | 3.18 | +0.0004 |
+| 1 | 3.42293 | 8.516859 | 2.1e-06 | -0.35547 | -0.04814 | +0.00432 | 3.42 | -0.0009 |
+| 2 | 3.52233 | 8.545483 | 2.6e-05 | -0.38409 | -0.05775 | +0.00180 | 3.52 | -0.0007 |
+| 4 | 3.54804 | 8.552757 | 9.3e-05 | -0.39137 | -0.05979 | +0.00179 | 3.68 | +0.0365 |
+| 8 | 3.55449 | 8.554573 | 4.2e-06 | -0.39318 | -0.06027 | +0.00184 | 3.57 | +0.0044 |
+| 16 | 3.55612 | 8.555031 | 3.8e-06 | -0.39364 | -0.06039 | +0.00185 | 3.61 | +0.0150 |
+| 32 | 3.55653 | 8.555146 | 3.8e-06 | -0.39375 | -0.06042 | +0.00186 | 3.63 | +0.0204 |
+| 64 | 3.55663 | 8.555174 | 3.9e-06 | -0.39378 | -0.06043 | +0.00186 | 3.63 | +0.0204 |
+| 128 | 3.55665 | 8.555182 | 3.7e-06 | -0.39379 | -0.06043 | +0.00186 | 3.64 | +0.0232 |
 
-Against this oracle the cumulant is closest on every row, including
-`σ_e ≥ 8`. On those rows the comparison wing step is half the reported
-step, and both lie within `1/√(2 m ω)`. The smallest absolute-log-error gap
-between the linear term and the cumulant is 0.0147 on the uncoupled row,
-above that row's summed bar (oracle bar 1.13e−3, which includes the DVR
-term of about 1.02e−6, plus a diagram bar under 1e−4). Every other row has
-a larger gap. The leading order is low by 0.20 to 0.39 in `ln κ`. The
-cumulant's central absolute log-error is at most 0.00915; adding the row
-bar, that enclosure reaches about 0.011, so "within 0.01" is not resolved.
-`bar cum` stays under 1e−4, so the comparison is not limited by the diagram
-truncation. The printed cumulant sign is the central value. It is resolved
-on the uncoupled row and at `σ_e = 1/2` and `σ_e = 1`. The gaps past the
-summed bar there are 8.2e−4, 7.3e−3 and 2.16e−3. The DVR term is about
-1.02e−6, below 1e−5, and does not close those gaps. At `σ_e = 1/4` and at
-`σ_e ≥ 2` the cumulant sign is unresolved within bar.
-
-J. Chem. Phys. 164, 024104 (2026), Table II, quotes a different exact column
-(×10^{−11}): 2.94, 3.00, 3.18, 3.42, 3.52, 3.68, 3.57, 3.61, 3.63, 3.63,
-3.64, 3.64 for the uncoupled row through `σ_e = 256`, and cumulant errors
-+0.2, 0.0, +1.0, +0.4, +0.2, −3.1, −0.2, −1.4, −1.8, −2.0, −2.0, −2.0
-percent. Their instanton columns (2.40, and the linear and cumulant rates
-printed there) match the code-owned rates above to the table's rounding,
-apart from the `N = 1024` bead shift already noted at `b = 2`.
-
-Their exact column does not. The discrepancy is outside the oracle bar.
-`ln(3.68/3.54736) = 0.037` at `σ_e = 4` against a bar of 0.0022, and
-`ln(3.64/3.55599) = 0.023` at `σ_e = 256` against a bar of 0.0022. Scored
-against the cited exact rates, the cumulant still beats the leading order
-on every row. That log-error gap is about 0.20 to 0.40, outside the diagram
-bar under 1e−4. Its worst cited loss is the `σ_e = 4` row (about −3%,
-the same row the paper flags). Scored against the oracle, that row is a
-win for the cumulant (+0.20%). Both statements are in the tables above.
-The oracle is not adjusted to the cited column.
+J. Chem. Phys. 164, 024104 (2026), Table II, quotes the exact column in the
+last two columns. It agrees with the oracle to its printed rounding for
+`σ_e ≤ 2` (`|Δ ln κ| ≤ 9e−4`) and departs by 0.004 to 0.037 for every
+`σ_e ≥ 4`. There it meets neither limit: it is not monotone at `σ_e = 4`,
+and its wide value 3.64 implies a shift `ln(3.64/2.94) = 0.214` from its own
+uncoupled row, 0.023 above the closed-form limit. The cumulant errors quoted
+there for `σ_e ≥ 4` (−3.1% at `σ_e = 4`, about −2% beyond) are errors of that
+column; against the oracle the cumulant is within 0.0019 in `ln κ` on every
+row from `σ_e = 2` on.
 
 ## Not computed
 

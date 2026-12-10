@@ -7,9 +7,9 @@ use std::io::{self, Write};
 
 use spectral_instanton::{
     asymmetric_eckart_rate, converged_asymmetric_scattering, converged_eckart_morse,
-    converged_symmetric_scattering, eckart_morse_rate, exact_eckart_rate, paper_eckart,
-    paper_tst_rate, rank_absolute_errors, resolve_error_sign, symmetric_eckart_rate, Acc1xRate,
-    Acc1xTerm, Eckart, ScatteringRate, SiError, KB_DEFAULT,
+    eckart_morse_adiabatic_ln_ratio, converged_symmetric_scattering, eckart_morse_rate,
+    exact_eckart_rate, paper_eckart, paper_tst_rate, rank_absolute_errors, resolve_error_sign,
+    symmetric_eckart_rate, Acc1xRate, Acc1xTerm, Eckart, ScatteringRate, SiError, KB_DEFAULT,
 };
 
 fn main() {
@@ -133,6 +133,13 @@ fn coupled_rows(out: &mut impl Write) -> Result<(), SiError> {
     )?;
     write_scatter(out, "eckart-morse-oracle sigma=uncoupled", &uncoupled)?;
     out.flush().map_err(io_err)?;
+    let limit = eckart_morse_adiabatic_ln_ratio()?;
+    writeln!(
+        out,
+        "eckart-morse adiabatic-limit ln_ratio={limit:.10} rate={:.6e}",
+        uncoupled.rate * limit.exp()
+    )
+    .map_err(io_err)?;
     let sigmas = [
         0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0,
     ];
