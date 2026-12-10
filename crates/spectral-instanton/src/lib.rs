@@ -373,3 +373,18 @@ pub use galerkin::{
 
 #[cfg(test)]
 mod failopen_probe;
+
+/// Distance in units in the last place between two finite doubles of the
+/// same sign, for test pins that must hold across BLAS and libm builds.
+#[cfg(test)]
+pub(crate) fn ulps_apart(a: f64, b: f64) -> u64 {
+    let key = |x: f64| {
+        let bits = x.to_bits() as i64;
+        if bits < 0 {
+            i64::MIN - bits
+        } else {
+            bits
+        }
+    };
+    key(a).abs_diff(key(b))
+}
