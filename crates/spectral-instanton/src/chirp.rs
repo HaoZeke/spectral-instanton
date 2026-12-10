@@ -803,6 +803,10 @@ fn trusted_sigma(poles: &[TrustedPole], u_star: f64, theta_star: f64) -> Option<
 
 #[cfg(test)]
 mod tests {
+    /// Units in the last place a pinned value may move between BLAS and libm
+    /// builds.
+    const PIN_ULPS: u64 = 1 << 12;
+
     use super::*;
 
     fn maps() -> Vec<ChirpMap> {
@@ -1686,7 +1690,11 @@ mod tests {
             sample_on_chebyshev(k_count * 2, &series_one).expect("fine");
         let gap = refined_gap(&nodes, &samples, &fine_nodes, &fine_samples, &series_one);
         // 6.320896706339996, the barycentric gap of this geometric cosine.
-        assert_eq!(gap.to_bits(), 4_618_802_715_440_217_954);
+        let pin = f64::from_bits(4_618_802_715_440_217_954);
+        assert!(
+            crate::ulps_apart(gap, pin) <= PIN_ULPS,
+            "gap {gap:e} against {pin:e}"
+        );
         let mut two = vec![0.0; k_count * 2];
         for k in 0..k_count {
             two[k * 2] = one[k];
@@ -1857,10 +1865,24 @@ mod tests {
         assert_eq!(width.support, 8);
         assert!(width.residual <= allowance.get());
         // σ = 0.9494419606842784 at θ* whose bits are 0x3fe2152a8474a28a.
-        assert_eq!(width.map.sigma.to_bits(), 4_606_727_032_465_971_675);
-        assert_eq!(width.map.theta_star.to_bits(), 0x3fe2152a8474a28a);
+        for (got, pin) in [
+            (width.map.sigma, 4_606_727_032_465_971_675_u64),
+            (width.map.theta_star, 0x3fe2152a8474a28a),
+        ] {
+            let pin = f64::from_bits(pin);
+            assert!(
+                crate::ulps_apart(got, pin) <= PIN_ULPS,
+                "{got:e} against {pin:e}"
+            );
+        }
         // Node-fit residual plus the accepted refinement gap.
-        assert_eq!(width.residual.to_bits(), 0x3f33a4b511397800);
+        let pin = f64::from_bits(0x3f33a4b511397800);
+        assert!(
+            crate::ulps_apart(width.residual, pin) <= PIN_ULPS,
+            "residual {:e} ({:x}) against {pin:e}",
+            width.residual,
+            width.residual.to_bits()
+        );
         let fitted = pole_fitted_map(&both, k_count, &[1.0, 1.0], &grid, allowance).expect("map");
         assert_eq!(fitted.sigma, width.map.sigma);
         assert_eq!(fitted.theta_star, width.map.theta_star);

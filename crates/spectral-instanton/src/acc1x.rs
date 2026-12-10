@@ -1997,6 +1997,47 @@ struct MorseGrid {
     y_max: f64,
 }
 
+/// Nodes and weights on `u ∈ (0, energy_span)` for the thermal integral.
+///
+/// Each excited channel opens with a square-root kink at
+/// `u = β (ε_n − ε_0)`, so the interval is cut there and every piece gets
+/// Gauss–Legendre panels of [`MORSE_PANEL_ORDER`] points, as many as
+/// `energy_nodes` spread in proportion to the piece's length.
+fn threshold_panels(
+    grid: &MorseGrid,
+    channels: &MorseChannels,
+    beta: f64,
+) -> Result<Vec<(f64, f64)>, SiError> {
+    let span = grid.energy_span;
+    let mut cuts = vec![0.0];
+    for &eps in &channels.eps[1..] {
+        let u = beta * (eps - channels.eps[0]);
+        if u > 0.0 && u < span {
+            cuts.push(u);
+        }
+    }
+    cuts.push(span);
+    cuts.sort_by(f64::total_cmp);
+    let panels = (grid.energy_nodes / MORSE_PANEL_ORDER).max(1);
+    let rule = crate::golden::gauss_legendre(MORSE_PANEL_ORDER)?;
+    let mut nodes = Vec::with_capacity(grid.energy_nodes + cuts.len() * MORSE_PANEL_ORDER);
+    for pair in cuts.windows(2) {
+        let (lo, hi) = (pair[0], pair[1]);
+        let count = ((panels as f64 * (hi - lo) / span).ceil() as usize).max(1);
+        let width = (hi - lo) / count as f64;
+        for panel in 0..count {
+            let left = lo + width * panel as f64;
+            for (phi, w) in rule.phi.iter().zip(&rule.weight) {
+                nodes.push((left + width * phi, width * w));
+            }
+        }
+    }
+    Ok(nodes)
+}
+
+/// Points per Gauss–Legendre panel of the Eckart–Morse thermal integral.
+const MORSE_PANEL_ORDER: usize = 8;
+
 fn morse_rate(sigma: Option<f64>, grid: &MorseGrid) -> Result<ScatteringRate, SiError> {
     let paper = paper_eckart();
     let beta = paper.beta();
@@ -2011,10 +2052,8 @@ fn morse_rate(sigma: Option<f64>, grid: &MorseGrid) -> Result<ScatteringRate, Si
         paper.chi_inf,
     )?;
     let dvr_bar = dvr_ln_bar(beta, channels.ground_miss)?;
-    let du = grid.energy_span / grid.energy_nodes as f64;
     let mut accumulator = 0.0;
-    for index in 0..grid.energy_nodes {
-        let u = (index as f64 + 0.5) * du;
+    for (u, weight_u) in threshold_panels(grid, &channels, beta)? {
         let energy = channels.eps[0] + u / beta;
         let (log_derivative, x) = propagate_log_derivative(
             energy,
@@ -2039,9 +2078,9 @@ fn morse_rate(sigma: Option<f64>, grid: &MorseGrid) -> Result<ScatteringRate, Si
         if !weight.is_finite() {
             return Err(SiError::value("a coupled Boltzmann weight was not finite"));
         }
-        accumulator += weight;
+        accumulator += weight_u * weight;
     }
-    let integral = accumulator * du / beta;
+    let integral = accumulator / beta;
     let partition = morse_partition(beta, paper.omega, paper.chi_inf)?;
     let reactant = (paper.mass / (2.0 * PI * beta)).sqrt() * partition;
     let rate = integral / (2.0 * PI * reactant);
@@ -2071,32 +2110,15 @@ fn closed_channel_wing_limit(mass: f64, omega: f64) -> Result<f64, SiError> {
     Ok(limit)
 }
 
-/// Wing step paired with `h_wing` for a convergence bar. Both steps are at
-/// most `limit`. Doubling is used when the doubled step still fits; otherwise
-/// the comparison is half the reported step.
-fn bounding_wing_step(h_wing: f64, limit: f64) -> Result<f64, SiError> {
-    if !(h_wing > 0.0) || !h_wing.is_finite() || !(limit > 0.0) || !limit.is_finite() {
-        return Err(SiError::value("wing step"));
-    }
-    if h_wing > limit {
-        return Err(SiError::acc1x(Acc1xRefusal::WingStepNotABound {
-            step: h_wing,
-            limit,
-        }));
-    }
-    let doubled = h_wing * 2.0;
-    if doubled <= limit {
-        return Ok(doubled);
-    }
-    let finer = h_wing * 0.5;
-    if !(finer > 0.0) || !finer.is_finite() || finer > limit {
-        return Err(SiError::acc1x(Acc1xRefusal::WingStepNotABound {
-            step: h_wing,
-            limit,
-        }));
-    }
-    Ok(finer)
-}
+/// Asymptotic Morse channels kept by the oracle. The `χ₀` ground level in
+/// the first `n` `χ_∞` eigenstates misses the exact level by `β` times
+/// 6.2e−4 at `n = 6`, 9.4e−5 at 8 and 3.6e−6 at 12 in `ln κ`, so the
+/// oracle keeps 16 and bounds the truncation by the gap to 12.
+const MORSE_CHANNELS: usize = 16;
+const MORSE_COMPARED_CHANNELS: usize = 12;
+/// Sinc-DVR points on `y`; the bar carries the gap to [`MORSE_COARSE_Y_POINTS`].
+const MORSE_Y_POINTS: usize = 240;
+const MORSE_COARSE_Y_POINTS: usize = 180;
 
 fn paper_morse_grid(sigma: Option<f64>) -> MorseGrid {
     let paper = paper_eckart();
@@ -2120,46 +2142,86 @@ fn paper_morse_grid(sigma: Option<f64>) -> MorseGrid {
         h_fine: 0.025,
         h_wing,
         xmax,
-        energy_nodes: 32,
+        energy_nodes: 96,
         energy_span: 36.0,
-        channels: 6,
-        y_points: 120,
+        channels: MORSE_CHANNELS,
+        y_points: MORSE_Y_POINTS,
         y_min: -8.0,
         y_max: 28.0,
     }
 }
 
-/// Step grid used to bound `fine`. Every wing step in the pair is at most
-/// `1/√(2 m ω)`. When doubling the wing would pass that limit, both steps
-/// are halved instead, and that shorter step is still a bound.
-fn step_comparison_grid(fine: &MorseGrid, limit: f64) -> Result<MorseGrid, SiError> {
-    if fine.h_wing > limit {
-        return Err(SiError::acc1x(Acc1xRefusal::WingStepNotABound {
-            step: fine.h_wing,
-            limit,
-        }));
+/// `ln κ(σ_e → ∞) − ln κ(uncoupled)`, exact.
+///
+/// A wide Gaussian makes the channels adiabatic: channel `n` sees the
+/// Eckart barrier on a plateau `ε_n(χ₀) − ε_n(χ_∞)` that extends over
+/// `|x| ≲ σ_e`, so its transmission is the Eckart one at `E − ε_n(χ₀)`.
+/// Since `χ₀ > χ_∞` lowers every level, the plateau is a well, and a
+/// channel whose asymptotic threshold `ε_n(χ_∞)` lies above `E` carries no
+/// flux from the reactant:
+///
+/// ```text
+/// κ(∞)/κ(0) = Σ_n e^{−βε_n(χ₀)} ∫_{Δ_n}^∞ P(E′) e^{−βE′} dE′
+///             / [Q(χ_∞) ∫_0^∞ P(E′) e^{−βE′} dE′],
+/// Δ_n = ε_n(χ_∞) − ε_n(χ₀).
+/// ```
+///
+/// Without the closed strip `0 < E′ < Δ_n` the ratio would be
+/// `Q(χ₀)/Q(χ_∞)`, which at `β = 2β_c` overstates `ln κ` by `1.7 × 10⁻⁴`:
+/// deep tunnelling weights the lowest energies, where the strip sits. The
+/// coupled rate approaches the exact ratio as `1/σ_e²`. Both integrals use
+/// the closed Eckart transmission on 400 Gauss–Legendre panels of 64 points
+/// over `βE′ ∈ (βΔ_n, βΔ_n + 60)`.
+pub fn eckart_morse_adiabatic_ln_ratio() -> Result<f64, SiError> {
+    let paper = paper_eckart();
+    let beta = paper.beta();
+    let (m, a, v0) = (paper.mass, paper.width, paper.barrier());
+    let delta = (2.0 * m * v0 * a * a - 0.25).sqrt();
+    let closed = (PI * delta).cosh().powi(2);
+    let transmission = |e: f64| {
+        let s = (PI * (2.0 * m * e).sqrt() * a).sinh().powi(2);
+        s / (s + closed)
+    };
+    let rule = crate::golden::gauss_legendre(64)?;
+    let thermal = |lower: f64| {
+        let (panels, span) = (400usize, 60.0);
+        let width = span / panels as f64;
+        let mut sum = 0.0;
+        for p in 0..panels {
+            for (phi, w) in rule.phi.iter().zip(&rule.weight) {
+                let u = lower + (p as f64 + phi) * width;
+                sum += width * w * (-u).exp() * transmission(u / beta);
+            }
+        }
+        sum
+    };
+    let levels = |chi: f64| -> Vec<f64> {
+        (0..)
+            .map(|n| n as f64 + 0.5)
+            .take_while(|x| *x < 0.5 / chi)
+            .map(|x| paper.omega * (x - chi * x * x))
+            .collect()
+    };
+    let (inner, outer) = (levels(paper.chi_0), levels(paper.chi_inf));
+    let reactant: f64 = outer.iter().map(|e| (-beta * e).exp()).sum();
+    let mut numerator = 0.0;
+    for (n, e0) in inner.iter().enumerate() {
+        let Some(e_inf) = outer.get(n) else { break };
+        let gap = (e_inf - e0).max(0.0);
+        // The strip lower limit shifts the Boltzmann factor by e^{−βΔ_n}.
+        numerator += (-beta * e0).exp() * thermal(beta * gap);
     }
-    let compared = bounding_wing_step(fine.h_wing, limit)?;
-    let mut grid = *fine;
-    if compared > fine.h_wing {
-        grid.h_wing = compared;
-        grid.h_fine *= 2.0;
-    } else {
-        grid.h_wing = compared;
-        grid.h_fine *= 0.5;
+    let ratio = numerator / (reactant * thermal(0.0));
+    if !(ratio > 0.0 && ratio.is_finite()) {
+        return Err(SiError::value("the adiabatic ratio was not positive"));
     }
-    if grid.h_wing > limit {
-        return Err(SiError::acc1x(Acc1xRefusal::WingStepNotABound {
-            step: grid.h_wing,
-            limit,
-        }));
-    }
-    Ok(grid)
+    Ok(ratio.ln())
 }
 
 /// Coupled-channel log-derivative rate at one `σ_e` (`None` is the uncoupled
-/// Eckart–Morse product). The bar is the sum of the step, range, quadrature
-/// and channel-count gaps on `ln κ`, plus `β` times the DVR ground-state miss.
+/// Eckart–Morse product). The bar is the sum of the step, range, quadrature,
+/// channel-count and DVR-grid gaps on `ln κ`, plus `β` times the DVR
+/// ground-state miss.
 /// The oracle is uncertified: `bar` is not a certified instanton rate.
 pub fn converged_eckart_morse(sigma: Option<f64>) -> Result<ScatteringRate, SiError> {
     if let Some(value) = sigma {
@@ -2174,8 +2236,17 @@ pub fn converged_eckart_morse(sigma: Option<f64>) -> Result<ScatteringRate, SiEr
             limit,
         }));
     }
+    // The propagator holds the potential constant over each step, so
+    // `ln κ(h) = ln κ + c h² + O(h⁴)`. Richardson on `(h/2, h/4)` is the
+    // reported value; its change from Richardson on `(h, h/2)` is the step
+    // bar, which carries the `h⁴` term the single extrapolation leaves.
     let base = morse_rate(sigma, &fine)?;
-    let step = morse_rate(sigma, &step_comparison_grid(&fine, limit)?)?;
+    let half = halved_grid(&fine);
+    let halved = morse_rate(sigma, &half)?;
+    let quartered = morse_rate(sigma, &halved_grid(&half))?;
+    let coarse_extrapolant = halved.ln_kappa + (halved.ln_kappa - base.ln_kappa) / 3.0;
+    let ln_kappa = quartered.ln_kappa + (quartered.ln_kappa - halved.ln_kappa) / 3.0;
+    let correction = ln_kappa - coarse_extrapolant;
     let mut shorter = fine.clone();
     shorter.xmax *= 0.75;
     let range = morse_rate(sigma, &shorter)?;
@@ -2183,20 +2254,38 @@ pub fn converged_eckart_morse(sigma: Option<f64>) -> Result<ScatteringRate, SiEr
     fewer.energy_nodes /= 2;
     let quadrature = morse_rate(sigma, &fewer)?;
     let mut dropped = fine.clone();
-    dropped.channels = 4;
+    dropped.channels = MORSE_COMPARED_CHANNELS;
     let channels = morse_rate(sigma, &dropped)?;
+    let mut coarse = fine.clone();
+    coarse.y_points = MORSE_COARSE_Y_POINTS;
+    let dvr = morse_rate(sigma, &coarse)?;
     let bar = sum_abs(&[
-        base.ln_kappa - step.ln_kappa,
+        correction,
         base.ln_kappa - range.ln_kappa,
         base.ln_kappa - quadrature.ln_kappa,
         base.ln_kappa - channels.ln_kappa,
+        base.ln_kappa - dvr.ln_kappa,
         base.bar,
     ])?;
+    let rate = paper_tst_rate()? * ln_kappa.exp();
+    if !(rate > 0.0) || !rate.is_finite() {
+        return Err(SiError::value(
+            "the extrapolated coupled rate was not positive",
+        ));
+    }
     Ok(ScatteringRate {
-        rate: base.rate,
-        ln_kappa: base.ln_kappa,
+        rate,
+        ln_kappa,
         bar,
     })
+}
+
+/// Both steps halved; a shorter step is always inside the wing limit.
+fn halved_grid(fine: &MorseGrid) -> MorseGrid {
+    let mut grid = *fine;
+    grid.h_fine *= 0.5;
+    grid.h_wing *= 0.5;
+    grid
 }
 
 /// One-energy transmission of the uncoupled coupled-channel propagator, for
@@ -2760,36 +2849,23 @@ mod tests {
     }
 
     #[test]
-    fn a_wing_step_longer_than_the_closed_channel_limit_is_the_named_variant() {
+    fn every_oracle_step_stays_inside_the_closed_channel_limit() {
         let paper = paper_eckart();
         let limit = closed_channel_wing_limit(paper.mass, paper.omega).unwrap();
-        match bounding_wing_step(0.4, limit) {
-            Err(SiError::Acc1x(Acc1xRefusal::WingStepNotABound { step, limit: got })) => {
-                assert_eq!(step, 0.4);
-                assert_eq!(got, limit);
-                assert!(step > got);
-            }
-            other => panic!("expected WingStepNotABound, got {other:?}"),
+        for sigma in [
+            None,
+            Some(0.25),
+            Some(1.0),
+            Some(8.0),
+            Some(16.0),
+            Some(256.0),
+        ] {
+            let grid = paper_morse_grid(sigma);
+            assert!(grid.h_wing <= limit, "{sigma:?} reported {}", grid.h_wing);
+            let halved = halved_grid(&grid);
+            assert!((halved.h_wing - 0.5 * grid.h_wing).abs() <= 1.0e-15);
+            assert!((halved.h_fine - 0.5 * grid.h_fine).abs() <= 1.0e-15);
         }
-        let wide = paper_morse_grid(Some(8.0));
-        let compared = step_comparison_grid(&wide, limit).unwrap();
-        assert!(wide.h_wing <= limit, "reported {}", wide.h_wing);
-        assert!(compared.h_wing <= limit, "comparison {}", compared.h_wing);
-        assert!(
-            (compared.h_wing - wide.h_wing * 0.5).abs() <= 1.0e-12,
-            "comparison {} reported {}",
-            compared.h_wing,
-            wide.h_wing
-        );
-        let capped = paper_morse_grid(Some(16.0));
-        let compared_cap = step_comparison_grid(&capped, limit).unwrap();
-        assert!(capped.h_wing <= limit);
-        assert!(compared_cap.h_wing <= limit);
-        assert!((compared_cap.h_wing - capped.h_wing * 0.5).abs() <= 1.0e-12);
-        let narrow = paper_morse_grid(Some(1.0));
-        let doubled = step_comparison_grid(&narrow, limit).unwrap();
-        assert!((doubled.h_wing - narrow.h_wing * 2.0).abs() <= 1.0e-12);
-        assert!(doubled.h_wing <= limit);
     }
 
     #[test]
@@ -2998,7 +3074,6 @@ mod tests {
         )
         .unwrap();
         let dvr = dvr_ln_bar(paper.beta(), sampled.ground_miss).unwrap();
-        let limit = closed_channel_wing_limit(paper.mass, paper.omega).unwrap();
         let base = morse_rate(None, &fine).unwrap();
         assert!(
             (base.bar - dvr).abs() <= 1.0e-18,
@@ -3006,7 +3081,11 @@ mod tests {
             base.bar,
             dvr
         );
-        let step = morse_rate(None, &step_comparison_grid(&fine, limit).unwrap()).unwrap();
+        let half = halved_grid(&fine);
+        let halved = morse_rate(None, &half).unwrap();
+        let quartered = morse_rate(None, &halved_grid(&half)).unwrap();
+        let extrapolated = quartered.ln_kappa + (quartered.ln_kappa - halved.ln_kappa) / 3.0;
+        let correction = extrapolated - (halved.ln_kappa + (halved.ln_kappa - base.ln_kappa) / 3.0);
         let mut shorter = fine;
         shorter.xmax *= 0.75;
         let range = morse_rate(None, &shorter).unwrap();
@@ -3014,32 +3093,89 @@ mod tests {
         fewer.energy_nodes /= 2;
         let quadrature = morse_rate(None, &fewer).unwrap();
         let mut dropped = fine;
-        dropped.channels = 4;
+        dropped.channels = MORSE_COMPARED_CHANNELS;
         let channels = morse_rate(None, &dropped).unwrap();
-        let gaps = sum_abs(&[
-            base.ln_kappa - step.ln_kappa,
+        let mut coarse = fine;
+        coarse.y_points = MORSE_COARSE_Y_POINTS;
+        let grid = morse_rate(None, &coarse).unwrap();
+        let gaps = [
+            correction,
             base.ln_kappa - range.ln_kappa,
             base.ln_kappa - quadrature.ln_kappa,
             base.ln_kappa - channels.ln_kappa,
-        ])
-        .unwrap();
-        let with_miss = sum_abs(&[
-            base.ln_kappa - step.ln_kappa,
-            base.ln_kappa - range.ln_kappa,
-            base.ln_kappa - quadrature.ln_kappa,
-            base.ln_kappa - channels.ln_kappa,
-            base.bar,
-        ])
-        .unwrap();
-        assert!(with_miss > gaps + 0.5 * dvr, "with {with_miss} gaps {gaps}");
+            base.ln_kappa - grid.ln_kappa,
+        ];
+        let with_miss = sum_abs(&[gaps[0], gaps[1], gaps[2], gaps[3], gaps[4], base.bar]).unwrap();
         let reported = converged_eckart_morse(None).unwrap();
         assert!(
-            (reported.bar - with_miss).abs() <= 1.0e-9,
-            "reported {} with the miss {} without {} dvr {}",
+            (reported.bar - with_miss).abs() <= 1.0e-12,
+            "reported {} with the miss {} dvr {}",
             reported.bar,
             with_miss,
-            gaps,
             dvr
+        );
+        assert!(
+            (reported.ln_kappa - extrapolated).abs() <= 1.0e-12,
+            "reported {} extrapolated {}",
+            reported.ln_kappa,
+            extrapolated
+        );
+    }
+
+    #[test]
+    fn the_oracle_step_error_is_second_order() {
+        let fine = paper_morse_grid(None);
+        let first = morse_rate(None, &fine).unwrap().ln_kappa;
+        let half = halved_grid(&fine);
+        let second = morse_rate(None, &half).unwrap().ln_kappa;
+        let third = morse_rate(None, &halved_grid(&half)).unwrap().ln_kappa;
+        let ratio = (second - first) / (third - second);
+        assert!(ratio > 3.5 && ratio < 4.5, "ratio {ratio}");
+    }
+
+    #[test]
+    fn a_wide_coupling_reaches_the_adiabatic_limit() {
+        let limit = eckart_morse_adiabatic_ln_ratio().unwrap();
+        let uncoupled = converged_eckart_morse(None).unwrap();
+        let wide = converged_eckart_morse(Some(256.0)).unwrap();
+        let shift = wide.ln_kappa - uncoupled.ln_kappa;
+        let bar = wide.bar + uncoupled.bar;
+        assert!(
+            (shift - limit).abs() <= bar,
+            "shift {shift:.8} limit {limit:.8} bar {bar:.2e}"
+        );
+    }
+
+    #[test]
+    fn the_uncoupled_oracle_is_the_exact_eckart_factor() {
+        // The uncoupled row is separable: ln κ is the one-dimensional Eckart
+        // factor, here from its closed transmission on 240 Gauss–Legendre
+        // panels of 64 points on u ∈ (0, 60).
+        let paper = paper_eckart();
+        let (m, a, v0) = (paper.mass, paper.width, paper.barrier());
+        let beta = paper.beta();
+        let delta = (2.0 * m * v0 * a * a - 0.25).sqrt();
+        let transmission = |e: f64| {
+            let s = (PI * (2.0 * m * e).sqrt() * a).sinh().powi(2);
+            s / (s + (PI * delta).cosh().powi(2))
+        };
+        let rule = crate::golden::gauss_legendre(64).unwrap();
+        let mut integral = 0.0;
+        for panel in 0..240 {
+            let lo = 0.25 * panel as f64;
+            for (phi, w) in rule.phi.iter().zip(&rule.weight) {
+                let u = lo + 0.25 * phi;
+                integral += 0.25 * w * (-u).exp() * transmission(u / beta);
+            }
+        }
+        let rate = integral / beta / (2.0 * PI * (m / (2.0 * PI * beta)).sqrt());
+        let exact = (rate / paper_tst_rate().unwrap()).ln();
+        let oracle = converged_eckart_morse(None).unwrap();
+        assert!(
+            (oracle.ln_kappa - exact).abs() <= oracle.bar,
+            "oracle {} exact {exact} bar {:.2e}",
+            oracle.ln_kappa,
+            oracle.bar
         );
     }
 }

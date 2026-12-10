@@ -5057,7 +5057,7 @@ struct DiagonalGaps {
 /// certificate rests on.
 const CERTIFYING_RATIOS: usize = 3;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 enum DiagonalStep {
     /// Certify the extrapolant just computed. `level` is that level.
     Certify {
@@ -5377,6 +5377,24 @@ fn held_contraction_ratio(previous: &[f64], held: usize, latest: f64) -> Option<
 /// bar as that noise. The stored bar is the tail when the tail is larger,
 /// and half the gap when the half is larger, so the certificate never
 /// quotes a remainder below the tail.
+/// Rounding floor of the extrapolated log-determinant: unit roundoff times
+/// the condition number of the sector products plus the magnitude of the
+/// value, amplified by the Lebesgue constant `Σ|ℓᵢ(0)|` of the polynomial
+/// extrapolation in `h²` through `nodes`.
+fn extrapolation_roundoff_floor(nodes: &[f64], cond: f64, value: f64) -> f64 {
+    let mut lebesgue = 0.0;
+    for (i, &hi) in nodes.iter().enumerate() {
+        let mut weight = 1.0_f64;
+        for (j, &hj) in nodes.iter().enumerate() {
+            if i != j {
+                weight *= hj / (hj - hi);
+            }
+        }
+        lebesgue += weight.abs();
+    }
+    f64::EPSILON * lebesgue * (cond.max(1.0) + value.abs())
+}
+
 fn advertised_gap_bar(tail: f64, gap: f64) -> f64 {
     let half = 0.5 * gap;
     if tail > half {
@@ -5525,10 +5543,11 @@ where
                 // radius of Störmer's series, and both carry the same error.
                 let gap = precise((table[0] - previous).abs());
                 eprintln!(
-                    "sector determinant level {level}: {n_steps} panels, extrapolant {:.12e}, gap {gap:.3e}",
+                    "sector determinant level {level}: {n_steps} panels, extrapolant {:.12e}, gap {gap:.3e}, cond {dirichlet_cond:.3e}/{neumann_cond:.3e}",
                     precise(table[0])
                 );
-                match gaps.observe(gap, tol, level) {
+                let step = gaps.observe(gap, tol, level);
+                match step {
                     DiagonalStep::Certify {
                         bar,
                         level: certified,
@@ -5570,12 +5589,53 @@ where
                     DiagonalStep::NonFinite => {
                         return Err(SiError::sector(SectorRefusal::NonFiniteGap { level }));
                     }
-                    DiagonalStep::Unbounded { floor } => {
-                        break 'levels (level, gap, floor);
-                    }
-                    DiagonalStep::Stall => {
+                    DiagonalStep::Unbounded { .. } | DiagonalStep::Stall => {
+                        // A gap that rises, or falls off the geometric
+                        // series, is rounding once both it and the gap
+                        // before it sit under the floor that the
+                        // conditioning of the sector products and the
+                        // extrapolation weights set. Below `tol` nothing more
+                        // is needed; above it, double precision cannot do
+                        // better, so the extrapolant is certified with the
+                        // floor as its bar as long as that floor stays inside
+                        // the rate certification bar. A larger floor marks a
+                        // near-singular block, which refines the grid.
+                        let nodes: Vec<f64> = h2.iter().map(|h| precise(*h)).collect();
+                        let roundoff = extrapolation_roundoff_floor(
+                            &nodes,
+                            dirichlet_cond.max(neumann_cond),
+                            precise(table[0]),
+                        );
+                        if roundoff <= tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR)
+                            && gap <= roundoff
+                            && gaps.last <= roundoff
+                            && dirichlet_cond.is_finite()
+                            && neumann_cond.is_finite()
+                            && kink_schur_abs.is_finite()
+                        {
+                            eprintln!(
+                                "sector determinant level {level}: gap {gap:.3e} after {:.3e} under the roundoff floor {roundoff:.3e}",
+                                gaps.last
+                            );
+                            let raw = -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
+                                + problem.removed as f64 * problem.beta.ln();
+                            let bar = summed_sector_bar(roundoff, prop.ln_bar)?;
+                            return Ok(SectorDet {
+                                raw,
+                                bar,
+                                products: prop.products,
+                                levels: level,
+                                coarse_steps: coarse,
+                                dirichlet_cond: Some(dirichlet_cond),
+                                neumann_cond: Some(neumann_cond),
+                                kink_schur_abs: Some(kink_schur_abs),
+                            });
+                        }
+                        if let DiagonalStep::Unbounded { floor } = step {
+                            break 'levels (level, gap, floor);
+                        }
                         return Err(SiError::runtime(format!(
-                            "the sector extrapolation stopped converging at level {level}: gap {gap:.3e} after {:.3e}",
+                            "the sector extrapolation stopped converging at level {level}: gap {gap:.3e} after {:.3e}, roundoff floor {roundoff:.3e}, tolerance {tol:.3e}",
                             gaps.last
                         )));
                     }

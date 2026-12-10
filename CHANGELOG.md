@@ -4,6 +4,25 @@ The notes are built from `newsfragments/` with towncrier.
 
 <!-- towncrier release notes start -->
 
+## spectral-instanton 0.6.0 (2026-12-10)
+
+### Features
+
+- `GreenTransfer` contracts the quartic, tadpole and sunset sums of a block cyclic tridiagonal Hill operator in a covariance gauge whose transfers have norm at most one, so the prefix never grows on a stiff orbit. The anchor node and any signed low-rank border join as extra columns, and `contract_chunked` splits the chain into pieces contracted in parallel and joined exactly. `forced_orbit_laplacian` checks that the Laplacian of the Hill log determinant along forced orbits is the quartic minus tadpole minus sunset sum. The `si-green-transfer` driver times it against the chain length and the thread count.
+- `GreenTransfer::contract_radial_pairs` contracts a chain whose vertices are radial pair terms `f(|x_i − x_j|²)` through the pair covariance and response, with the cubic vertex as five exact signed cubes per pair, so the local `d³` and `d⁴` tensors are never formed. A chunked piece moves its suffix through the factored vertex, every mode product acts only on the leading `d × d` block of the transfer, and the constructor is linear in the chain length: on 16 cores the contraction of 32768 nodes takes 0.23 s against 8.5 s for the first one-pass version.
+- `NormalForm::thermal_trace` and `thermal_ratio` sum every transverse occupation of the block thermal transform in closed form.
+- `matched_molecule` runs the matched thermal transform on a molecular surface at leading order. `pes_normal_form` builds the saddle normal form from central differences of exact Hessian–vector products extrapolated in the step, and `LeadingPrimitive` inverts every orbit of a bounce family through the stationary point of the energy integral, with the transverse partition function divided out at the canonical `τ`. The `si-matched-cbe` driver runs it on the H + CH₄ surface from 200 to 460 K.
+- `saddle_thermal_form` keeps the purely transverse cubic out of the generator and adds its second-order thermal effect through the imaginary-time Duhamel integral, so a 2:1 transverse resonance, exact or near, enters the block thermal ratio as a finite term. Away from resonance it equals the eliminated form.
+
+### Fixes
+
+- Tests that pinned exact bits of values computed through BLAS now compare in units in the last place, or relatively where the value is a small difference, so they hold across BLAS builds.
+- The coupled Eckart–Morse oracle extrapolates its step on two levels, integrates in energy on Gauss–Legendre panels cut at the channel thresholds, and carries 16 channels against 12 and 240 grid points against 180. Its uncoupled row now meets the closed-form Eckart factor to 9e-9, and `eckart_morse_adiabatic_ln_ratio` is the exact wide-coupling shift: channels closed in the reactant carry no flux, which the ratio of Morse partition functions had counted, 1.7e-4 too high in `ln κ`. The oracle reaches that limit as `1/σ_e²` to 9e-8.
+- The high-frequency symbol tail of the chirped Hill determinant uses the full projected perturbation at each node: its off-diagonal entries enter at second order and were dropped. `symbol_tail` sums it exactly through Hurwitz sums with no peel count, no cutoff on the symbol and no difference step, and refuses a shifted symbol that is not positive instead of skipping it. `euler_maclaurin_wkb_tail` and `euler_maclaurin_wkb_tail_order3` are removed.
+- `symbol_tail` sums the regularised orders above `L` as a series over words in the perturbation, with every word of fewer than `m` letters `A` removed by a recurrence and the scale `‖A‖^m` kept apart, and stops on a majorant of all remaining terms. The previous series stopped at a coefficient that vanished, and the difference of the spectra of `B` and `B + A` returned a positive order-2 tail for a small perturbation.
+- The sector determinant certifies an extrapolant whose diagonal gap stalls or leaves the geometric series under the rounding floor set by the conditioning of the sector products and the Lebesgue constant of the extrapolation set, with that floor as its bar, as long as the floor stays inside the rate certification bar. The proton barrier at 50 K now returns a rate there instead of refusing.
+
+
 ## spectral-instanton 0.5.0 (2026-12-10)
 
 ### Features
