@@ -432,6 +432,56 @@ mod tests {
     }
 
     #[test]
+    fn transverse_channels_match_the_shifted_channel_sum() {
+        // V = V₀ sech² x + ω²y²/2: exact K = K_Eckart(τ) Σ_n e^{−τω(n+½)}.
+        let omega = 0.9_f64;
+        let nf = saddle_normal_form(lambda(), &[omega], &[0.0; 8], &{
+            let mut q = [0.0; 16];
+            q[0] = 16.0 * V0;
+            q
+        })
+        .unwrap();
+        let blocks = nf.blocks(80);
+        let root2 = 2.0_f64.sqrt();
+        let w1 = |d: f64| std::f64::consts::PI * root2 / (1.0 - d).sqrt();
+        let w2 = |d: f64| 0.5 * std::f64::consts::PI * root2 / (1.0 - d).powf(1.5);
+        let sum = |t: f64, r: i32| -> f64 {
+            (0..200)
+                .map(|n| (n as f64 + 0.5).powi(r) * (-t * omega * (n as f64 + 0.5)).exp())
+                .sum()
+        };
+        let first_eckart = std::f64::consts::PI / (4.0 * root2);
+        let lead = |d: f64| sum(w1(d), 0);
+        let first = |d: f64| lead(d) * first_eckart - 0.5 * w2(d) * omega * omega * sum(w1(d), 2);
+        let prim = Primitive {
+            action: &action,
+            leading: &lead,
+            first: &first,
+            depth: V0 * (1.0 - 1e-9),
+        };
+        let slope = -w2(0.0) * omega * sum(w1(0.0), 1);
+        for gap in endpoint_mismatch(&blocks, lambda(), &prim, w2(0.0), slope) {
+            assert!(gap.abs() < 1e-12, "{gap:e}");
+        }
+        let c = TWO_PI / lambda();
+        let mut worst = Vec::new();
+        for hbar in [0.16, 0.08, 0.04] {
+            let mut w = 0.0_f64;
+            for r in [0.8, 0.95, 1.0, 1.05, 1.3] {
+                let tau = r * c;
+                let reference = exact(tau, hbar) * sum(tau, 0);
+                let k = matched_thermal(&blocks, lambda(), tau, hbar, &prim, 4000).unwrap();
+                w = w.max((k.total / reference - 1.0).abs());
+            }
+            worst.push(w);
+        }
+        for pair in worst.windows(2) {
+            let ratio = pair[0] / pair[1];
+            assert!(ratio > 3.3 && ratio < 4.7, "{worst:?}");
+        }
+    }
+
+    #[test]
     fn the_amplitude_inversion_undoes_the_laplace_correction() {
         // W = 2d² + 0.3d³ + 0.1d⁴ near d = 1, A₀ = 1 + 0.2d + 0.1d², A₁ chosen.
         let w = |d: f64| 2.0 * d * d + 0.3 * d.powi(3) + 0.1 * d.powi(4);
