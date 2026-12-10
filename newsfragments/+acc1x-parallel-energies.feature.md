@@ -1,1 +1,0 @@
-The coupled Eckart–Morse oracle propagates its energies in parallel and sums them afterwards in panel order, so the record is bit-identical at any thread count and a refusal names the first failing energy. The full `si-acc1x` record takes 316 s on 16 cores.
