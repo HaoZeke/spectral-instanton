@@ -19,6 +19,7 @@ mod acc1x;
 mod action;
 mod cartesian;
 mod cbe;
+pub mod cbe_ring;
 pub mod flags;
 mod certified_math;
 mod climb;

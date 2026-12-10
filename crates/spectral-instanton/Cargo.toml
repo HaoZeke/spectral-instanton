@@ -188,6 +188,10 @@ name = "si-acc1x"
 path = "src/bin/si_acc1x.rs"
 
 [[bin]]
+name = "si-cbe-ring"
+path = "src/bin/si_cbe_ring.rs"
+
+[[bin]]
 name = "si-hpc-scaling"
 path = "src/bin/si_hpc_scaling.rs"
 required-features = ["capnp-wire"]
