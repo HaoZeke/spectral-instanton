@@ -119,6 +119,10 @@ path = "src/bin/si_cpmd_point.rs"
 required-features = ["con"]
 
 [[bin]]
+name = "si-nlo-evidence"
+path = "src/bin/si_nlo_evidence.rs"
+
+[[bin]]
 name = "si-same-host"
 path = "src/bin/si_same_host.rs"
 
