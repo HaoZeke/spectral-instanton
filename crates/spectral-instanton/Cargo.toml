@@ -155,6 +155,10 @@ name = "si-goswami-factor"
 path = "src/bin/si_goswami_factor.rs"
 
 [[bin]]
+name = "si-matched-cbe"
+path = "src/bin/si_matched_cbe.rs"
+
+[[bin]]
 name = "si-fluctuation-factor"
 path = "src/bin/si_fluctuation_factor.rs"
 

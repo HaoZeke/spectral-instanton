@@ -104,6 +104,7 @@ mod next_order;
 mod pinned_flux;
 mod reaction_measure;
 pub mod symbol_tail;
+mod matched_molecule;
 mod matched_thermal;
 mod qnf;
 mod resonant_blocks;
@@ -111,6 +112,10 @@ mod scattering_composition;
 mod semiseparable;
 pub use reaction_measure::{
     compression_rank, cumulative_certificate, lanczos, log_laplace, thermal_bracket, Atoms, Jacobi,
+};
+pub use matched_molecule::{
+    log_partition, matched_leading, pes_normal_form, ClampedSpline, FamilyNode, LeadingPrimitive,
+    MolecularMatched, PesNormalForm,
 };
 pub use matched_thermal::{
     endpoint_mismatch, first_amplitude, matched_thermal, principal_part, MatchedThermal, Primitive,
