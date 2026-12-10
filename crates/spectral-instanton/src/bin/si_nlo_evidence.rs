@@ -10,7 +10,7 @@ use spectral_instanton::{
     thermal_coefficients, ActionChart, Amplitude, Jet, JetSource, NloOptions, NloResult,
     ResonantBlock, Sample,
 };
-use spectral_instanton::{saddle_normal_form, NormalForm};
+use spectral_instanton::{matched_thermal, saddle_normal_form, NormalForm, Primitive};
 use std::time::Instant;
 
 /// `S = ½(h₀x² + h₁y²) + (t/6)(x³ + 3xy²) + (q/24)(x² + y²)²`, amplitude
@@ -445,6 +445,94 @@ fn normal_form_record() -> serde_json::Value {
     })
 }
 
+/// Exact thermal transform `(τ/ħ)∫ e^{τ(V₀−E)/ħ} T(E) dE` of `V₀ sech² x`
+/// (V₀ = 1, unit mass) by composite Gauss–Legendre quadrature.
+fn eckart_thermal(tau: f64, hbar: f64) -> f64 {
+    let (x, w) = legendre20();
+    let log_t = |e: f64| {
+        let c = std::f64::consts::PI * (2.0 * e).sqrt() / hbar;
+        let b = 0.5 * std::f64::consts::PI * (8.0 / (hbar * hbar) - 1.0).sqrt();
+        let lr = 2.0 * (b - c) + 2.0 * ((-2.0 * b).exp().ln_1p() - (-(-2.0 * c).exp_m1()).ln());
+        -(lr.max(0.0) + (-lr.abs()).exp().ln_1p())
+    };
+    let mut total = 0.0;
+    for (lo, hi, n) in [(1e-14, 1.0, 8000), (1.0, 1.0 + 80.0 * hbar / tau, 4000)] {
+        let width = (hi - lo) / n as f64;
+        for p in 0..n {
+            for (xi, wi) in x.iter().zip(&w) {
+                let e = lo + (p as f64 + xi) * width;
+                total += wi * width * (tau * (1.0 - e) / hbar + log_t(e)).exp();
+            }
+        }
+    }
+    tau / hbar * total
+}
+
+/// Twenty-point Gauss–Legendre rule on [0, 1] by Newton on P₂₀.
+fn legendre20() -> (Vec<f64>, Vec<f64>) {
+    let n = 20;
+    let mut x = Vec::with_capacity(n);
+    let mut w = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut z = (std::f64::consts::PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
+        let mut dp = 0.0;
+        for _ in 0..100 {
+            let (mut p0, mut p1) = (1.0, z);
+            for k in 2..=n {
+                let p2 = ((2 * k - 1) as f64 * z * p1 - (k - 1) as f64 * p0) / k as f64;
+                p0 = p1;
+                p1 = p2;
+            }
+            dp = n as f64 * (z * p1 - p0) / (z * z - 1.0);
+            let dz = p1 / dp;
+            z -= dz;
+            if dz.abs() < 1e-16 {
+                break;
+            }
+        }
+        x.push(0.5 * (1.0 - z));
+        w.push(1.0 / ((1.0 - z * z) * dp * dp));
+    }
+    (x, w)
+}
+
+fn matched_record() -> serde_json::Value {
+    let lambda = 2.0_f64.sqrt();
+    let c = 2.0 * std::f64::consts::PI / lambda;
+    let nf = saddle_normal_form(lambda, &[], &[0.0], &[16.0]).unwrap();
+    let blocks = vec![nf.channel(&[])];
+    let action =
+        |d: f64| 2.0 * std::f64::consts::PI * 2.0_f64.sqrt() * (1.0 - (1.0 - d).max(0.0).sqrt());
+    let first = std::f64::consts::PI / (4.0 * 2.0_f64.sqrt());
+    let one = |_: f64| 1.0;
+    let a1 = move |_: f64| first;
+    let prim = Primitive {
+        action: &action,
+        leading: &one,
+        first: &a1,
+        depth: 1.0 - 1e-12,
+    };
+    let ratios = [0.8, 0.9, 0.95, 0.99, 1.0, 1.01, 1.05, 1.1, 1.15, 1.3];
+    let mut rows = Vec::new();
+    for hbar in [0.16, 0.08, 0.04, 0.02] {
+        for r in ratios {
+            let tau = r * c;
+            let exact = eckart_thermal(tau, hbar);
+            let k = matched_thermal(&blocks, lambda, tau, hbar, &prim, 8000).unwrap();
+            let qnf = thermal_coefficients(&blocks, lambda, tau)
+                .ok()
+                .map(|(k0, k1)| (k0 + hbar * k1) / exact - 1.0);
+            rows.push(json!({
+                "hbar": hbar, "ratio": r, "exact": exact,
+                "matched": k.total / exact - 1.0,
+                "leading": k.leading / exact - 1.0,
+                "qnf": qnf,
+            }));
+        }
+    }
+    json!({"lambda": lambda, "rows": rows})
+}
+
 fn main() {
     let record = json!({
         "projected_nlo": nlo_ladder(),
@@ -453,6 +541,7 @@ fn main() {
         "resonant_blocks": resonant_record(),
         "ordered_loops": loops_record(),
         "normal_form": normal_form_record(),
+        "matched_thermal": matched_record(),
     });
     println!("{}", serde_json::to_string_pretty(&record).unwrap());
 }
