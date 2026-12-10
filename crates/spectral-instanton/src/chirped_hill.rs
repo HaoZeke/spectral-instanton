@@ -195,7 +195,10 @@ impl ChirpSchedule {
     /// Construct an undeformed `BarrierSinh` schedule (`δ_1 = δ_2 = 0`) matched
     /// to the same instanton barrier-core width `J(0) = τ_core = π √3 / ω_ref`.
     pub fn barrier_sinh_matched(half_period: f64, omega_ref: f64) -> Result<Self, SaddleError> {
-        if !(half_period.is_finite() && half_period > 0.0 && omega_ref.is_finite() && omega_ref > 0.0)
+        if !(half_period.is_finite()
+            && half_period > 0.0
+            && omega_ref.is_finite()
+            && omega_ref > 0.0)
         {
             return Err(SaddleError::Invalid(
                 "barrier_sinh_matched requires positive half_period and omega_ref".into(),
@@ -227,10 +230,8 @@ impl ChirpSchedule {
         let c2 = (2.0 * pi * u).cos();
         let s3 = (3.0 * pi * u).sin();
         let c3 = (3.0 * pi * u).cos();
-        let theta = u
-            - (delta1 / pi) * s1
-            - (delta2 / (2.0 * pi)) * s2
-            - (delta3 / (3.0 * pi)) * s3;
+        let theta =
+            u - (delta1 / pi) * s1 - (delta2 / (2.0 * pi)) * s2 - (delta3 / (3.0 * pi)) * s3;
         let dtheta = 1.0 - delta1 * c1 - delta2 * c2 - delta3 * c3;
         let d2theta = pi * delta1 * s1 + 2.0 * pi * delta2 * s2 + 3.0 * pi * delta3 * s3;
         (theta, dtheta, d2theta)
@@ -470,8 +471,7 @@ impl ChirpSchedule {
                 } else {
                     let sh = alpha.sinh();
                     let dt_dtheta = half_period * alpha * (alpha * theta).cosh() / sh;
-                    let d2t_dtheta2 =
-                        half_period * alpha * alpha * (alpha * theta).sinh() / sh;
+                    let d2t_dtheta2 = half_period * alpha * alpha * (alpha * theta).sinh() / sh;
                     d2t_dtheta2 * dtheta * dtheta + dt_dtheta * d2theta
                 }
             }
@@ -489,8 +489,7 @@ impl ChirpSchedule {
                 } else {
                     let sh = alpha.sinh();
                     let dt_dtheta = half_period * alpha * (alpha * theta).cosh() / sh;
-                    let d2t_dtheta2 =
-                        half_period * alpha * alpha * (alpha * theta).sinh() / sh;
+                    let d2t_dtheta2 = half_period * alpha * alpha * (alpha * theta).sinh() / sh;
                     d2t_dtheta2 * dtheta * dtheta + dt_dtheta * d2theta
                 }
             }
@@ -671,10 +670,8 @@ pub fn chirped_euler_lagrange_residual(
             residual_tau[(m, k)] = r_tau;
         }
         if m > 1 && m + 2 < m_nodes {
-            max_interior_residual_tau =
-                max_interior_residual_tau.max(res_sq_tau.sqrt());
-            max_interior_drift_force_tau =
-                max_interior_drift_force_tau.max(drift_sq_tau.sqrt());
+            max_interior_residual_tau = max_interior_residual_tau.max(res_sq_tau.sqrt());
+            max_interior_drift_force_tau = max_interior_drift_force_tau.max(drift_sq_tau.sqrt());
         }
     }
 
@@ -813,8 +810,7 @@ pub fn euler_maclaurin_wkb_tail(k_start: usize, a: f64, b: f64) -> f64 {
     let k3 = kf.powi(3);
     let k5 = kf.powi(5);
     let k7 = kf.powi(7);
-    let integral = -(a * a) / (6.0 * pi4 * k3)
-        + (a * a * (a + 3.0 * b)) / (15.0 * pi6 * k5)
+    let integral = -(a * a) / (6.0 * pi4 * k3) + (a * a * (a + 3.0 * b)) / (15.0 * pi6 * k5)
         - (a * a * (a * a + 4.0 * a * b + 6.0 * b * b)) / (28.0 * pi8 * k7);
 
     let f_val = |x: f64| -> f64 {
@@ -1270,14 +1266,17 @@ pub fn chirped_cosine_hill(
         let wm_jm = weights[m] * jac_nodes[m];
         for n in m..m_nodes {
             let wn_jn = weights[n] * jac_nodes[n];
-            let pair_weight = if m == n { wm_jm * wn_jn } else { 2.0 * wm_jm * wn_jn };
+            let pair_weight = if m == n {
+                wm_jm * wn_jn
+            } else {
+                2.0 * wm_jm * wn_jn
+            };
             let mut mode_sum = 0.0;
             for alpha in 0..dof {
                 let g_a = g_disc[alpha][(m, n)];
                 for beta in 0..dof {
                     let g_b = g_disc[beta][(m, n)];
-                    mode_sum +=
-                        g_a * g_b * dw_proj[m][(alpha, beta)] * dw_proj[n][(beta, alpha)];
+                    mode_sum += g_a * g_b * dw_proj[m][(alpha, beta)] * dw_proj[n][(beta, alpha)];
                 }
             }
             trace_sq_discrete += pair_weight * mode_sum;
@@ -1382,14 +1381,17 @@ pub fn chirped_cosine_hill(
         let interior = m > 0 && m + 1 < m_nodes;
         for n in m..m_nodes {
             let wn_jn = weights[n] * jac_nodes[n];
-            let pair_weight = if m == n { wm * jm * wn_jn } else { 2.0 * wm * jm * wn_jn };
+            let pair_weight = if m == n {
+                wm * jm * wn_jn
+            } else {
+                2.0 * wm * jm * wn_jn
+            };
             let mut mode_sum = 0.0;
             for alpha in 0..dof {
                 let g_a = g_cont[alpha][(m, n)];
                 for beta in 0..dof {
                     let g_b = g_cont[beta][(m, n)];
-                    mode_sum +=
-                        g_a * g_b * dw_proj[m][(alpha, beta)] * dw_proj[n][(beta, alpha)];
+                    mode_sum += g_a * g_b * dw_proj[m][(alpha, beta)] * dw_proj[n][(beta, alpha)];
                 }
             }
             trace_sq_continuum += pair_weight * mode_sum;
@@ -1910,8 +1912,8 @@ pub fn deep_tunnelling_endpoint_tail(
         return Ok((0.0, 0.0));
     }
     let curv_term = (4.0 / 9.0) * well_curvature.max(0.0) * end_energy_gap;
-    let g_eff = (parallel_force * parallel_force + curv_term + floor_gradient * floor_gradient)
-        .sqrt();
+    let g_eff =
+        (parallel_force * parallel_force + curv_term + floor_gradient * floor_gradient).sqrt();
     if !(g_eff.is_finite() && g_eff > 0.0) {
         return Err(SaddleError::Invalid(
             "effective endpoint slope vanishes without a positive floor or curvature".into(),
@@ -2125,8 +2127,7 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
     let eps = (delta_e_top / delta_v_barrier).clamp(1e-15, 1.0);
 
     // Dimensionless shape index η_shape = S_0 / (2 ΔE_‡ τ_full) = W / (2 ΔE_‡ τ_half).
-    let eta_shape =
-        bounce_action_corrected / (4.0 * delta_e_top * half_period_corrected);
+    let eta_shape = bounce_action_corrected / (4.0 * delta_e_top * half_period_corrected);
     // By Cauchy–Schwarz and barrier convexity, η_shape ∈ (0, 1) for any single-peaked barrier.
     if !(eta_shape.is_finite() && eta_shape > 0.05 && eta_shape < 0.98) {
         return Err(SaddleError::Invalid(format!(
@@ -2225,9 +2226,7 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
 
     let orbit_family = if delta_e_top <= 0.1 * delta_v_barrier || sigma_eff <= 1.5 {
         OrbitFamily::NearTopThreshold
-    } else if delta_e_reactant <= 0.15 * delta_v_barrier
-        || dw_tail_total > 0.0
-        || sigma_eff >= 12.0
+    } else if delta_e_reactant <= 0.15 * delta_v_barrier || dw_tail_total > 0.0 || sigma_eff >= 12.0
     {
         OrbitFamily::DeepTunnelling
     } else {
@@ -2263,20 +2262,14 @@ pub fn goswami_factor_two_moment(
     quad: &TurningQuadrature,
     hbar: f64,
 ) -> Result<GoswamiFactor, SaddleError> {
-    let input = GoswamiInput::from_turning_quadrature(
-        energy,
-        barrier_energy,
-        reactant_energy,
-        quad,
-        hbar,
-    );
+    let input =
+        GoswamiInput::from_turning_quadrature(energy, barrier_energy, reactant_energy, quad, hbar);
     goswami_factor(&input)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
 
     #[test]
     fn chirped_cosine_hill_matches_cubic_bounce_gelfand_yaglom_and_spectrum() {
@@ -2324,10 +2317,9 @@ mod tests {
         );
         let exact_det = -0.125_f64;
         let rel_err = (result.signed_det_ratio_fredholm - exact_det).abs() / exact_det.abs();
-        let rate_prefactor_rel_err = (result.signed_det_ratio_fredholm.abs().powf(-0.5)
-            - exact_det.abs().powf(-0.5))
-        .abs()
-            / exact_det.abs().powf(-0.5);
+        let rate_prefactor_rel_err =
+            (result.signed_det_ratio_fredholm.abs().powf(-0.5) - exact_det.abs().powf(-0.5)).abs()
+                / exact_det.abs().powf(-0.5);
         assert!(
             rel_err < 1.5e-7 && rate_prefactor_rel_err < 1e-7,
             "Fredholm det {} vs exact {exact_det} (rel_err {rel_err:.3e}, rate_err {rate_prefactor_rel_err:.3e})",
@@ -2358,13 +2350,9 @@ mod tests {
             energies[m] = 0.5 * q * q - (q * q * q) / 3.0;
             grads[(m, 0)] = q - q * q;
         }
-        let res = chirped_euler_lagrange_residual(
-            schedule,
-            path.view(),
-            energies.view(),
-            grads.view(),
-        )
-        .unwrap();
+        let res =
+            chirped_euler_lagrange_residual(schedule, path.view(), energies.view(), grads.view())
+                .unwrap();
         // Exact half-period Euclidean action of the unit-frequency cubic bounce is 3/5 = 0.6
         // (half of the full-period bounce action S_B = 6/5 = 1.2).
         assert!(
@@ -2421,10 +2409,9 @@ mod tests {
         let v_react = 0.0_f64;
         let e = 0.75_f64;
         let s_turn = (2.0 * (v_top - e)).sqrt();
-        let quad = desingularized_turning_quadrature(-s_turn, s_turn, e, 64, |s| {
-            v_top - 0.5 * s * s
-        })
-        .unwrap();
+        let quad =
+            desingularized_turning_quadrature(-s_turn, s_turn, e, 64, |s| v_top - 0.5 * s * s)
+                .unwrap();
         let gf_par = goswami_factor(&GoswamiInput::new(
             e,
             v_top,
@@ -2474,10 +2461,9 @@ mod tests {
         // 3. Gaussian barrier V(x) = V_0 exp(−x²/L²): anharmonic weight approaches 3/4 near the top.
         let e_gauss = 0.495_f64;
         let x_g = ((v0 / e_gauss).ln()).sqrt();
-        let quad_g = desingularized_turning_quadrature(-x_g, x_g, e_gauss, 96, |x| {
-            v0 * (-x * x).exp()
-        })
-        .unwrap();
+        let quad_g =
+            desingularized_turning_quadrature(-x_g, x_g, e_gauss, 96, |x| v0 * (-x * x).exp())
+                .unwrap();
         let gf_g = goswami_factor(&GoswamiInput::new(
             e_gauss,
             v0,
@@ -2518,8 +2504,7 @@ mod tests {
         let sched_uniform = ChirpSchedule::Uniform { half_period };
         let sched_sinh = ChirpSchedule::barrier_sinh_matched(half_period, omega_ref).unwrap();
         let sched_gw = ChirpSchedule::goswami(half_period, omega_ref, 0.35, 0.10).unwrap();
-        let sched_gw_sym =
-            ChirpSchedule::goswami(half_period, omega_ref, 0.10, 0.25).unwrap();
+        let sched_gw_sym = ChirpSchedule::goswami(half_period, omega_ref, 0.10, 0.25).unwrap();
 
         // All chirped schedules match the exact same barrier core timescale J(0) = τ_core,
         // while the Goswami deformed cosine uses a smaller hyperbolic exponent α.
@@ -2535,7 +2520,10 @@ mod tests {
             ) => (a0, a1),
             _ => unreachable!(),
         };
-        assert!(alpha_gw < alpha_sinh, "alpha_gw {alpha_gw} vs alpha_sinh {alpha_sinh}");
+        assert!(
+            alpha_gw < alpha_sinh,
+            "alpha_gw {alpha_gw} vs alpha_sinh {alpha_sinh}"
+        );
         assert!(
             sched_gw_sym.jacobian_aspect_ratio(512) < sched_sinh.jacobian_aspect_ratio(512),
             "GW sym aspect {} vs sinh aspect {}",
@@ -2558,13 +2546,9 @@ mod tests {
                 grads[(m, 0)] = q - q * q;
                 hessians.push(Array2::from_elem((1, 1), 1.0 - 2.0 * q));
             }
-            let act = chirped_euler_lagrange_residual(
-                sched,
-                path.view(),
-                energies.view(),
-                grads.view(),
-            )
-            .unwrap();
+            let act =
+                chirped_euler_lagrange_residual(sched, path.view(), energies.view(), grads.view())
+                    .unwrap();
             let w_ref = Array2::from_elem((1, 1), 1.0);
             let cfg_even = ChirpedHillConfig::new(sched, HillSector::EvenNeumann, n_modes);
             let hill_even = chirped_cosine_hill(&cfg_even, &hessians, w_ref.view()).unwrap();
@@ -2727,8 +2711,9 @@ mod tests {
             }
             s
         };
-        let q0 = desingularized_turning_quadrature(-turning_s(e0), turning_s(e0), e0, 64, v_quartic)
-            .unwrap();
+        let q0 =
+            desingularized_turning_quadrature(-turning_s(e0), turning_s(e0), e0, 64, v_quartic)
+                .unwrap();
         let qp = desingularized_turning_quadrature(
             -turning_s(e0 + de),
             turning_s(e0 + de),
@@ -2760,10 +2745,9 @@ mod tests {
         assert!(gf2_par.anharmonic_weight.abs() < 1e-12);
 
         let s_eck = (1.0_f64 / 0.75_f64).sqrt().acosh();
-        let q_eck = desingularized_turning_quadrature(-s_eck, s_eck, 0.75, 64, |s| {
-            1.0 / s.cosh().powi(2)
-        })
-        .unwrap();
+        let q_eck =
+            desingularized_turning_quadrature(-s_eck, s_eck, 0.75, 64, |s| 1.0 / s.cosh().powi(2))
+                .unwrap();
         let gf2_eck = goswami_factor_two_moment(0.75, 1.0, 0.0, &q_eck, 1.0).unwrap();
         assert!(gf2_eck.eckart_null_residual.abs() < 1e-12);
         assert!((gf2_eck.anharmonic_weight - 1.0).abs() < 1e-11);

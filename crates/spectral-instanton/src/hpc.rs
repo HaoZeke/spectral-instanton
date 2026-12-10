@@ -58,6 +58,9 @@ pub fn block_range(n_items: usize, n_ranks: usize, rank: usize) -> Range<usize> 
     start..(start + len)
 }
 
+/// Node range of one thread with its energies, gradients and Hessians.
+type NodeEvaluations = (std::ops::Range<usize>, Vec<f64>, Vec<f64>, Vec<f64>);
+
 /// Rank that owns global item `index` under [`block_range`], matching
 /// `readcon_core::distrib::block_owner`.
 #[inline]
@@ -172,6 +175,52 @@ pub fn active_thread_policy(n_ranks: usize, n_threads: usize) -> String {
     }
 }
 
+/// Holds the OpenBLAS thread count at a chosen value and restores the earlier
+/// one on drop. A process whose BLAS is not OpenBLAS has neither symbol and
+/// the guard does nothing.
+pub struct BlasThreadScope {
+    restore: Option<(unsafe extern "C" fn(c_int), c_int)>,
+}
+
+impl BlasThreadScope {
+    pub fn new(n_threads: usize) -> Self {
+        type Setter = unsafe extern "C" fn(c_int);
+        type Getter = unsafe extern "C" fn() -> c_int;
+        // SAFETY: both names are looked up in the images already loaded, and
+        // OpenBLAS declares them with exactly these C signatures.
+        let (set, get) = unsafe {
+            let set = libc::dlsym(libc::RTLD_DEFAULT, c"openblas_set_num_threads".as_ptr());
+            let get = libc::dlsym(libc::RTLD_DEFAULT, c"openblas_get_num_threads".as_ptr());
+            if set.is_null() || get.is_null() {
+                return Self { restore: None };
+            }
+            (
+                std::mem::transmute::<*mut libc::c_void, Setter>(set),
+                std::mem::transmute::<*mut libc::c_void, Getter>(get),
+            )
+        };
+        let wanted = n_threads.max(1).min(i32::MAX as usize) as c_int;
+        // SAFETY: plain calls into the loaded OpenBLAS.
+        let before = unsafe { get() };
+        if before == wanted {
+            return Self { restore: None };
+        }
+        unsafe { set(wanted) };
+        Self {
+            restore: Some((set, before)),
+        }
+    }
+}
+
+impl Drop for BlasThreadScope {
+    fn drop(&mut self) {
+        if let Some((set, before)) = self.restore {
+            // SAFETY: the setter came from the loaded OpenBLAS in `new`.
+            unsafe { set(before) };
+        }
+    }
+}
+
 /// Coordinated OpenMP + Rayon thread pool for a single MPI rank or process.
 pub struct HpcThreadPool {
     n_threads: usize,
@@ -267,14 +316,8 @@ enum MpiBackend {
     Mpich {
         rank: usize,
         size: usize,
-        allreduce: unsafe extern "C" fn(
-            *const c_void,
-            *mut c_void,
-            c_int,
-            c_int,
-            c_int,
-            c_int,
-        ) -> c_int,
+        allreduce:
+            unsafe extern "C" fn(*const c_void, *mut c_void, c_int, c_int, c_int, c_int) -> c_int,
         barrier: unsafe extern "C" fn(c_int) -> c_int,
     },
 }
@@ -388,7 +431,8 @@ fn try_init_native_mpi() -> Option<&'static NativeMpiRuntime> {
                     let barrier: unsafe extern "C" fn(*mut c_void) -> c_int =
                         *lib.get(b"MPI_Barrier\0").ok()?;
                     let (mut rank, mut size) = (0 as c_int, 1 as c_int);
-                    if comm_rank(comm_world, &mut rank) == 0 && comm_size(comm_world, &mut size) == 0
+                    if comm_rank(comm_world, &mut rank) == 0
+                        && comm_size(comm_world, &mut size) == 0
                     {
                         return Some(NativeMpiRuntime {
                             _lib: lib,
@@ -714,6 +758,10 @@ pub enum ComputeBackend {
     CpuCanonical,
     /// Blocked BLAS-3 LAPACK divide-and-conquer (`dsyevd`, eigenvalues only).
     CpuLapack,
+    /// Bunch-Kaufman `LDLᵀ` (`dsytrf`): `ln|det|` and the inertia from one
+    /// factorization, with no spectrum. A run that deflates zero modes needs
+    /// the spectrum to pick them and uses `dsyevd` in its place.
+    CpuLdlt,
     /// Runtime-loaded CUDA / cuSOLVER (`cusolverDnDsyevd`, requires a live GPU).
     Gpu,
     /// Use GPU cuSOLVER when available and matrix order >= `MIN_GPU_DENSE_ORDER`,
@@ -726,6 +774,7 @@ impl ComputeBackend {
         match self {
             Self::CpuCanonical => "cpu-canonical",
             Self::CpuLapack => "cpu-lapack",
+            Self::CpuLdlt => "cpu-ldlt",
             Self::Gpu => "gpu-cusolver",
             Self::Auto => "auto",
         }
@@ -735,10 +784,11 @@ impl ComputeBackend {
         match s.trim().to_ascii_lowercase().as_str() {
             "cpu" | "cpu-canonical" | "canonical" => Ok(Self::CpuCanonical),
             "lapack" | "cpu-lapack" => Ok(Self::CpuLapack),
+            "ldlt" | "cpu-ldlt" => Ok(Self::CpuLdlt),
             "gpu" | "cuda" | "cusolver" | "gpu-cusolver" => Ok(Self::Gpu),
             "auto" => Ok(Self::Auto),
             other => Err(SiError::value(format!(
-                "unknown compute backend '{other}' (expected cpu-canonical|cpu-lapack|gpu|auto)"
+                "unknown compute backend '{other}' (expected cpu-canonical|cpu-lapack|cpu-ldlt|gpu|auto)"
             ))),
         }
     }
@@ -789,16 +839,7 @@ pub fn lapack_symmetric_eigenvalues_only(matrix: ArrayView2<f64>) -> Result<Arra
     info = 0;
     unsafe {
         lapack::dsyevd(
-            b'N',
-            b'L',
-            n_i32,
-            &mut a,
-            n_i32,
-            &mut w,
-            &mut work,
-            lwork,
-            &mut iwork,
-            liwork,
+            b'N', b'L', n_i32, &mut a, n_i32, &mut w, &mut work, lwork, &mut iwork, liwork,
             &mut info,
         );
     }
@@ -1006,33 +1047,30 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
             }
         } else {
             let pes_ref: &P = &*pes;
-            let sub_evals: Result<Vec<(std::ops::Range<usize>, Vec<f64>, Vec<f64>, Vec<f64>)>, SiError> =
-                pool.install(|| {
-                    (0..n_thr)
-                        .into_par_iter()
-                        .map(|t| {
-                            let sub = block_range(local_m, n_thr, t);
-                            if sub.is_empty() {
-                                return Ok((0..0, Vec::new(), Vec::new(), Vec::new()));
-                            }
-                            let glob = (m_range.start + sub.start)..(m_range.start + sub.end);
-                            let q_slice = &q_nodes[glob.start * dof..glob.end * dof];
-                            let mut p_thr = pes_ref.clone();
-                            let eval = p_thr.try_evaluate(q_slice, glob.len(), dof, 2)?;
-                            let g_slice = eval.gradient.ok_or_else(|| {
-                                SiError::runtime(
-                                    "chirped_cosine_hill_hpc: surface returned no gradient",
-                                )
-                            })?;
-                            let h_slice = eval.hessian.ok_or_else(|| {
-                                SiError::runtime(
-                                    "chirped_cosine_hill_hpc: surface returned no Hessian",
-                                )
-                            })?;
-                            Ok((glob, eval.energy, g_slice, h_slice))
-                        })
-                        .collect()
-                });
+            let sub_evals: Result<Vec<NodeEvaluations>, SiError> = pool.install(|| {
+                (0..n_thr)
+                    .into_par_iter()
+                    .map(|t| {
+                        let sub = block_range(local_m, n_thr, t);
+                        if sub.is_empty() {
+                            return Ok((0..0, Vec::new(), Vec::new(), Vec::new()));
+                        }
+                        let glob = (m_range.start + sub.start)..(m_range.start + sub.end);
+                        let q_slice = &q_nodes[glob.start * dof..glob.end * dof];
+                        let mut p_thr = pes_ref.clone();
+                        let eval = p_thr.try_evaluate(q_slice, glob.len(), dof, 2)?;
+                        let g_slice = eval.gradient.ok_or_else(|| {
+                            SiError::runtime(
+                                "chirped_cosine_hill_hpc: surface returned no gradient",
+                            )
+                        })?;
+                        let h_slice = eval.hessian.ok_or_else(|| {
+                            SiError::runtime("chirped_cosine_hill_hpc: surface returned no Hessian")
+                        })?;
+                        Ok((glob, eval.energy, g_slice, h_slice))
+                    })
+                    .collect()
+            });
             for (glob, e_sub, g_sub, h_sub) in sub_evals? {
                 if glob.is_empty() {
                     continue;
@@ -1075,8 +1113,8 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
         let base = m * dof * dof;
         for r in 0..dof {
             for c in 0..dof {
-                let sym = 0.5
-                    * (hessians_flat[base + r * dof + c] + hessians_flat[base + c * dof + r]);
+                let sym =
+                    0.5 * (hessians_flat[base + r * dof + c] + hessians_flat[base + c * dof + r]);
                 h_mat[(r, c)] = sym * inv_sqrt_m[r] * inv_sqrt_m[c];
             }
         }
@@ -1159,27 +1197,38 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
     let total_dim = n_modes * dof;
     let k_range = block_range(n_modes, comm.size(), comm.rank());
     let mut h_flat = vec![0.0; total_dim * total_dim];
+    // w_m a_m H_m in row-major order, the first product of every assembly term.
+    let weighted_hessians: Vec<Vec<f64>> = (0..m_nodes)
+        .map(|m| {
+            let scale = weights[m] * jac_nodes[m];
+            hessians[m].iter().map(|&h| scale * h).collect()
+        })
+        .collect();
     if !k_range.is_empty() {
         let row_blocks: Vec<(usize, Vec<f64>)> = pool.install(|| {
             (k_range.start..k_range.end)
                 .into_par_iter()
                 .map(|k| {
                     let mut h_rows = vec![0.0; dof * total_dim];
+                    let mut vt_block = vec![0.0; dof * dof];
                     for l in k..n_modes {
                         let kt_val = k_tilde_1d[(k, l)];
+                        // Node-outer accumulation over contiguous d × d blocks. Each
+                        // entry keeps the factor order and the node order of the
+                        // scalar sum, so the result is unchanged bit for bit.
+                        vt_block.fill(0.0);
+                        for m in 0..m_nodes {
+                            let pk = phi_tilde[(k, m)];
+                            let pl = phi_tilde[(l, m)];
+                            for (acc, &wh) in vt_block.iter_mut().zip(&weighted_hessians[m]) {
+                                *acc += wh * pk * pl;
+                            }
+                        }
                         for alpha in 0..dof {
                             for beta in 0..dof {
-                                let mut vt_sum = 0.0;
-                                for m in 0..m_nodes {
-                                    vt_sum += weights[m]
-                                        * jac_nodes[m]
-                                        * hessians[m][(alpha, beta)]
-                                        * phi_tilde[(k, m)]
-                                        * phi_tilde[(l, m)];
-                                }
                                 let kt_kinetic = if alpha == beta { kt_val } else { 0.0 };
                                 let col = l * dof + beta;
-                                let hv = kt_kinetic + vt_sum;
+                                let hv = kt_kinetic + vt_block[alpha * dof + beta];
                                 h_rows[alpha * total_dim + col] = if hv == 0.0 { 0.0 } else { hv };
                             }
                         }
@@ -1222,12 +1271,31 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
     // Step 3: Dense symmetric eigensolve (GPU cuSOLVER / LAPACK dsyevd / canonical Householder)
     // + Kronecker–Mercer Green's traces + WKB tail
     let eig_start = Instant::now();
+    // One orbit on a pool of its own lets the dense kernel use the pool's
+    // threads. A rung inside a ladder runs on a rayon worker and stays serial.
+    let blas_scope = rayon::current_thread_index()
+        .is_none()
+        .then(|| BlasThreadScope::new(pool.num_threads()));
+    let mut factored: Option<(f64, usize)> = None;
     let (eigenvalues, backend_used): (Array1<f64>, &'static str) = match backend {
         ComputeBackend::CpuCanonical => (
             symmetric_eigenvalues_only_par(h_tilde.view(), pool).map_err(map_saddle_err)?,
             "cpu-canonical",
         ),
         ComputeBackend::CpuLapack => (
+            lapack_symmetric_eigenvalues_only(h_tilde.view())?,
+            "cpu-lapack",
+        ),
+        ComputeBackend::CpuLdlt if config.deflate_zero_modes == 0 => {
+            let flat = h_tilde
+                .as_slice_mut()
+                .ok_or_else(|| SiError::runtime("Hill matrix is not contiguous"))?;
+            factored = Some(crate::linalg::ldl_logabs_inertia_in_place(
+                flat, total_dim, 0.0,
+            )?);
+            (Array1::zeros(0), "cpu-ldlt")
+        }
+        ComputeBackend::CpuLdlt => (
             lapack_symmetric_eigenvalues_only(h_tilde.view())?,
             "cpu-lapack",
         ),
@@ -1256,6 +1324,7 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
             }
         }
     };
+    drop(blas_scope);
     let stiffness_eigenvalues = eigenvalues.clone();
 
     let mut h0_tilde_evals = Vec::with_capacity(total_dim);
@@ -1271,7 +1340,7 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
         }
     }
 
-    let mut order: Vec<usize> = (0..total_dim).collect();
+    let mut order: Vec<usize> = (0..eigenvalues.len()).collect();
     order.sort_by(|&i, &j| {
         eigenvalues[i]
             .abs()
@@ -1283,21 +1352,23 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
         is_deflated[idx] = true;
     }
 
-    let mut neg_h = 0usize;
-    for i in 0..total_dim {
-        if is_deflated[i] {
-            continue;
-        }
-        if eigenvalues[i] < 0.0 {
-            neg_h += 1;
-        }
-    }
-
     let log_det_h0: f64 = h0_tilde_evals.iter().map(|&ev| ev.ln()).sum();
-    let log_det_h_kept: f64 = (0..total_dim)
-        .filter(|&i| !is_deflated[i])
-        .map(|i| eigenvalues[i].abs().ln())
-        .sum();
+    let (log_det_h_kept, neg_h) = match factored {
+        Some(pair) => pair,
+        None => {
+            let mut negatives = 0usize;
+            for i in 0..total_dim {
+                if !is_deflated[i] && eigenvalues[i] < 0.0 {
+                    negatives += 1;
+                }
+            }
+            let kept: f64 = (0..total_dim)
+                .filter(|&i| !is_deflated[i])
+                .map(|i| eigenvalues[i].abs().ln())
+                .sum();
+            (kept, negatives)
+        }
+    };
     let log_abs_det_ratio_raw = log_det_h_kept - log_det_h0;
 
     let dw_proj: Vec<Array2<f64>> = pool.install(|| {
@@ -1435,15 +1506,18 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
                 let mut row_cont = 0.0;
                 for n in m..m_nodes {
                     let wn_jn = weights[n] * jac_nodes[n];
-                    let pair_weight = if m == n { wm_jm * wn_jn } else { 2.0 * wm_jm * wn_jn };
+                    let pair_weight = if m == n {
+                        wm_jm * wn_jn
+                    } else {
+                        2.0 * wm_jm * wn_jn
+                    };
                     let mut mode_disc = 0.0;
                     let mut mode_cont = 0.0;
                     for alpha in 0..dof {
                         let g_da = g_disc[alpha][(m, n)];
                         let g_ca = g_cont[alpha][(m, n)];
                         for beta in 0..dof {
-                            let dw_prod =
-                                dw_proj[m][(alpha, beta)] * dw_proj[n][(beta, alpha)];
+                            let dw_prod = dw_proj[m][(alpha, beta)] * dw_proj[n][(beta, alpha)];
                             mode_disc += g_da * g_disc[beta][(m, n)] * dw_prod;
                             mode_cont += g_ca * g_cont[beta][(m, n)] * dw_prod;
                         }
@@ -1841,7 +1915,9 @@ where
     let m_nodes = 2 * n_modes + 1;
     let r_range = block_range(n_rungs, comm.size(), comm.rank());
 
-    // Evaluate all rungs owned by this MPI rank in parallel across the rank's thread pool
+    // Evaluate all rungs owned by this MPI rank in parallel across the rank's thread pool.
+    // Every rung is one serial dense solve, so the BLAS stays at one thread throughout.
+    let _serial_blas = BlasThreadScope::new(1);
     let local_rungs: Result<Vec<ChirpedLadderRung>, SiError> = pool.install(|| {
         (r_range.start..r_range.end)
             .into_par_iter()
@@ -1976,10 +2052,13 @@ mod tests {
             // Quartic double-well V(q) = 0.5 * (q^2 - 1)^2, omega_ref = 2.0 at q = +-1
             let _ = self.omega_ref;
             let energy: Vec<f64> = xs.iter().map(|&q| 0.5 * (q * q - 1.0).powi(2)).collect();
-            let gradient = (deriv >= 1)
-                .then(|| xs.iter().map(|&q| 2.0 * q * (q * q - 1.0)).collect::<Vec<f64>>());
-            let hessian = (deriv >= 2)
-                .then(|| xs.iter().map(|&q| 6.0 * q * q - 2.0).collect::<Vec<f64>>());
+            let gradient = (deriv >= 1).then(|| {
+                xs.iter()
+                    .map(|&q| 2.0 * q * (q * q - 1.0))
+                    .collect::<Vec<f64>>()
+            });
+            let hessian =
+                (deriv >= 2).then(|| xs.iter().map(|&q| 6.0 * q * q - 2.0).collect::<Vec<f64>>());
             assert_eq!(energy.len(), n_geom);
             PesDeriv {
                 energy,
@@ -1987,6 +2066,70 @@ mod tests {
                 hessian,
             }
         }
+    }
+
+    #[test]
+    fn the_factored_determinant_matches_the_spectral_one() {
+        let half_period = 12.0_f64;
+        let omega_ref = 2.0_f64;
+        let sched = ChirpSchedule::goswami(half_period, omega_ref, 0.25, 0.05).unwrap();
+        let n_modes = 24;
+        let m_nodes = 2 * n_modes + 1;
+        let cfg = ChirpedHillConfig::new(sched, HillSector::EvenNeumann, n_modes);
+        let h = 1.0 / (2 * n_modes) as f64;
+        let pi = std::f64::consts::PI;
+        let mut c_modes = vec![0.0; n_modes];
+        for (k, c) in c_modes.iter_mut().enumerate() {
+            for m in 0..m_nodes {
+                let u = m as f64 * h;
+                let w = if m == 0 || m + 1 == m_nodes {
+                    0.5 * h
+                } else {
+                    h
+                };
+                let phi = if k == 0 {
+                    1.0
+                } else {
+                    std::f64::consts::SQRT_2 * (k as f64 * pi * u).cos()
+                };
+                *c += w * -sched.tau(u).tanh() * phi;
+            }
+        }
+        let ref_h = Array2::from_elem((1, 1), omega_ref * omega_ref);
+        let comm = MpiComm::serial();
+        let run = |backend: ComputeBackend, threads: usize| {
+            let pool = HpcThreadPool::new(threads).unwrap();
+            let mut pes = PoeschlTeller1D { omega_ref };
+            chirped_cosine_hill_hpc_with_backend(
+                &cfg,
+                &c_modes,
+                &[1.0],
+                ref_h.view(),
+                &mut pes,
+                &comm,
+                &pool,
+                backend,
+            )
+            .unwrap()
+        };
+        let spectral = run(ComputeBackend::CpuLapack, 1);
+        for (backend, name, threads) in [
+            (ComputeBackend::CpuLdlt, "cpu-ldlt", 1),
+            (ComputeBackend::CpuLdlt, "cpu-ldlt", 3),
+        ] {
+            let factored = run(backend, threads);
+            assert_eq!(factored.backend_used, name);
+            assert!(factored.hill.eigenvalues.is_empty());
+            assert_eq!(factored.hill.negative_modes, spectral.hill.negative_modes);
+            let delta = (factored.hill.log_abs_det_ratio_fredholm
+                - spectral.hill.log_abs_det_ratio_fredholm)
+                .abs();
+            assert!(delta < 1.0e-11, "log determinant differs by {delta:e}");
+        }
+        assert_eq!(
+            ComputeBackend::parse("cpu-ldlt").unwrap(),
+            ComputeBackend::CpuLdlt
+        );
     }
 
     #[test]
@@ -2022,7 +2165,11 @@ mod tests {
             let mut sum = 0.0;
             for m in 0..m_nodes {
                 let u = m as f64 * h;
-                let w = if m == 0 || m + 1 == m_nodes { 0.5 * h } else { h };
+                let w = if m == 0 || m + 1 == m_nodes {
+                    0.5 * h
+                } else {
+                    h
+                };
                 let q = -sched.tau(u).tanh();
                 let phi = if k == 0 {
                     1.0
@@ -2101,7 +2248,11 @@ mod tests {
                 let mut sum = 0.0;
                 for m in 0..m_nodes {
                     let u = m as f64 * h;
-                    let w = if m == 0 || m + 1 == m_nodes { 0.5 * h } else { h };
+                    let w = if m == 0 || m + 1 == m_nodes {
+                        0.5 * h
+                    } else {
+                        h
+                    };
                     let q = -sched.tau(u).tanh();
                     let phi = if k == 0 {
                         1.0

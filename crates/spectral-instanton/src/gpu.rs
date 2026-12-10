@@ -249,11 +249,8 @@ fn open_first_lib(candidates: &[&str]) -> Option<(Library, String)> {
     for &name in candidates {
         #[cfg(unix)]
         let loaded = unsafe {
-            libloading::os::unix::Library::open(
-                Some(name),
-                libc::RTLD_LAZY | libc::RTLD_GLOBAL,
-            )
-            .map(Library::from)
+            libloading::os::unix::Library::open(Some(name), libc::RTLD_LAZY | libc::RTLD_GLOBAL)
+                .map(Library::from)
         };
         #[cfg(not(unix))]
         let loaded = unsafe { Library::new(name) };
@@ -280,7 +277,10 @@ fn query_driver_device_name(dev_id: i32) -> Option<String> {
         if cu_dev_name(buf.as_mut_ptr(), buf.len() as c_int, dev) != 0 {
             return None;
         }
-        let s = CStr::from_ptr(buf.as_ptr()).to_string_lossy().trim().to_string();
+        let s = CStr::from_ptr(buf.as_ptr())
+            .to_string_lossy()
+            .trim()
+            .to_string();
         if s.is_empty() {
             None
         } else {
@@ -302,7 +302,11 @@ fn load_gpu_runtime() -> Option<GpuRuntime> {
     // matching CUDA 13 / 12 / 11 toolkit libraries cleanly.
     let mut preload = Vec::new();
     for group in [
-        &["libnvJitLink.so.13", "libnvJitLink.so.12", "libnvJitLink.so"][..],
+        &[
+            "libnvJitLink.so.13",
+            "libnvJitLink.so.12",
+            "libnvJitLink.so",
+        ][..],
         &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"][..],
     ] {
         if let Some((lib, _)) = open_first_lib(group) {
@@ -370,12 +374,10 @@ fn load_gpu_runtime() -> Option<GpuRuntime> {
             return None;
         }
 
-        let cusolver_create: CusolverDnCreateFn =
-            *cusolver_lib.get(b"cusolverDnCreate\0").ok()?;
+        let cusolver_create: CusolverDnCreateFn = *cusolver_lib.get(b"cusolverDnCreate\0").ok()?;
         let cusolver_dsyevd_buf: CusolverDnDsyevdBufferSizeFn =
             *cusolver_lib.get(b"cusolverDnDsyevd_bufferSize\0").ok()?;
-        let cusolver_dsyevd: CusolverDnDsyevdFn =
-            *cusolver_lib.get(b"cusolverDnDsyevd\0").ok()?;
+        let cusolver_dsyevd: CusolverDnDsyevdFn = *cusolver_lib.get(b"cusolverDnDsyevd\0").ok()?;
         let cusolver_dpotrf_buf: Option<CusolverDnDpotrfBufferSizeFn> = cusolver_lib
             .get::<CusolverDnDpotrfBufferSizeFn>(b"cusolverDnDpotrf_bufferSize\0")
             .ok()
@@ -473,11 +475,7 @@ fn runtime() -> Option<&'static GpuRuntime> {
 }
 
 impl GpuRuntime {
-    fn reserve(
-        &self,
-        slot: &mut DeviceScratch,
-        bytes: usize,
-    ) -> Result<*mut c_void, SiError> {
+    fn reserve(&self, slot: &mut DeviceScratch, bytes: usize) -> Result<*mut c_void, SiError> {
         let need = bytes.max(8);
         if !slot.ptr.is_null() && slot.bytes >= need {
             return Ok(slot.ptr);
@@ -880,7 +878,14 @@ pub fn gpu_cholesky_lower(a_row_major: &[f64], n: usize) -> Result<Vec<f64>, SiE
             return Err(SiError::runtime(format!("cudaMemcpy(A, HtoD) rc={rc}")));
         }
         let mut lwork: c_int = 0;
-        let rc = potrf_buf(handle, CUBLAS_FILL_MODE_UPPER, n_i32, d_a, n_i32, &mut lwork);
+        let rc = potrf_buf(
+            handle,
+            CUBLAS_FILL_MODE_UPPER,
+            n_i32,
+            d_a,
+            n_i32,
+            &mut lwork,
+        );
         if rc != CUSOLVER_STATUS_SUCCESS || lwork < 0 {
             return Err(SiError::runtime(format!(
                 "cusolverDnDpotrf_bufferSize rc={rc} lwork={lwork}"

@@ -1226,7 +1226,9 @@ where
     if !(beta > 0.0) || !(mass > 0.0) || !(v_ts > v_min) || !(xmax > 2.0) {
         return Err(SiError::value("converged_1d_scattering arguments"));
     }
-    let k_typ = (2.0 * mass * (v_ts - v_left.min(v_right) + 8.0 / beta)).sqrt().max(1.0);
+    let k_typ = (2.0 * mass * (v_ts - v_left.min(v_right) + 8.0 / beta))
+        .sqrt()
+        .max(1.0);
     let h_base = (0.025 / k_typ).clamp(0.002, 0.012);
     let eval = |h_step: f64, xm: f64, pb: usize, pa: usize| -> Result<f64, SiError> {
         let tx = |e: f64| {

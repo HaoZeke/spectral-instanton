@@ -932,12 +932,12 @@ fn third_order(
             }
         }
     }
-    let g_at = |j: i32, a: usize| -> f64 {
+    let g_row = |j: i32| -> Option<&[f64]> {
         let idx = j + jmax;
         if idx < 0 || idx > 2 * jmax {
-            0.0
+            None
         } else {
-            green[idx as usize * d + a]
+            Some(&green[idx as usize * d..][..d])
         }
     };
     let mut ns = Vec::new();
@@ -948,6 +948,11 @@ fn third_order(
     }
     let modes_i = modes as i32;
     let mut acc = 0.0;
+    // Per (n, m, j) the diagram is Σ_ab g_j[a] g_{j-n}[b] U_n[a,b] V[b,a] with
+    // V[b,a] = Σ_c U_m[b,c] g_{j-n-m}[c] U_p[c,a]: one product of d × d
+    // blocks and one contraction, in place of a triple sum of three-factor terms.
+    let mut scaled = vec![Complex::new(0.0, 0.0); d * d];
+    let mut inner = vec![Complex::new(0.0, 0.0); d * d];
     for &n in &ns {
         let un = ut_at(n);
         for &m in &ns {
@@ -964,31 +969,36 @@ fn third_order(
                 if j.abs().max(jn.abs()).max(jp.abs()) <= modes_i {
                     continue;
                 }
-                let mut term = Complex::new(0.0, 0.0);
-                for a in 0..d {
-                    let g0 = g_at(j, a);
-                    if g0 == 0.0 {
-                        continue;
+                let (Some(g0), Some(gn), Some(gp)) = (g_row(j), g_row(jn), g_row(jp)) else {
+                    continue;
+                };
+                for c in 0..d {
+                    let weight = gp[c];
+                    let source = &up[c * d..][..d];
+                    for (out, value) in scaled[c * d..][..d].iter_mut().zip(source) {
+                        *out = value * weight;
                     }
-                    for b in 0..d {
-                        let gn = g_at(jn, b);
-                        if gn == 0.0 {
-                            continue;
-                        }
-                        let un_ab = un[a * d + b];
-                        for c in 0..d {
-                            let gp = g_at(jp, c);
-                            if gp == 0.0 {
-                                continue;
-                            }
-                            term += Complex::new(g0 * gn * gp, 0.0)
-                                * un_ab
-                                * um[b * d + c]
-                                * up[c * d + a];
+                }
+                for b in 0..d {
+                    let row = &mut inner[b * d..][..d];
+                    row.fill(Complex::new(0.0, 0.0));
+                    for c in 0..d {
+                        let left = um[b * d + c];
+                        let right = &scaled[c * d..][..d];
+                        for (out, value) in row.iter_mut().zip(right) {
+                            *out += left * value;
                         }
                     }
                 }
-                acc += term.re;
+                let mut term = 0.0;
+                for a in 0..d {
+                    let mut partial = 0.0;
+                    for b in 0..d {
+                        partial += gn[b] * (un[a * d + b] * inner[b * d + a]).re;
+                    }
+                    term += g0[a] * partial;
+                }
+                acc += term;
             }
         }
     }
