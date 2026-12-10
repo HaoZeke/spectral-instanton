@@ -102,6 +102,18 @@ mod hvp_cheb;
 mod hvp_jet;
 mod next_order;
 mod pinned_flux;
+mod reaction_measure;
+mod resonant_blocks;
+mod scattering_composition;
+mod semiseparable;
+pub use reaction_measure::{
+    compression_rank, cumulative_certificate, lanczos, log_laplace, thermal_bracket, Atoms, Jacobi,
+};
+pub use resonant_blocks::{logistic_slope, logistic_transmission, thermal_coefficients, ResonantBlock};
+pub use scattering_composition::{
+    coherent_range, delta_barrier, free_segment, phase_averaged, Complex, ScatteringBlock,
+};
+pub use semiseparable::{ordered_loops, OrderedLoops, Sample};
 mod projected_nlo;
 pub use projected_nlo::{
     projected_nlo, ActionChart, Amplitude, BoundaryChart, Jet, JetSource, NloDiagnostics,
