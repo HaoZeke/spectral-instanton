@@ -1288,9 +1288,11 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
         ),
         ComputeBackend::CpuLdlt if config.deflate_zero_modes == 0 => {
             let flat = h_tilde
-                .as_slice()
+                .as_slice_mut()
                 .ok_or_else(|| SiError::runtime("Hill matrix is not contiguous"))?;
-            factored = Some(crate::linalg::ldl_logabs_inertia(flat, total_dim, 0.0)?);
+            factored = Some(crate::linalg::ldl_logabs_inertia_in_place(
+                flat, total_dim, 0.0,
+            )?);
             (Array1::zeros(0), "cpu-ldlt")
         }
         ComputeBackend::CpuLdlt => (
@@ -2111,9 +2113,12 @@ mod tests {
             .unwrap()
         };
         let spectral = run(ComputeBackend::CpuLapack, 1);
-        for threads in [1, 3] {
-            let factored = run(ComputeBackend::CpuLdlt, threads);
-            assert_eq!(factored.backend_used, "cpu-ldlt");
+        for (backend, name, threads) in [
+            (ComputeBackend::CpuLdlt, "cpu-ldlt", 1),
+            (ComputeBackend::CpuLdlt, "cpu-ldlt", 3),
+        ] {
+            let factored = run(backend, threads);
+            assert_eq!(factored.backend_used, name);
             assert!(factored.hill.eigenvalues.is_empty());
             assert_eq!(factored.hill.negative_modes, spectral.hill.negative_modes);
             let delta = (factored.hill.log_abs_det_ratio_fredholm
