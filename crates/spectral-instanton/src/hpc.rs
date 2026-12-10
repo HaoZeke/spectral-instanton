@@ -37,9 +37,8 @@ use ndarray::{Array1, Array2, ArrayView2};
 use rayon::prelude::*;
 
 use crate::chirped_hill::{
-    chirped_euler_lagrange_residual, euler_maclaurin_wkb_tail, euler_maclaurin_wkb_tail_order3,
-    symmetric_eigh, ChirpSchedule, ChirpedActionResidual, ChirpedHillConfig, ChirpedHillResult,
-    HillSector, SaddleError,
+    chirped_euler_lagrange_residual, node_symbol, symmetric_eigh, ChirpSchedule,
+    ChirpedActionResidual, ChirpedHillConfig, ChirpedHillResult, HillSector, SaddleError,
 };
 use crate::chirped_kernel::{ChirpedActionQuadrature, ChirpedPhaseSpaceKernel};
 use crate::error::SiError;
@@ -1556,7 +1555,7 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
     let trace_sq_discrete: f64 = sq_disc_rows.into_iter().sum();
     let trace_sq_continuum: f64 = sq_cont_rows.into_iter().sum();
 
-    // Distributed + OpenMP/Rayon O(1) Euler–Maclaurin WKB symbol tails across Lobatto nodes m in 0..m_nodes
+    // Exact symbol tails, one Lobatto node per task across ranks and threads.
     let mut wkb_tail_order2 = 0.0;
     let mut wkb_tail_order3 = 0.0;
     if config.wkb_tail_modes > 0 {
@@ -1564,38 +1563,31 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
             HillSector::EvenNeumann => n_modes,
             HillSector::OddDirichlet => n_modes + 1,
         };
-        let node_alpha_count = m_nodes * dof;
-        let na_range = block_range(node_alpha_count, comm.size(), comm.rank());
-        let local_na: Vec<(usize, f64, f64)> = pool.install(|| {
-            (na_range.start..na_range.end)
+        // One node per task: the exact tail needs the full projected
+        // perturbation at that node, off-diagonal coupling included.
+        let node_range = block_range(m_nodes, comm.size(), comm.rank());
+        let local: Vec<Result<(usize, f64, f64), SiError>> = pool.install(|| {
+            (node_range.start..node_range.end)
                 .into_par_iter()
-                .map(|na_idx| {
-                    let m = na_idx / dof;
-                    let alpha = na_idx % dof;
-                    let jac_sq = jac_nodes[m] * jac_nodes[m];
-                    let dw_aa = dw_proj[m][(alpha, alpha)];
-                    let num = jac_sq * dw_aa;
-                    let shift = jac_sq * ref_evals[alpha];
-                    let o2 = weights[m] * euler_maclaurin_wkb_tail(k_start, num, shift);
-                    let o3 = weights[m] * euler_maclaurin_wkb_tail_order3(k_start, num, shift);
-                    (na_idx, o2, o3)
+                .map(|m| {
+                    let (reference, perturbation) =
+                        node_symbol(jac_nodes[m], &ref_evals, &dw_proj[m]);
+                    let tail = crate::symbol_tail::symbol_tail(k_start, &reference, &perturbation)?;
+                    Ok((m, weights[m] * tail.order2, weights[m] * tail.order3))
                 })
                 .collect()
         });
-        let mut na_contribs_o2 = vec![0.0; node_alpha_count];
-        let mut na_contribs_o3 = vec![0.0; node_alpha_count];
-        for (na_idx, o2, o3) in local_na {
-            na_contribs_o2[na_idx] = o2;
-            na_contribs_o3[na_idx] = o3;
+        let mut node_o2 = vec![0.0; m_nodes];
+        let mut node_o3 = vec![0.0; m_nodes];
+        for item in local {
+            let (m, o2, o3) = item?;
+            node_o2[m] = o2;
+            node_o3[m] = o3;
         }
-        comm.allreduce_sum_f64_in_place(&mut na_contribs_o2)?;
-        comm.allreduce_sum_f64_in_place(&mut na_contribs_o3)?;
-        for val in na_contribs_o2 {
-            wkb_tail_order2 += val;
-        }
-        for val in na_contribs_o3 {
-            wkb_tail_order3 += val;
-        }
+        comm.allreduce_sum_f64_in_place(&mut node_o2)?;
+        comm.allreduce_sum_f64_in_place(&mut node_o3)?;
+        wkb_tail_order2 = node_o2.iter().sum();
+        wkb_tail_order3 = node_o3.iter().sum();
     }
     let eigensolve_and_tail_seconds = eig_start.elapsed().as_secs_f64();
     let total_wall_seconds = total_start.elapsed().as_secs_f64();

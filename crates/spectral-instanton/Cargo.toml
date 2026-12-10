@@ -1,6 +1,6 @@
 [package]
 name = "spectral-instanton"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 authors = ["Rohit Goswami <rgoswami@ieee.org>"]
 description = "Spectral instanton: cosine Galerkin orbit and Hill fluctuation ratio"
@@ -153,6 +153,14 @@ path = "src/bin/si_net_saddle.rs"
 [[bin]]
 name = "si-goswami-factor"
 path = "src/bin/si_goswami_factor.rs"
+
+[[bin]]
+name = "si-matched-cbe"
+path = "src/bin/si_matched_cbe.rs"
+
+[[bin]]
+name = "si-green-transfer"
+path = "src/bin/si_green_transfer.rs"
 
 [[bin]]
 name = "si-fluctuation-factor"

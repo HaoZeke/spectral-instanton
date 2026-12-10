@@ -103,6 +103,9 @@ mod hvp_jet;
 mod next_order;
 mod pinned_flux;
 mod reaction_measure;
+mod green_transfer;
+pub mod symbol_tail;
+mod matched_molecule;
 mod matched_thermal;
 mod qnf;
 mod resonant_blocks;
@@ -111,13 +114,22 @@ mod semiseparable;
 pub use reaction_measure::{
     compression_rank, cumulative_certificate, lanczos, log_laplace, thermal_bracket, Atoms, Jacobi,
 };
+pub use matched_molecule::{
+    log_partition, matched_leading, pes_normal_form, ClampedSpline, FamilyNode, LeadingPrimitive,
+    MolecularMatched, PesNormalForm,
+};
 pub use matched_thermal::{
     endpoint_mismatch, first_amplitude, matched_thermal, principal_part, MatchedThermal, Primitive,
 };
-pub use qnf::{saddle_normal_form, NormalForm, QnfRefusal};
+pub use qnf::{
+    saddle_normal_form, saddle_thermal_form, NormalForm, QnfRefusal, ThermalForm, ThermalTrace,
+};
 pub use resonant_blocks::{logistic_slope, logistic_transmission, thermal_coefficients, ResonantBlock};
 pub use scattering_composition::{
     coherent_range, delta_barrier, free_segment, phase_averaged, Complex, ScatteringBlock,
+};
+pub use green_transfer::{
+    forced_orbit_laplacian, ChainNlo, ChainNode, GreenTransfer, RadialPairJet, SignedBorder,
 };
 pub use semiseparable::{ordered_loops, OrderedLoops, Sample};
 mod projected_nlo;
@@ -200,11 +212,11 @@ pub use units::{ANGSTROM_TO_BOHR as BOHR_PER_ANGSTROM, EV_TO_HARTREE as HARTREE_
 
 pub use acc1x::{
     asymmetric_eckart_rate, converged_1d_scattering, converged_asymmetric_scattering,
-    converged_eckart_morse, converged_symmetric_scattering, continuum_eckart_transmission,
-    eckart_morse_rate, exact_asymmetric_eckart_ln_kappa, morse_reactant_gamma, paper_eckart,
-    paper_tst_rate, rank_absolute_errors, resolve_error_sign, symmetric_eckart_rate,
-    transverse_jet, transverse_jet_at_nodes, uncoupled_transmission, Acc1xErrorSign, Acc1xRanking,
-    Acc1xRate, Acc1xTerm, PaperEckart, ScatteringRate, TransverseJet,
+    converged_eckart_morse, converged_symmetric_scattering, eckart_morse_adiabatic_ln_ratio,
+    continuum_eckart_transmission, eckart_morse_rate, exact_asymmetric_eckart_ln_kappa,
+    morse_reactant_gamma, paper_eckart, paper_tst_rate, rank_absolute_errors, resolve_error_sign,
+    symmetric_eckart_rate, transverse_jet, transverse_jet_at_nodes, uncoupled_transmission,
+    Acc1xErrorSign, Acc1xRanking, Acc1xRate, Acc1xTerm, PaperEckart, ScatteringRate, TransverseJet,
 };
 pub use action::{action_solver_step, choose_action_stepper, ActionStepper};
 pub use cartesian::{cartesian_lbfgs_steps, PesObjective};
@@ -373,3 +385,18 @@ pub use galerkin::{
 
 #[cfg(test)]
 mod failopen_probe;
+
+/// Distance in units in the last place between two finite doubles of the
+/// same sign, for test pins that must hold across BLAS and libm builds.
+#[cfg(test)]
+pub(crate) fn ulps_apart(a: f64, b: f64) -> u64 {
+    let key = |x: f64| {
+        let bits = x.to_bits() as i64;
+        if bits < 0 {
+            i64::MIN - bits
+        } else {
+            bits
+        }
+    };
+    key(a).abs_diff(key(b))
+}
