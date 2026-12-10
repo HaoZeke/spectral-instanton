@@ -2052,33 +2052,46 @@ fn morse_rate(sigma: Option<f64>, grid: &MorseGrid) -> Result<ScatteringRate, Si
         paper.chi_inf,
     )?;
     let dvr_bar = dvr_ln_bar(beta, channels.ground_miss)?;
+    // Each energy propagates on its own. The terms are summed afterwards in
+    // panel order, and the first refusal in that order is the one reported,
+    // so neither depends on the number of threads.
+    use rayon::prelude::*;
+    let panels = threshold_panels(grid, &channels, beta)?;
+    let terms: Vec<Result<f64, SiError>> = panels
+        .par_iter()
+        .map(|&(u, weight_u)| {
+            let energy = channels.eps[0] + u / beta;
+            let (log_derivative, x) = propagate_log_derivative(
+                energy,
+                &channels,
+                sigma,
+                paper.mass,
+                paper.omega,
+                paper.chi_inf,
+                paper.chi_0,
+                barrier,
+                paper.width,
+                grid.h_fine,
+                grid.h_wing,
+                grid.xmax,
+            )?;
+            let probability =
+                transmission_from_log(energy, &channels, &log_derivative, x, paper.mass).map_err(
+                    |error| match error {
+                        refusal @ SiError::Acc1x(_) => refusal,
+                        other => SiError::value(format!("{other} at translational u={u}")),
+                    },
+                )?;
+            let weight = libm::exp(-beta * channels.eps[0] - u) * probability;
+            if !weight.is_finite() {
+                return Err(SiError::value("a coupled Boltzmann weight was not finite"));
+            }
+            Ok(weight_u * weight)
+        })
+        .collect();
     let mut accumulator = 0.0;
-    for (u, weight_u) in threshold_panels(grid, &channels, beta)? {
-        let energy = channels.eps[0] + u / beta;
-        let (log_derivative, x) = propagate_log_derivative(
-            energy,
-            &channels,
-            sigma,
-            paper.mass,
-            paper.omega,
-            paper.chi_inf,
-            paper.chi_0,
-            barrier,
-            paper.width,
-            grid.h_fine,
-            grid.h_wing,
-            grid.xmax,
-        )?;
-        let probability = transmission_from_log(energy, &channels, &log_derivative, x, paper.mass)
-            .map_err(|error| match error {
-                refusal @ SiError::Acc1x(_) => refusal,
-                other => SiError::value(format!("{other} at translational u={u}")),
-            })?;
-        let weight = libm::exp(-beta * channels.eps[0] - u) * probability;
-        if !weight.is_finite() {
-            return Err(SiError::value("a coupled Boltzmann weight was not finite"));
-        }
-        accumulator += weight_u * weight;
+    for term in terms {
+        accumulator += term?;
     }
     let integral = accumulator / beta;
     let partition = morse_partition(beta, paper.omega, paper.chi_inf)?;
