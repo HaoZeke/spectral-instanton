@@ -258,22 +258,51 @@ fn main() {
     let max = std::thread::available_parallelism()
         .map(|x| x.get())
         .unwrap_or(1);
-    let mut threads = 1;
-    while threads <= max {
+    // Powers of two, then the whole node when it is not one.
+    let mut counts: Vec<usize> = std::iter::successors(Some(1usize), |t| Some(t * 2))
+        .take_while(|&t| t <= max)
+        .collect();
+    if *counts.last().expect("one thread") != max {
+        counts.push(max);
+    }
+    // The best of three runs, so a stray interrupt does not set the row.
+    let best_of = |threads: usize, gt: &GreenTransfer, nodes: &[ChainNode]| {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
             .unwrap();
-        let start = Instant::now();
-        let many = pool
-            .install(|| gt.contract_chunked(&nodes, threads))
-            .unwrap();
-        let wall = start.elapsed().as_secs_f64();
+        let mut best = f64::INFINITY;
+        let mut out = None;
+        for _ in 0..3 {
+            let start = Instant::now();
+            let many = pool
+                .install(|| gt.contract_chunked(nodes, threads))
+                .unwrap();
+            best = best.min(start.elapsed().as_secs_f64());
+            out = Some(many);
+        }
+        (best, out.expect("three runs"))
+    };
+    for &threads in &counts {
+        let (wall, many) = best_of(threads, &gt, &nodes);
         println!(
             "strong d={d} n={top} threads={threads} wall_s={wall:.6} sunset_gap={:.3e} gamma_gap={:.3e}",
             ((many.sunset - reference.sunset) / reference.sunset).abs(),
             ((many.gamma - reference.gamma) / reference.gamma).abs()
         );
-        threads *= 2;
+    }
+    drop((nodes, gt));
+
+    // Weak scaling: a fixed number of nodes per thread.
+    let per: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1024);
+    for &threads in &counts {
+        let n = per * threads;
+        let nodes = chain(&mut rng, d, n, 8.0 / n as f64);
+        let gt = GreenTransfer::new(d, &nodes, true, None).unwrap();
+        let (wall, many) = best_of(threads, &gt, &nodes);
+        println!(
+            "weak d={d} n={n} per={per} threads={threads} wall_s={wall:.6} gamma={:.12e}",
+            many.gamma
+        );
     }
 }

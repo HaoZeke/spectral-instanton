@@ -349,7 +349,9 @@ impl GreenTransfer {
         let mut transfers = vec![vec![0.0; r * r]; n];
         for i in 0..n {
             let f = &mut factors[i];
-            if let Some(p) = open.iter().position(|&q| q == i) {
+            // The open chain is the contiguous range start..n.
+            if i >= start {
+                let p = i - start;
                 for a in 0..d {
                     for b in 0..d {
                         f[a * r + b] = g_chol[p][a * d + b];
@@ -433,18 +435,20 @@ impl GreenTransfer {
     /// so a sequential pass over the pieces, `O(P r⁴)`, restores the
     /// one-pass sums exactly. A piece forms each node's features once and
     /// carries the suffix forward through its composed transfer, so it does
-    /// one more `r⁴` mode product per node than the one-pass sweep.
+    /// one more mode product per node than the one-pass sweep. That product
+    /// acts on the node's factored vertex (a `d³` core, or rank-one pair
+    /// terms) rather than on its `r³` feature, so when `d < r` it costs a
+    /// fraction of the prefix update.
     pub fn contract_chunked(
         &self,
         nodes: &[ChainNode],
         chunks: usize,
     ) -> Result<ChainNlo, SiError> {
-        use rayon::prelude::*;
         let n = nodes.len();
         if n != self.factors.len() {
             return Err(SiError::value("the chain does not match its factorisation"));
         }
-        let (d, r) = (self.d, self.r);
+        let d = self.d;
         for (i, node) in nodes.iter().enumerate() {
             if node.cubic.len() != d * d * d || node.quartic.len() != d * d * d * d {
                 return Err(SiError::value(format!(
@@ -452,14 +456,24 @@ impl GreenTransfer {
                 )));
             }
         }
+        Ok(self.contract_features(n, chunks, &|i| self.features(i, &nodes[i])))
+    }
+
+    /// The chunked contraction over any source of node features.
+    fn contract_features<'a, F>(&'a self, n: usize, chunks: usize, features: &F) -> ChainNlo
+    where
+        F: Fn(usize) -> NodeFeatures<'a> + Sync,
+    {
+        use rayon::prelude::*;
+        let r = self.r;
         let p = chunks.clamp(1, n);
         let bounds: Vec<(usize, usize)> = (0..p).map(|c| (c * n / p, (c + 1) * n / p)).collect();
         let pieces: Vec<Piece> = if p == 1 {
-            vec![self.piece(nodes, 0, n, false)]
+            vec![self.piece(0, n, false, features)]
         } else {
             bounds
                 .par_iter()
-                .map(|&(s, e)| self.piece(nodes, s, e, true))
+                .map(|&(s, e)| self.piece(s, e, true, features))
                 .collect()
         };
         let r3 = r * r * r;
@@ -472,7 +486,7 @@ impl GreenTransfer {
             sunset += piece.sunset + 2.0 * dot(&b3, &piece.suffix3);
             let tt = transpose(&piece.transfer, r, r);
             b1 = matmul(&b1, &piece.transfer, 1, r, r);
-            b3 = apply_cube(&b3, &tt, r);
+            b3 = apply_cube(&b3, &tt, r, self.d);
             for (x, y) in b1.iter_mut().zip(&piece.prefix1) {
                 *x += y;
             }
@@ -480,18 +494,18 @@ impl GreenTransfer {
                 *x += y;
             }
         }
-        Ok(ChainNlo {
+        ChainNlo {
             quartic,
             tadpole,
             sunset,
             gamma: -quartic / 8.0 + tadpole / 8.0 + sunset / 12.0,
             transfer_norm_sq: self.transfer_norm_sq,
             anchor_conditioning: self.anchor_conditioning,
-        })
+        }
     }
 
     /// Node `i`'s quartic sum, rank-one feature `z = Fᵀv` and cubic feature.
-    fn features(&self, i: usize, node: &ChainNode) -> (f64, Vec<f64>, Vec<f64>) {
+    fn features<'a>(&'a self, i: usize, node: &'a ChainNode) -> NodeFeatures<'a> {
         let (d, r) = (self.d, self.r);
         let f = &self.factors[i];
         let gii = self.block(i, i);
@@ -518,7 +532,15 @@ impl GreenTransfer {
         let z1: Vec<f64> = (0..r)
             .map(|c| (0..d).map(|a| f[a * r + c] * v[a]).sum())
             .collect();
-        (quartic, z1, cube_features(&node.cubic, f, d, r))
+        NodeFeatures {
+            quartic,
+            z3: cube_features(&node.cubic, f, d, r),
+            z1,
+            form: CubeForm::Core {
+                tensor: &node.cubic,
+                factor: f,
+            },
+        }
     }
 
     fn signed(&self, z1: &mut [f64], z3: &mut [f64]) {
@@ -531,8 +553,11 @@ impl GreenTransfer {
         }
     }
 
-    fn piece(&self, nodes: &[ChainNode], s: usize, e: usize, suffix: bool) -> Piece {
-        let r = self.r;
+    fn piece<'a, F>(&'a self, s: usize, e: usize, suffix: bool, features: &F) -> Piece
+    where
+        F: Fn(usize) -> NodeFeatures<'a>,
+    {
+        let (d, r) = (self.d, self.r);
         let r3 = r * r * r;
         let mut scratch = CubeScratch::new(r);
         let unsigned = self.signs.iter().all(|&x| x == 1.0);
@@ -540,11 +565,18 @@ impl GreenTransfer {
         let mut prefix1 = vec![0.0; r];
         let mut next3 = vec![0.0; r3];
         let mut moved3 = vec![0.0; r3];
+        let mut moved_factor = vec![0.0; d * r];
+        let mut moved_vector = vec![0.0; r];
         let (mut quartic, mut tadpole, mut sunset) = (0.0, 0.0, 0.0);
         let mut transfer = crate::linalg::eye(r);
         let (mut suffix1, mut suffix3) = (vec![0.0; r], vec![0.0; r3]);
         for i in s..e {
-            let (q, z1, z3) = self.features(i, &nodes[i]);
+            let NodeFeatures {
+                quartic: q,
+                z1,
+                z3,
+                form,
+            } = features(i);
             // Σ-signed copies, needed only when the border has a minus sign.
             let signed_copy;
             let (w1, w3): (&[f64], &[f64]) = if unsigned {
@@ -560,11 +592,42 @@ impl GreenTransfer {
             sunset += dot(&z3, w3) + 2.0 * dot(&prefix3, w3);
             if suffix {
                 // Y = Σ_j (𝒫_s ⋯ 𝒫_{j−1})^{⊗3} Σ^{⊗3} Z_j, accumulated
-                // forward through the composed transfer, so the features
-                // of each node are formed once.
-                apply_cube_into(w3, &transfer, r, false, &mut scratch, &mut moved3);
-                for (y, x) in suffix3.iter_mut().zip(&moved3) {
-                    *y += x;
+                // forward through the composed transfer 𝒯. The transfer
+                // acts on the factored vertex: 𝒯^{⊗3} Σ^{⊗3} (T ×Fᵀ) is
+                // T ×(F Σ 𝒯ᵀ)ᵀ, and 𝒯^{⊗3} Σ^{⊗3} Σ w v^{⊗3} is
+                // Σ w (𝒯 Σ v)^{⊗3}.
+                match form {
+                    CubeForm::Core { tensor, factor } if d < r => {
+                        for a in 0..d {
+                            for b in 0..r {
+                                moved_factor[a * r + b] = (0..r)
+                                    .map(|c| {
+                                        factor[a * r + c] * self.signs[c] * transfer[b * r + c]
+                                    })
+                                    .sum();
+                            }
+                        }
+                        cube_features_into(tensor, &moved_factor, d, r, &mut scratch, &mut moved3);
+                        for (y, x) in suffix3.iter_mut().zip(&moved3) {
+                            *y += x;
+                        }
+                    }
+                    CubeForm::RankOne(terms) if terms.len() < 3 * r => {
+                        for (w, v) in &terms {
+                            for (b, m) in moved_vector.iter_mut().enumerate() {
+                                *m = (0..r)
+                                    .map(|c| transfer[b * r + c] * self.signs[c] * v[c])
+                                    .sum();
+                            }
+                            add_rank_one(&mut suffix3, *w, &moved_vector, r);
+                        }
+                    }
+                    _ => {
+                        apply_cube_into(w3, &transfer, r, d, false, &mut scratch, &mut moved3);
+                        for (y, x) in suffix3.iter_mut().zip(&moved3) {
+                            *y += x;
+                        }
+                    }
                 }
                 for (a, y) in suffix1.iter_mut().enumerate() {
                     *y += (0..r).map(|c| transfer[a * r + c] * w1[c]).sum::<f64>();
@@ -582,6 +645,7 @@ impl GreenTransfer {
                 &prefix3,
                 &self.transfers[i],
                 r,
+                d,
                 true,
                 &mut scratch,
                 &mut next3,
@@ -597,6 +661,197 @@ impl GreenTransfer {
             suffix1,
             suffix3,
             transfer,
+        }
+    }
+}
+
+/// A radial pair term `f(s)`, `s = |x_i − x_j|²`, of one node's action, in
+/// Cartesian atoms `i ≠ j` of the node's `d = 3·atoms` coordinates.
+///
+/// `f2`, `f3`, `f4` are `f″`, `f‴`, `f⁗` at the node with its quadrature
+/// weight folded in, `displacement` is `x_i − x_j`, and the coordinates of
+/// the chain are mass weighted, `q = m^{1/2} x`, so a mode `v` moves the
+/// pair by `m_i^{−1/2} v_i − m_j^{−1/2} v_j`.
+#[derive(Debug, Clone)]
+pub struct RadialPairJet {
+    pub i: usize,
+    pub j: usize,
+    pub displacement: [f64; 3],
+    pub inverse_sqrt_mass_i: f64,
+    pub inverse_sqrt_mass_j: f64,
+    pub f2: f64,
+    pub f3: f64,
+    pub f4: f64,
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+impl GreenTransfer {
+    /// The quartic, tadpole and sunset sums of a chain whose vertices are
+    /// sums of radial pair terms, without forming the `d³` and `d⁴` local
+    /// tensors.
+    ///
+    /// With `D` the pair difference map, `C = D G Dᵀ` the pair covariance,
+    /// `a = rᵀCr`, `b = rᵀC²r`, `t = tr C`, `u = tr C²`, the pair's quartic
+    /// sum is `16 f⁗ a² + 16 f‴ (a t + 2b) + 4 f″ (t² + 2u)` and its tadpole
+    /// vector is `8 f‴ a r + 4 f″ (t r + 2 C r)`. Its cubic vertex
+    /// `8 f‴ (r·v)³ + 12 f″ (r·v)|v|²` is exactly five signed cubes along
+    /// `n`, `n ± e`, `n ± h` for an orthonormal frame `(n, e, h)`, `n = r/|r|`:
+    /// weights `8 f‴ |r|³ + 4 f″ |r|` on `n` and `2 f″ |r|` on the others.
+    pub fn contract_radial_pairs(
+        &self,
+        nodes: &[Vec<RadialPairJet>],
+        chunks: usize,
+    ) -> Result<ChainNlo, SiError> {
+        if self.d % 3 != 0 {
+            return Err(SiError::value(
+                "radial pairs need three Cartesian coordinates per atom",
+            ));
+        }
+        if nodes.len() != self.factors.len() {
+            return Err(SiError::value("the chain does not match its factorisation"));
+        }
+        let atoms = self.d / 3;
+        for (k, row) in nodes.iter().enumerate() {
+            for p in row {
+                let finite = p
+                    .displacement
+                    .iter()
+                    .chain(&[p.f2, p.f3, p.f4])
+                    .all(|x| x.is_finite());
+                if p.i == p.j
+                    || p.i >= atoms
+                    || p.j >= atoms
+                    || !finite
+                    || dot3(p.displacement, p.displacement) <= 0.0
+                    || !(p.inverse_sqrt_mass_i > 0.0 && p.inverse_sqrt_mass_i.is_finite())
+                    || !(p.inverse_sqrt_mass_j > 0.0 && p.inverse_sqrt_mass_j.is_finite())
+                {
+                    return Err(SiError::value(format!(
+                        "node {k} has a radial pair with invalid atoms, geometry or derivatives"
+                    )));
+                }
+            }
+        }
+        Ok(self.contract_features(nodes.len(), chunks, &|i| self.radial_features(i, &nodes[i])))
+    }
+
+    fn radial_features(&self, node: usize, pairs: &[RadialPairJet]) -> NodeFeatures<'static> {
+        let (d, r) = (self.d, self.r);
+        let f = &self.factors[node];
+        let g = self.block(node, node);
+        let mut quartic = 0.0;
+        let mut z1 = vec![0.0; r];
+        let mut z3 = vec![0.0; r * r * r];
+        let mut terms = Vec::with_capacity(5 * pairs.len());
+        for p in pairs {
+            let (a, b) = (3 * p.i, 3 * p.j);
+            let (mi, mj) = (p.inverse_sqrt_mass_i, p.inverse_sqrt_mass_j);
+            let x = p.displacement;
+            let len = dot3(x, x).sqrt();
+            // Pair covariance D G Dᵀ and pair response D F.
+            let mut c = [[0.0; 3]; 3];
+            let mut df = vec![0.0; 3 * r];
+            for k in 0..3 {
+                for l in 0..3 {
+                    c[k][l] = mi * mi * g[(a + k) * d + a + l] + mj * mj * g[(b + k) * d + b + l]
+                        - mi * mj * (g[(a + k) * d + b + l] + g[(b + k) * d + a + l]);
+                }
+                for col in 0..r {
+                    df[k * r + col] = mi * f[(a + k) * r + col] - mj * f[(b + k) * r + col];
+                }
+            }
+            let cx: [f64; 3] = std::array::from_fn(|k| dot3(c[k], x));
+            let ax = dot3(x, cx);
+            let bx = dot3(cx, cx);
+            let tr = c[0][0] + c[1][1] + c[2][2];
+            let tr2: f64 = c.iter().flatten().map(|v| v * v).sum();
+            quartic += 16.0 * p.f4 * ax * ax
+                + 16.0 * p.f3 * (ax * tr + 2.0 * bx)
+                + 4.0 * p.f2 * (tr * tr + 2.0 * tr2);
+            let tad: [f64; 3] = std::array::from_fn(|k| {
+                (8.0 * p.f3 * ax + 4.0 * p.f2 * tr) * x[k] + 8.0 * p.f2 * cx[k]
+            });
+            for (col, z) in z1.iter_mut().enumerate() {
+                *z += (0..3).map(|k| tad[k] * df[k * r + col]).sum::<f64>();
+            }
+            // An orthonormal frame about n; the tensor does not depend on
+            // the choice of e and h.
+            let n = x.map(|v| v / len);
+            let k = (0..3)
+                .min_by(|&u, &v| n[u].abs().total_cmp(&n[v].abs()))
+                .expect("three components");
+            let mut axis = [0.0; 3];
+            axis[k] = 1.0;
+            let e = cross3(n, axis);
+            let e_len = dot3(e, e).sqrt();
+            let e = e.map(|v| v / e_len);
+            let h = cross3(n, e);
+            let side = 2.0 * p.f2 * len;
+            let dirs: [([f64; 3], f64); 5] = [
+                (n, 8.0 * p.f3 * len.powi(3) + 4.0 * p.f2 * len),
+                (std::array::from_fn(|k| n[k] + e[k]), side),
+                (std::array::from_fn(|k| n[k] - e[k]), side),
+                (std::array::from_fn(|k| n[k] + h[k]), side),
+                (std::array::from_fn(|k| n[k] - h[k]), side),
+            ];
+            for (dir, w) in dirs {
+                let v: Vec<f64> = (0..r)
+                    .map(|col| (0..3).map(|k| dir[k] * df[k * r + col]).sum())
+                    .collect();
+                add_rank_one(&mut z3, w, &v, r);
+                terms.push((w, v));
+            }
+        }
+        NodeFeatures {
+            quartic,
+            z1,
+            z3,
+            form: CubeForm::RankOne(terms),
+        }
+    }
+}
+
+/// One node's contribution: its quartic sum, rank-one feature `z₁`, cubic
+/// feature `z₃`, and the factored form `z₃` was built from.
+struct NodeFeatures<'a> {
+    quartic: f64,
+    z1: Vec<f64>,
+    z3: Vec<f64>,
+    form: CubeForm<'a>,
+}
+
+/// A cubic feature in the form it was built from.
+enum CubeForm<'a> {
+    /// `Z[abc] = T[ijk] F[ia] F[jb] F[kc]` with a `d³` core `T` and the
+    /// node's `d × r` factor `F`.
+    Core {
+        tensor: &'a [f64],
+        factor: &'a [f64],
+    },
+    /// `Z = Σ w v ⊗ v ⊗ v` over vectors of length `r`.
+    RankOne(Vec<(f64, Vec<f64>)>),
+}
+
+/// `z += w v ⊗ v ⊗ v`.
+fn add_rank_one(z: &mut [f64], w: f64, v: &[f64], r: usize) {
+    for i in 0..r {
+        for j in 0..r {
+            let x = w * v[i] * v[j];
+            let row = &mut z[(i * r + j) * r..(i * r + j + 1) * r];
+            for (zk, vk) in row.iter_mut().zip(v) {
+                *zk += x * vk;
+            }
         }
     }
 }
@@ -617,36 +872,65 @@ impl CubeScratch {
 }
 
 /// `out[abc] = M[aa'] M[bb'] M[cc'] X[a'b'c']`, or with `Mᵀ` when
-/// `transposed`: three mode products, each one GEMM (the middle one `r`
-/// GEMMs of `r × r`) on views of the caller's buffers, with no allocation.
+/// `transposed`, for `M = diag(Q, I)` with `Q` its leading `k × k` block:
+/// every transfer and every product of transfers has that form, since the
+/// anchor and border columns pass through unchanged. Each mode product is
+/// then one GEMM on the leading `k` indices of that mode, `k² r²` work
+/// instead of `r⁴`, on the caller's buffers.
 fn apply_cube_into(
     x: &[f64],
     m: &[f64],
     r: usize,
+    k: usize,
     transposed: bool,
     scratch: &mut CubeScratch,
     out: &mut [f64],
 ) {
     use ndarray::linalg::general_mat_mul;
-    use ndarray::{ArrayView2, ArrayViewMut2};
+    use ndarray::{s, ArrayView2, ArrayViewMut2};
+    debug_assert!((0..r).all(|a| (0..r).all(|b| {
+        let v = m[a * r + b];
+        if a < k && b < k {
+            true
+        } else if a == b {
+            v == 1.0
+        } else {
+            v == 0.0
+        }
+    })));
     let rr = r * r;
     let mv = ArrayView2::from_shape((r, r), m).expect("r × r");
-    let op = if transposed { mv.t() } else { mv };
-    // y1 (r × r²) = op · X (r × r²).
-    let xv = ArrayView2::from_shape((r, rr), x).expect("r × r²");
-    let mut y1 = ArrayViewMut2::from_shape((r, rr), &mut scratch.y1[..]).expect("r × r²");
-    general_mat_mul(1.0, &op, &xv, 0.0, &mut y1);
-    // y2_a (r × r) = op · y1_a (r × r) for every first index a.
-    for a in 0..r {
-        let src = ArrayView2::from_shape((r, r), &scratch.y1[a * rr..(a + 1) * rr]).expect("r × r");
-        let mut dst = ArrayViewMut2::from_shape((r, r), &mut scratch.y2[a * rr..(a + 1) * rr])
-            .expect("r × r");
-        general_mat_mul(1.0, &op, &src, 0.0, &mut dst);
+    let q = mv.slice(s![..k, ..k]);
+    let op = if transposed { q.t() } else { q };
+    // Mode 1: rows 0..k of the (r × r²) unfolding.
+    let y1 = &mut scratch.y1[..r * rr];
+    y1[k * rr..].copy_from_slice(&x[k * rr..r * rr]);
+    {
+        let xv = ArrayView2::from_shape((k, rr), &x[..k * rr]).expect("k × r²");
+        let mut dst = ArrayViewMut2::from_shape((k, rr), &mut y1[..k * rr]).expect("k × r²");
+        general_mat_mul(1.0, &op, &xv, 0.0, &mut dst);
     }
-    // out (r² × r) = y2 (r² × r) · opᵀ.
-    let y2 = ArrayView2::from_shape((rr, r), &scratch.y2[..]).expect("r² × r");
-    let mut ov = ArrayViewMut2::from_shape((rr, r), out).expect("r² × r");
-    general_mat_mul(1.0, &y2, &op.t(), 0.0, &mut ov);
+    // Mode 2: rows 0..k of each (r × r) slice.
+    let y2 = &mut scratch.y2[..r * rr];
+    for a in 0..r {
+        let src = &scratch.y1[a * rr..(a + 1) * rr];
+        let dst = &mut y2[a * rr..(a + 1) * rr];
+        dst[k * r..].copy_from_slice(&src[k * r..]);
+        let sv = ArrayView2::from_shape((k, r), &src[..k * r]).expect("k × r");
+        let mut dv = ArrayViewMut2::from_shape((k, r), &mut dst[..k * r]).expect("k × r");
+        general_mat_mul(1.0, &op, &sv, 0.0, &mut dv);
+    }
+    // Mode 3: columns 0..k of the (r² × r) unfolding.
+    let y2v = ArrayView2::from_shape((rr, r), &scratch.y2[..rr * r]).expect("r² × r");
+    let mut ov = ArrayViewMut2::from_shape((rr, r), &mut out[..rr * r]).expect("r² × r");
+    ov.slice_mut(s![.., k..]).assign(&y2v.slice(s![.., k..]));
+    general_mat_mul(
+        1.0,
+        &y2v.slice(s![.., ..k]),
+        &op.t(),
+        0.0,
+        &mut ov.slice_mut(s![.., ..k]),
+    );
 }
 
 struct Piece {
@@ -667,34 +951,54 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 /// `Z[abc] = T[ijk] F[ia] F[jb] F[kc]`, one index at a time, each step a
 /// GEMM.
 fn cube_features(t: &[f64], f: &[f64], d: usize, r: usize) -> Vec<f64> {
-    use ndarray::linalg::general_mat_mul;
-    use ndarray::{Array2, ArrayView2, ArrayViewMut2};
-    let fv = ArrayView2::from_shape((d, r), f).expect("d × r");
-    // s1 (d² × r) = T (d² × d) · F.
-    let tv = ArrayView2::from_shape((d * d, d), t).expect("d² × d");
-    let mut s1 = Array2::<f64>::zeros((d * d, r));
-    general_mat_mul(1.0, &tv, &fv, 0.0, &mut s1);
-    // s2_i (r × r) = Fᵀ · s1_i (d × r) for every first index i.
-    let mut s2 = vec![0.0; d * r * r];
-    let s1 = s1.as_slice().expect("standard layout");
-    for i in 0..d {
-        let src = ArrayView2::from_shape((d, r), &s1[i * d * r..(i + 1) * d * r]).expect("d × r");
-        let mut dst =
-            ArrayViewMut2::from_shape((r, r), &mut s2[i * r * r..(i + 1) * r * r]).expect("r × r");
-        general_mat_mul(1.0, &fv.t(), &src, 0.0, &mut dst);
-    }
-    // Z (r × r²) = Fᵀ · s2 (d × r²).
-    let s2v = ArrayView2::from_shape((d, r * r), &s2[..]).expect("d × r²");
     let mut out = vec![0.0; r * r * r];
-    let mut ov = ArrayViewMut2::from_shape((r, r * r), &mut out[..]).expect("r × r²");
-    general_mat_mul(1.0, &fv.t(), &s2v, 0.0, &mut ov);
+    cube_features_into(t, f, d, r, &mut CubeScratch::new(r), &mut out);
     out
 }
 
+/// [`cube_features`] into `out`, with the intermediates in `scratch`
+/// (`d ≤ r`, so `d² r` and `d r²` fit in its `r³` buffers).
+fn cube_features_into(
+    t: &[f64],
+    f: &[f64],
+    d: usize,
+    r: usize,
+    scratch: &mut CubeScratch,
+    out: &mut [f64],
+) {
+    use ndarray::linalg::general_mat_mul;
+    use ndarray::{ArrayView2, ArrayViewMut2};
+    let fv = ArrayView2::from_shape((d, r), f).expect("d × r");
+    if scratch.y1.len() < d * d * r || scratch.y2.len() < d * r * r {
+        scratch.y1.resize(d * d * r, 0.0);
+        scratch.y2.resize(d * r * r, 0.0);
+    }
+    // s1 (d² × r) = T (d² × d) · F.
+    let tv = ArrayView2::from_shape((d * d, d), t).expect("d² × d");
+    {
+        let mut s1 =
+            ArrayViewMut2::from_shape((d * d, r), &mut scratch.y1[..d * d * r]).expect("d² × r");
+        general_mat_mul(1.0, &tv, &fv, 0.0, &mut s1);
+    }
+    // s2_i (r × r) = Fᵀ · s1_i (d × r) for every first index i.
+    for i in 0..d {
+        let src =
+            ArrayView2::from_shape((d, r), &scratch.y1[i * d * r..(i + 1) * d * r]).expect("d × r");
+        let mut dst =
+            ArrayViewMut2::from_shape((r, r), &mut scratch.y2[i * r * r..(i + 1) * r * r])
+                .expect("r × r");
+        general_mat_mul(1.0, &fv.t(), &src, 0.0, &mut dst);
+    }
+    // Z (r × r²) = Fᵀ · s2 (d × r²).
+    let s2v = ArrayView2::from_shape((d, r * r), &scratch.y2[..d * r * r]).expect("d × r²");
+    let mut ov = ArrayViewMut2::from_shape((r, r * r), out).expect("r × r²");
+    general_mat_mul(1.0, &fv.t(), &s2v, 0.0, &mut ov);
+}
+
 /// `X[abc] ← M[aa'] M[bb'] M[cc'] X[a'b'c']`.
-fn apply_cube(x: &[f64], m: &[f64], r: usize) -> Vec<f64> {
+fn apply_cube(x: &[f64], m: &[f64], r: usize, k: usize) -> Vec<f64> {
     let mut out = vec![0.0; r * r * r];
-    apply_cube_into(x, m, r, false, &mut CubeScratch::new(r), &mut out);
+    apply_cube_into(x, m, r, k, false, &mut CubeScratch::new(r), &mut out);
     out
 }
 
@@ -1069,6 +1373,17 @@ mod tests {
             signs: vec![-1.0],
         };
         let gt = GreenTransfer::new(d, &nodes, true, Some(&border)).unwrap();
+        // The cube kernel relies on every transfer being diag(Q, I).
+        let r = gt.r;
+        for t in &gt.transfers {
+            for a in 0..r {
+                for b in 0..r {
+                    if a >= d || b >= d {
+                        assert_eq!(t[a * r + b], if a == b { 1.0 } else { 0.0 });
+                    }
+                }
+            }
+        }
         let one = gt.contract(&nodes).unwrap();
         for chunks in [2, 3, 7, 16, 97] {
             let many = gt.contract_chunked(&nodes, chunks).unwrap();
@@ -1083,5 +1398,152 @@ mod tests {
                 );
             }
         }
+    }
+    /// Lennard-Jones pair jets `f(s) = 4 w (s⁻⁶ − s⁻³)` on a jittered
+    /// tetrahedron per node, with unequal masses, and the dense `d³`, `d⁴`
+    /// vertices summed from the pair tensors themselves.
+    fn lj_pairs(rng: &mut Lcg, nodes: &mut [ChainNode]) -> Vec<Vec<RadialPairJet>> {
+        let atoms = 4;
+        let d = 3 * atoms;
+        let masses: [f64; 4] = [20.18, 21.0, 22.0, 19.0];
+        let base = [
+            [0.0, 0.0, 0.0],
+            [1.12, 0.0, 0.0],
+            [0.56, 0.97, 0.0],
+            [0.56, 0.32, 0.91],
+        ];
+        let mut out = Vec::new();
+        for node in nodes.iter_mut() {
+            let weight = 0.05 * (1.0 + 0.5 * rng.next());
+            let x: Vec<[f64; 3]> = base
+                .iter()
+                .map(|p| std::array::from_fn(|k| p[k] + 0.05 * rng.next()))
+                .collect();
+            let (mut cubic, mut quartic) = (vec![0.0; d * d * d], vec![0.0; d * d * d * d]);
+            let mut row = Vec::new();
+            for i in 0..atoms {
+                for j in i + 1..atoms {
+                    let r: [f64; 3] = std::array::from_fn(|k| x[i][k] - x[j][k]);
+                    let s2 = dot3(r, r);
+                    // f^(k)(s) for f = 4 w (s⁻⁶ − s⁻³).
+                    let deriv = |k: i32| {
+                        let (mut c6, mut c3) = (1.0, 1.0);
+                        for m in 0..k {
+                            c6 *= -(6.0 + f64::from(m));
+                            c3 *= -(3.0 + f64::from(m));
+                        }
+                        4.0 * weight * (c6 * s2.powi(-6 - k) - c3 * s2.powi(-3 - k))
+                    };
+                    let (f2, f3, f4) = (deriv(2), deriv(3), deriv(4));
+                    let (mi, mj) = (1.0 / masses[i].sqrt(), 1.0 / masses[j].sqrt());
+                    row.push(RadialPairJet {
+                        i,
+                        j,
+                        displacement: r,
+                        inverse_sqrt_mass_i: mi,
+                        inverse_sqrt_mass_j: mj,
+                        f2,
+                        f3,
+                        f4,
+                    });
+                    // The pair map: displacement component k from coordinate col.
+                    let mut map = vec![[0.0; 3]; d];
+                    for k in 0..3 {
+                        map[3 * i + k][k] = mi;
+                        map[3 * j + k][k] = -mj;
+                    }
+                    let delta = |a: usize, b: usize| if a == b { 1.0 } else { 0.0 };
+                    let c3 = |a: usize, b: usize, c: usize| {
+                        8.0 * f3 * r[a] * r[b] * r[c]
+                            + 4.0
+                                * f2
+                                * (r[a] * delta(b, c) + r[b] * delta(a, c) + r[c] * delta(a, b))
+                    };
+                    let c4 = |a: usize, b: usize, c: usize, e: usize| {
+                        16.0 * f4 * r[a] * r[b] * r[c] * r[e]
+                            + 8.0
+                                * f3
+                                * (r[a] * r[b] * delta(c, e)
+                                    + r[a] * r[c] * delta(b, e)
+                                    + r[a] * r[e] * delta(b, c)
+                                    + r[b] * r[c] * delta(a, e)
+                                    + r[b] * r[e] * delta(a, c)
+                                    + r[c] * r[e] * delta(a, b))
+                            + 4.0
+                                * f2
+                                * (delta(a, b) * delta(c, e)
+                                    + delta(a, c) * delta(b, e)
+                                    + delta(a, e) * delta(b, c))
+                    };
+                    let cols: Vec<(usize, usize, f64)> = (0..d)
+                        .flat_map(|col| (0..3).map(move |k| (col, k)))
+                        .filter_map(|(col, k)| {
+                            let m = map[col][k];
+                            (m != 0.0).then_some((col, k, m))
+                        })
+                        .collect();
+                    for &(p, a, ma) in &cols {
+                        for &(q, b, mb) in &cols {
+                            for &(t, c, mc) in &cols {
+                                cubic[(p * d + q) * d + t] += ma * mb * mc * c3(a, b, c);
+                                for &(u, e, me) in &cols {
+                                    quartic[((p * d + q) * d + t) * d + u] +=
+                                        ma * mb * mc * me * c4(a, b, c, e);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            node.cubic = cubic;
+            node.quartic = quartic;
+            out.push(row);
+        }
+        out
+    }
+
+    #[test]
+    fn radial_pairs_contract_as_their_dense_vertices() {
+        let mut rng = Lcg(43);
+        let (d, n) = (12, 9);
+        let mut nodes = chain(&mut rng, d, n, 0.4, 1.0);
+        let pairs = lj_pairs(&mut rng, &mut nodes);
+        for border in [
+            None,
+            Some(SignedBorder {
+                rows: (0..n)
+                    .map(|_| (0..2 * d).map(|_| 0.2 * rng.next()).collect())
+                    .collect(),
+                signs: vec![1.0, -1.0],
+            }),
+        ] {
+            let gt = GreenTransfer::new(d, &nodes, true, border.as_ref()).unwrap();
+            let dense = gt.contract(&nodes).unwrap();
+            for chunks in [1, 3, 9] {
+                let radial = gt.contract_radial_pairs(&pairs, chunks).unwrap();
+                let chunked = gt.contract_chunked(&nodes, chunks).unwrap();
+                for (x, y, z, w) in [
+                    (radial.quartic, dense.quartic, chunked.quartic, "quartic"),
+                    (radial.tadpole, dense.tadpole, chunked.tadpole, "tadpole"),
+                    (radial.sunset, dense.sunset, chunked.sunset, "sunset"),
+                    (radial.gamma, dense.gamma, chunked.gamma, "gamma"),
+                ] {
+                    assert!(
+                        (x - y).abs() <= 1e-12 * y.abs() && (z - y).abs() <= 1e-12 * y.abs(),
+                        "{chunks} pieces {w}: radial {x} chunked {z} dense {y}"
+                    );
+                }
+            }
+        }
+        let mut bad = pairs.clone();
+        bad[2][0].j = bad[2][0].i;
+        assert!(gt_refuses(&nodes, &bad));
+    }
+
+    fn gt_refuses(nodes: &[ChainNode], pairs: &[Vec<RadialPairJet>]) -> bool {
+        GreenTransfer::new(12, nodes, true, None)
+            .unwrap()
+            .contract_radial_pairs(pairs, 1)
+            .is_err()
     }
 }
