@@ -1,7 +1,7 @@
 //! Bead reference ladder of H + CH4 with exact jet Hessians.
 //!
 //! ```text
-//! si-cbe-ring --temperature 300 --beads 64,128,256 --saddle x_ts.f64 [--target 1e-10]
+//! si-cbe-ring --temperature 300 --beads 64,128,256 --saddle x_ts.f64 [--target 1e-10] [--beta B]
 //! ```
 //!
 //! `--saddle` is the saddle as 18 little-endian f64 values in bohr. Every rung
@@ -49,7 +49,11 @@ fn main() {
     let target: f64 = argument("--target")
         .map(|t| t.parse().expect("target"))
         .unwrap_or(1e-10);
-    let beta = 1.0 / (KB_DEFAULT * temperature);
+    // `--beta` pins the inverse temperature of a record made with another
+    // Boltzmann constant; the spectral seed still runs at `--temperature`.
+    let beta = argument("--beta")
+        .map(|t| t.parse().expect("beta"))
+        .unwrap_or(1.0 / (KB_DEFAULT * temperature));
 
     let mut pes = CbePes::open_located().unwrap_or_else(|error| panic!("libcbe: {error}"));
     let d = pes.dimension();
