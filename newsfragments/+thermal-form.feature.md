@@ -1,1 +1,0 @@
-`saddle_thermal_form` keeps the purely transverse cubic out of the generator and adds its second-order thermal effect through the imaginary-time Duhamel integral, so a 2:1 transverse resonance, exact or near, enters the block thermal ratio as a finite term. Away from resonance it equals the eliminated form.
