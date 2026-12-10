@@ -63,7 +63,7 @@ fn nlo_ladder() -> serde_json::Value {
     let gamma = r.terms.total();
     let gauss_norm = |hbar: f64| 2.0 * std::f64::consts::PI * hbar / (H[0] * H[1]).sqrt();
     let mut rows = Vec::new();
-    for hbar in [0.04, 0.02, 0.01, 0.005] {
+    for hbar in [0.04_f64, 0.02, 0.01, 0.005] {
         let half = 12.0 * hbar.sqrt();
         let n = 801;
         let step = 2.0 * half / (n - 1) as f64;
