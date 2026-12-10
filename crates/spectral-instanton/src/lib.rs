@@ -103,12 +103,16 @@ mod hvp_jet;
 mod next_order;
 mod pinned_flux;
 mod reaction_measure;
+mod matched_thermal;
 mod qnf;
 mod resonant_blocks;
 mod scattering_composition;
 mod semiseparable;
 pub use reaction_measure::{
     compression_rank, cumulative_certificate, lanczos, log_laplace, thermal_bracket, Atoms, Jacobi,
+};
+pub use matched_thermal::{
+    endpoint_mismatch, first_amplitude, matched_thermal, principal_part, MatchedThermal, Primitive,
 };
 pub use qnf::{saddle_normal_form, NormalForm, QnfRefusal};
 pub use resonant_blocks::{logistic_slope, logistic_transmission, thermal_coefficients, ResonantBlock};
