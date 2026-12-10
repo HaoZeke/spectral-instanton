@@ -103,6 +103,7 @@ mod hvp_jet;
 mod next_order;
 mod pinned_flux;
 mod reaction_measure;
+pub mod symbol_tail;
 mod matched_thermal;
 mod qnf;
 mod resonant_blocks;
