@@ -164,10 +164,13 @@ fn eig2(m: [f64; 4]) -> [f64; 2] {
     [half - rad, half + rad]
 }
 
+/// Energy and the `A`, `B`, `D` matrices of a 2×2 block, row-major.
+type Block2 = (f64, [f64; 4], [f64; 4], [f64; 4]);
+
 fn resonant_record() -> serde_json::Value {
     let lambda = 1.1;
     // Two noncommuting 2×2 blocks and one singlet.
-    let blocks: [(f64, [f64; 4], [f64; 4], [f64; 4]); 2] = [
+    let blocks: [Block2; 2] = [
         (
             1.35,
             [0.4, 0.3, 0.3, -0.2],
@@ -354,7 +357,7 @@ fn symmetric(n: usize, rank: usize, index: &[usize], v: f64, out: &mut [f64]) {
     let total = n.pow(rank as u32);
     let mut sorted = index.to_vec();
     sorted.sort_unstable();
-    for flat in 0..total {
+    for (flat, slot) in out.iter_mut().enumerate().take(total) {
         let mut idx = Vec::with_capacity(rank);
         let mut rem = flat;
         for _ in 0..rank {
@@ -363,7 +366,7 @@ fn symmetric(n: usize, rank: usize, index: &[usize], v: f64, out: &mut [f64]) {
         }
         idx.sort_unstable();
         if idx == sorted {
-            out[flat] = v;
+            *slot = v;
         }
     }
 }

@@ -375,7 +375,7 @@ fn singular_vector_residual(
     } else {
         rnorm / anorm
     };
-    if !(relative <= factor) {
+    if relative.is_nan() || relative > factor {
         return Err(SiError::runtime(format!(
             "singular-vector residual {relative:.8e} exceeds {factor:.8e}"
         )));

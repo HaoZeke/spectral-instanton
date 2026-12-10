@@ -58,6 +58,9 @@ pub fn block_range(n_items: usize, n_ranks: usize, rank: usize) -> Range<usize> 
     start..(start + len)
 }
 
+/// Node range of one thread with its energies, gradients and Hessians.
+type NodeEvaluations = (std::ops::Range<usize>, Vec<f64>, Vec<f64>, Vec<f64>);
+
 /// Rank that owns global item `index` under [`block_range`], matching
 /// `readcon_core::distrib::block_owner`.
 #[inline]
@@ -1044,10 +1047,7 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
             }
         } else {
             let pes_ref: &P = &*pes;
-            let sub_evals: Result<
-                Vec<(std::ops::Range<usize>, Vec<f64>, Vec<f64>, Vec<f64>)>,
-                SiError,
-            > = pool.install(|| {
+            let sub_evals: Result<Vec<NodeEvaluations>, SiError> = pool.install(|| {
                 (0..n_thr)
                     .into_par_iter()
                     .map(|t| {

@@ -124,8 +124,8 @@ impl ScatteringBlock {
         let mut m = [[Complex::ZERO; 2]; 2];
         for i in 0..2 {
             for j in 0..2 {
-                for k in 0..2 {
-                    m[i][j] = m[i][j] + s[k][i].conj() * s[k][j];
+                for row in &s {
+                    m[i][j] = m[i][j] + row[i].conj() * row[j];
                 }
             }
             m[i][i] = m[i][i] - Complex::ONE;

@@ -780,8 +780,7 @@ impl PinnedBasis {
             check_vec(jacobians[leg], nj, "chirp Jacobian")?;
             let step = 1.0 / (nj - 1) as f64;
             let first_mode = 2 + if leg == 0 { 0 } else { modes[0] };
-            for i in 0..nj {
-                let jac = jacobians[leg][i];
+            for (i, &jac) in jacobians[leg].iter().enumerate() {
                 if jac <= 0.0 {
                     return Err(NloRefusal::Shape("nonpositive chirp Jacobian"));
                 }
