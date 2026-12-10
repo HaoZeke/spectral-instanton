@@ -1,6 +1,7 @@
 //! Evidence record for the projected NLO kernel, the reaction-measure
 //! bracket, scattering composition, resonant blocks and the ordered loop
-//! contraction. Prints one JSON object.
+//! contraction, and the saddle normal form built from fourth-order jets.
+//! Prints one JSON object.
 
 use serde_json::json;
 use spectral_instanton::{
@@ -9,6 +10,7 @@ use spectral_instanton::{
     thermal_coefficients, ActionChart, Amplitude, Jet, JetSource, NloOptions, NloResult,
     ResonantBlock, Sample,
 };
+use spectral_instanton::{saddle_normal_form, NormalForm};
 use std::time::Instant;
 
 /// `S = ½(h₀x² + h₁y²) + (t/6)(x³ + 3xy²) + (q/24)(x² + y²)²`, amplitude
@@ -346,6 +348,103 @@ fn loops_record() -> serde_json::Value {
     json!({"rank": r, "dimension": d, "rows": rows})
 }
 
+/// Row-major symmetric tensor of rank `rank` on `n` coordinates with the
+/// value `v` on every permutation of `index`.
+fn symmetric(n: usize, rank: usize, index: &[usize], v: f64, out: &mut [f64]) {
+    let total = n.pow(rank as u32);
+    let mut sorted = index.to_vec();
+    sorted.sort_unstable();
+    for flat in 0..total {
+        let mut idx = Vec::with_capacity(rank);
+        let mut rem = flat;
+        for _ in 0..rank {
+            idx.push(rem % n);
+            rem /= n;
+        }
+        idx.sort_unstable();
+        if idx == sorted {
+            out[flat] = v;
+        }
+    }
+}
+
+fn cumulative(nf: &NormalForm, e: f64, hbar: f64) -> (f64, f64) {
+    let mut lo = 0.0;
+    let mut nlo = 0.0;
+    for block in nf.blocks(40) {
+        lo += block.transmission(e, nf.lambda, 0.0);
+        nlo += block.transmission(e, nf.lambda, hbar);
+    }
+    (lo, nlo)
+}
+
+fn eckart(e_abs: f64, v0: f64, a: f64, hbar: f64) -> f64 {
+    let c = std::f64::consts::PI * (2.0 * e_abs).sqrt() / hbar * a;
+    let b = 0.5 * std::f64::consts::PI * (8.0 * v0 * a * a / (hbar * hbar) - 1.0).sqrt();
+    let ratio =
+        (2.0 * (b - c)).exp() * ((1.0 + (-2.0 * b).exp()) / (1.0 - (-2.0 * c).exp())).powi(2);
+    1.0 / (1.0 + ratio)
+}
+
+fn normal_form_record() -> serde_json::Value {
+    let lambda = 2.0_f64.sqrt();
+    let hbars = [0.24, 0.12, 0.06, 0.03];
+    // Two-dimensional benchmark: exp(−x²) + ω²y²/2 + (g x + k x²) exp(−x²) y².
+    let (omega, g, k) = (0.9, 0.12, 0.08);
+    let mut t3 = vec![0.0; 8];
+    symmetric(2, 3, &[0, 1, 1], 2.0 * g, &mut t3);
+    let mut t4 = vec![0.0; 16];
+    t4[0] = 12.0;
+    symmetric(2, 4, &[0, 0, 1, 1], 4.0 * k, &mut t4);
+    let start = Instant::now();
+    let nf2 = saddle_normal_form(lambda, &[omega], &t3, &t4).unwrap();
+    let build2 = start.elapsed().as_secs_f64();
+    let mut rows2 = Vec::new();
+    for hbar in hbars {
+        for e in [0.0, 0.5, 1.0, 1.5] {
+            let (lo, nlo) = cumulative(&nf2, e, hbar);
+            rows2.push(json!({"hbar": hbar, "e": e, "lo": lo, "nlo": nlo}));
+        }
+    }
+    // Three-dimensional 1:1 block: exp(−x²) + ω²(y² + w²)/2 + exp(−x²)(k x² y w + q y⁴).
+    let (k3, q3) = (0.08, 0.04);
+    let c3 = vec![0.0; 27];
+    let mut q4 = vec![0.0; 81];
+    q4[0] = 12.0;
+    symmetric(3, 4, &[1, 1, 1, 1], 24.0 * q3, &mut q4);
+    symmetric(3, 4, &[0, 0, 1, 2], 2.0 * k3, &mut q4);
+    let nf3 = saddle_normal_form(lambda, &[omega, omega], &c3, &q4).unwrap();
+    let mut rows3 = Vec::new();
+    for hbar in hbars {
+        for e in [0.0, 0.75, 1.5] {
+            let (lo, nlo) = cumulative(&nf3, e, hbar);
+            rows3.push(json!({"hbar": hbar, "e": e, "lo": lo, "nlo": nlo}));
+        }
+    }
+    // One-dimensional Eckart barrier V₀ sech²(x/a), V₀ = a = 1.
+    let nf1 = saddle_normal_form(lambda, &[], &[0.0], &[16.0]).unwrap();
+    let single = nf1.channel(&[]);
+    let mut rows1 = Vec::new();
+    for hbar in [0.16, 0.08, 0.04, 0.02, 0.01] {
+        let mut lo_err = 0.0_f64;
+        let mut nlo_err = 0.0_f64;
+        for e in [-0.6, -0.3, 0.0, 0.3, 0.6] {
+            let exact = eckart(1.0 + hbar * e, 1.0, 1.0, hbar);
+            lo_err = lo_err.max((single.transmission(e, lambda, 0.0) / exact - 1.0).abs());
+            nlo_err = nlo_err.max((single.transmission(e, lambda, hbar) / exact - 1.0).abs());
+        }
+        rows1.push(json!({"hbar": hbar, "lo": lo_err, "nlo": nlo_err}));
+    }
+    json!({
+        "benchmark": {
+            "a": nf2.a, "b": nf2.b[0], "c": nf2.c[0], "d_weyl": nf2.d_weyl, "d": nf2.d,
+            "build_seconds": build2, "rows": rows2,
+        },
+        "resonant": {"block_coupling": nf3.block_coupling, "a": nf3.a, "d": nf3.d, "rows": rows3},
+        "eckart": rows1,
+    })
+}
+
 fn main() {
     let record = json!({
         "projected_nlo": nlo_ladder(),
@@ -353,6 +452,7 @@ fn main() {
         "composition": composition_record(),
         "resonant_blocks": resonant_record(),
         "ordered_loops": loops_record(),
+        "normal_form": normal_form_record(),
     });
     println!("{}", serde_json::to_string_pretty(&record).unwrap());
 }
