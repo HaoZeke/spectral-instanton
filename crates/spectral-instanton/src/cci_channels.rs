@@ -836,6 +836,9 @@ pub struct Hybrid {
     hs: Vec<(usize, usize, Mat<f64>)>,
     b: Vec<(usize, usize, Mat<f64>)>,
     d: Vec<(usize, usize, Mat<f64>)>,
+    // Complex copies of the B and D blocks for faer matmul.
+    bc: Vec<(usize, usize, Mat<c64>)>,
+    dc: Vec<(usize, usize, Mat<c64>)>,
     ev: Vec<Vec<f64>>,
     /// Smallest omitted transverse eigenvalue.
     pub ev_min: f64,
@@ -851,6 +854,10 @@ pub struct Hybrid {
     // analysis each, reused by every energy's numeric factorization.
     s_symbolic: Option<SymbolicLu<usize>>,
     d_symbolic: Option<SymbolicLlt<usize>>,
+    // D at E = 0 with an explicit diagonal, and the value index of each
+    // diagonal entry, so D − E is a copy and q subtractions.
+    d_base: Option<SparseColMat<usize, f64>>,
+    d_diag: Vec<usize>,
 }
 
 /// One energy of [`Hybrid::solve`].
@@ -878,6 +885,12 @@ pub struct HybridRow {
     pub wing_seconds: f64,
     /// Inertia time.
     pub inertia_seconds: f64,
+    /// Numeric LU of S and the port solve.
+    pub s_seconds: f64,
+    /// Residual SVD and the numeric Cholesky of D − E.
+    pub setup_seconds: f64,
+    /// FGMRES and the correction.
+    pub krylov_seconds: f64,
     /// Total time.
     pub seconds: f64,
 }
@@ -1036,6 +1049,8 @@ impl Hybrid {
             poff,
             qoff,
             hs,
+            bc: to_complex(&b),
+            dc: to_complex(&d),
             b,
             d,
             ev,
@@ -1049,6 +1064,8 @@ impl Hybrid {
             wing_c,
             s_symbolic: None,
             d_symbolic: None,
+            d_base: None,
+            d_diag: Vec::new(),
         };
         let m = hy.bp.len();
         let pattern = hy.s_matrix(0.0, &Mat::<c64>::from_fn(m, m, |_, _| c64::new(1.0, 1.0)))?;
@@ -1056,10 +1073,18 @@ impl Hybrid {
             SymbolicLu::try_new(pattern.symbolic()).map_err(|e| SiError::runtime(format!("S symbolic: {e:?}")))?,
         );
         let d = hy.d_matrix(0.0)?;
+        hy.d_diag = (0..hy.q)
+            .map(|j| {
+                let rows = d.symbolic().row_idx_of_col_raw(j);
+                let at = rows.iter().position(|&i| i == j).expect("explicit diagonal");
+                d.symbolic().col_ptr()[j] + at
+            })
+            .collect();
         hy.d_symbolic = Some(
             SymbolicLlt::try_new(d.symbolic(), Side::Lower)
                 .map_err(|e| SiError::runtime(format!("D symbolic: {e:?}")))?,
         );
+        hy.d_base = Some(d);
         Ok(hy)
     }
 
@@ -1185,48 +1210,24 @@ impl Hybrid {
 
     fn b_apply(&self, x: &Mat<c64>) -> Mat<c64> {
         let mut y = Mat::<c64>::zeros(self.q, x.ncols());
-        for (s, t, m) in &self.b {
-            for c in 0..x.ncols() {
-                for r in 0..m.nrows() {
-                    let mut acc = c64::new(0.0, 0.0);
-                    for k in 0..m.ncols() {
-                        acc += x[(self.poff[*t] + k, c)] * m[(r, k)];
-                    }
-                    y[(self.qoff[*s] + r, c)] += acc;
-                }
-            }
+        for (s, t, m) in &self.bc {
+            block_mul(&mut y, self.qoff[*s], m.as_ref(), x, self.poff[*t]);
         }
         y
     }
 
     fn bt_apply(&self, x: &Mat<c64>) -> Mat<c64> {
         let mut y = Mat::<c64>::zeros(self.p, x.ncols());
-        for (s, t, m) in &self.b {
-            for c in 0..x.ncols() {
-                for k in 0..m.ncols() {
-                    let mut acc = c64::new(0.0, 0.0);
-                    for r in 0..m.nrows() {
-                        acc += x[(self.qoff[*s] + r, c)] * m[(r, k)];
-                    }
-                    y[(self.poff[*t] + k, c)] += acc;
-                }
-            }
+        for (s, t, m) in &self.bc {
+            block_mul(&mut y, self.poff[*t], m.transpose(), x, self.qoff[*s]);
         }
         y
     }
 
     fn d_apply(&self, e: f64, x: &Mat<c64>) -> Mat<c64> {
         let mut y = Mat::<c64>::from_fn(self.q, x.ncols(), |i, j| x[(i, j)] * (-e));
-        for (s, t, m) in &self.d {
-            for c in 0..x.ncols() {
-                for r in 0..m.nrows() {
-                    let mut acc = c64::new(0.0, 0.0);
-                    for k in 0..m.ncols() {
-                        acc += x[(self.qoff[*t] + k, c)] * m[(r, k)];
-                    }
-                    y[(self.qoff[*s] + r, c)] += acc;
-                }
-            }
+        for (s, t, m) in &self.dc {
+            block_mul(&mut y, self.qoff[*s], m.as_ref(), x, self.qoff[*t]);
         }
         y
     }
@@ -1244,6 +1245,7 @@ impl Hybrid {
             .gap(e, &sigma)
             .ok_or_else(|| SiError::runtime(format!("no certified gap at E = {e}")))?;
         let inertia_seconds = start.elapsed().as_secs_f64() - wing_seconds;
+        let mark = std::time::Instant::now();
         let r = fr.ncols();
         let s = self.s_matrix(e, &sigma)?;
         let symbolic = self.s_symbolic.clone().ok_or_else(|| SiError::runtime("S symbolic missing"))?;
@@ -1258,6 +1260,8 @@ impl Hybrid {
         s_lu.solve_in_place_with_conj(Conj::No, xl.as_mut());
         let fr_rows = Mat::<c64>::from_fn(self.p, r, |i, j| fl[(self.rflip[i], j)]);
         let t0 = fr_rows.transpose() * &xl;
+        let s_seconds = mark.elapsed().as_secs_f64();
+        let mark = std::time::Instant::now();
         let nr = fro(&t0);
         let goal = target * nr / ((1.0 + target).sqrt() + 1.0);
         let mut rfull = self.b_apply(&xl);
@@ -1266,23 +1270,51 @@ impl Hybrid {
                 *z = -*z;
             }
         }
-        let svd = rfull.thin_svd().map_err(|e| SiError::runtime(format!("residual SVD: {e:?}")))?;
-        let sv: Vec<f64> = (0..svd.S().column_vector().nrows()).map(|i| svd.S().column_vector()[i].re).collect();
-        let (rank, trunc) = residual_rank(&sv, g, goal / 2.0);
-        let u = svd.U();
-        let v = svd.V();
-        let rr = Mat::<c64>::from_fn(self.q, rank, |i, j| u[(i, j)] * sv[j]);
-        // rfull ≈ rr vh with vh = Vᴴ restricted to `rank` rows.
-        let vh = Mat::<c64>::from_fn(rank, r, |i, j| {
-            let z = v[(j, i)];
-            c64::new(z.re, -z.im)
-        });
+        // Right singular pairs from the small Gram rᴴr; the tail of a rank-k
+        // projection is measured on r itself, ‖r − r V_k V_kᴴ‖_F, so no small
+        // singular value is read from a squared spectrum.
+        let gram_r = rfull.adjoint() * &rfull;
+        let evd = gram_r
+            .self_adjoint_eigen(Side::Lower)
+            .map_err(|e| SiError::runtime(format!("residual Gram eigen: {e:?}")))?;
+        let lam = evd.S().column_vector();
+        let mut order: Vec<usize> = (0..r).collect();
+        order.sort_by(|&i, &j| lam[j].re.total_cmp(&lam[i].re));
+        let sv: Vec<f64> = order.iter().map(|&i| lam[i].re.max(0.0).sqrt()).collect();
+        let vecs = evd.U();
+        let s1 = sv.first().copied().unwrap_or(0.0);
+        let (guess, _) = residual_rank(&sv, g, goal / 2.0);
+        let mut rank = guess.max(1).min(r);
+        let mut trunc;
+        loop {
+            let vk = Mat::<c64>::from_fn(r, rank, |i, j| vecs[(i, order[j])]);
+            let proj = &rfull * &vk * vk.adjoint();
+            let mut tail = rfull.clone();
+            tail -= &proj;
+            trunc = if rank == r { 0.0 } else { 2.0 * s1 * fro(&tail) / g };
+            if trunc <= goal / 2.0 || rank == r {
+                break;
+            }
+            rank += 1;
+        }
+        let vk = Mat::<c64>::from_fn(r, rank, |i, j| vecs[(i, order[j])]);
+        // r_k = (r V_k) V_kᴴ: rr = r V_k and vh = V_kᴴ.
+        let rr = &rfull * &vk;
+        let vh = vk.adjoint().to_owned();
         // D − E ⪰ A(E) − E ≻ γ I on a certified energy, so the exact
         // preconditioner is a sparse Cholesky factor; failure is a refusal.
-        let d_mat = self.d_matrix(e)?;
+        let mut d_mat = self.d_base.clone().ok_or_else(|| SiError::runtime("D base missing"))?;
+        {
+            let vals = d_mat.val_mut();
+            for &k in &self.d_diag {
+                vals[k] -= e;
+            }
+        }
         let d_symbolic = self.d_symbolic.clone().ok_or_else(|| SiError::runtime("D symbolic missing"))?;
         let d_lu = Llt::try_new_with_symbolic(d_symbolic, d_mat.as_ref(), Side::Lower)
             .map_err(|e| SiError::runtime(format!("D − E is not positive definite: {e:?}")))?;
+        let setup_seconds = mark.elapsed().as_secs_f64();
+        let mark = std::time::Instant::now();
         let q = self.q;
         let unpack = |x: ArrayView1<f64>| Mat::<c64>::from_fn(q, rank, |i, j| c64::new(x[2 * q * j + i], x[2 * q * j + q + i]));
         let pack = |m: &Mat<c64>| {
@@ -1343,6 +1375,7 @@ impl Hybrid {
         tc += vh.transpose() * &corr * &vh;
         let res_norm = fro(&res);
         let enclosure = bilinear_enclosure(fro(&tc), res_norm, res_norm, g, trunc);
+        let krylov_seconds = mark.elapsed().as_secs_f64();
         Ok(HybridRow {
             energy: e,
             hybrid: nr * nr,
@@ -1355,9 +1388,32 @@ impl Hybrid {
             relative_residual: res_norm / rhs_norm.max(f64::MIN_POSITIVE),
             wing_seconds,
             inertia_seconds,
+            s_seconds,
+            setup_seconds,
+            krylov_seconds,
             seconds: start.elapsed().as_secs_f64(),
         })
     }
+}
+
+fn to_complex(blocks: &[(usize, usize, Mat<f64>)]) -> Vec<(usize, usize, Mat<c64>)> {
+    blocks
+        .iter()
+        .map(|(s, t, m)| (*s, *t, Mat::<c64>::from_fn(m.nrows(), m.ncols(), |i, j| c64::new(m[(i, j)], 0.0))))
+        .collect()
+}
+
+/// `y[row.., :] += m · x[col.., :]` on the block's rows and columns.
+fn block_mul(y: &mut Mat<c64>, row: usize, m: faer::MatRef<'_, c64>, x: &Mat<c64>, col: usize) {
+    let n = x.ncols();
+    faer::linalg::matmul::matmul(
+        y.as_mut().submatrix_mut(row, 0, m.nrows(), n),
+        faer::Accum::Add,
+        m,
+        x.as_ref().submatrix(col, 0, m.ncols(), n),
+        c64::new(1.0, 0.0),
+        faer::Par::Seq,
+    );
 }
 
 /// Direct dense elimination of the right wing, for comparison with the QR
