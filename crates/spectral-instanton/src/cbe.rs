@@ -2956,7 +2956,24 @@ mod tests {
         // 16384-bead jet-Hessian references at the i-PI beta, and the
         // temperature that gives the crate that beta.
         let kb_ratio = 3.1668152e-06 / KB_DEFAULT;
-        let cases = [(300.0, 2.2734060879806015), (150.0, 11.450226201786528)];
+        let cases: Vec<(f64, f64)> = std::env::var("SI_PROFILE_TEMPS")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .map(|t| {
+                        let t: f64 = t.parse().expect("temperature");
+                        let reference = if t == 300.0 {
+                            2.2734060879806015
+                        } else if t == 150.0 {
+                            11.450226201786528
+                        } else {
+                            f64::NAN
+                        };
+                        (t, reference)
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![(300.0, 2.2734060879806015), (150.0, 11.450226201786528)]);
         let (mut pes, saddle, energy) = physical_cbe();
         let factors: Vec<f64> = std::env::var("SI_PROFILE_RUNG_FACTORS")
             .ok()
@@ -2994,7 +3011,7 @@ mod tests {
             crate::orbit::set_intermediate_rungs(rungs, sqrt);
             set_uniform_two_grid(two_grid);
             set_hill_interpolation(interp);
-            for (t, reference) in cases {
+            for &(t, reference) in &cases {
                 let start = std::time::Instant::now();
                 let got = cbe_ln_kappa(&mut pes, &saddle, energy, t * kb_ratio);
                 let wall = start.elapsed().as_secs_f64();
