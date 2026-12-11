@@ -33,7 +33,34 @@ originals. The Rust records are in
   The hybrid certificate keeps whole interface slices, eliminates exact
   optical wings, factors with faer sparse LU and Cholesky (symbolic analysis
   reused across energies) and solves with rgmin FGMRES.
+- `cci_potlibc::CollinearCci`: the collinear surface in skewed coordinates as
+  a crate `Pes`, with analytic gradients and exact Hessians from potlibc's
+  forces and Hessian-vector products through the linear map `∂X/∂(x, y)`.
+  The crate's `find_instanton` runs on it unchanged.
 - `si-cci-certificate`: the evidence driver.
+
+### Archived scripts and their Rust counterparts
+
+Every archived script has a crate counterpart, and each reported number comes
+from the Rust run:
+
+| archived script | Rust | subcommand or test |
+|---|---|---|
+| `common/potential.py`, `common/setup.sh` | `cci_potlibc::{Potlibc, RgpotPotlib}` (potlibc vendors `cci.f`) | `--potlibc`, `--engine` |
+| `common/cap4.py`, `common/cap_scattering.py` (slab, Caroli trace) | `SlabDomain`, `full_slab`, `BlockTri` | `full` |
+| `cap_scattering.py::diatom` | `diatom_levels`, `tridiagonal_lowest` | `levels` |
+| `common/enriched_channels.py`, `response-enriched/channel_projection.py` | `ChannelBasis`, `reduced` | `enriched` |
+| `response-enriched/enriched_threshold.py` | seed rule in the driver | `threshold` |
+| `response-enriched/local_closed.py` | `LocalClosed` | `closed` |
+| `response-enriched/local_certificate.py` | `local_closed_check` | `local` |
+| `response-enriched/schur_symbolic.py` | exact complex-rational Galerkin identity | test `galerkin_identity_holds_in_exact_complex_rationals` |
+| `global-certificate/inertia.cpp`, `global_cci.py` | `WeightedModel`, envelope `L D Lᵀ` | `inertia` |
+| `global-certificate/energy_panels.py` | `panel_cover` | `panels` |
+| `global-certificate/inertia_verify.cpp`, `verify_inertia.py` | maryada residual intervals | `verify` |
+| `global-certificate/optical_wing.py` | `wing_direct`, optical QR recursion | `wing` |
+| `global-certificate/hybrid_certificate.py`, `hybrid_full_ports.py` | `Hybrid` (faer sparse LU and Cholesky, rgmin FGMRES) | `hybrid` |
+| `global-certificate/thermal_enclosure.py` | `ThermalModel`, Simpson intervals | `thermal` |
+| `common/orbit.py`, `common/analytic_jet.py` | `CollinearCci` with `find_instanton` | `saddle` |
 
 The theorem statements, proofs, and limits are those of the two archived
 reports ([response-enriched](cci-coherent-certificate/archive/response-enriched/REPORT.md),
@@ -119,6 +146,9 @@ si wing 6 12 30; si verify 6 12 30; si local 5
 si hybrid 6 12 30 --all; si thermal 6 12 30
 si direct
 si quadrature --panels 60 --low 64 --high 128
+si levels; si threshold; RAYON_NUM_THREADS=1 si closed 2 4 6 8 12 16
+target/release/si-cci-certificate --potlibc "$POTLIBC_PLUGIN_DIR/libpotlibc.so" \
+  --reference "$REF" --out out saddle --ratio 2
 si thermal-rule 6 12 30
 RAYON_NUM_THREADS=1 si direct --export --stride 10
 python ../../docs/measurements/cci-coherent-certificate/baseline/superlu_flux.py out "$REF" 10   # scipy 1.16, numpy 2.3
@@ -199,6 +229,73 @@ Every thermal error matches the archive at its printed precision except
 agree to within 0.5%; the largest gap is 4:8, `5.41e-4` against `5.43e-4`.
 An SVD fixes the enriched basis only up to the orthogonal completion it
 picks, and that choice moves these last digits.
+
+### Threshold seed rule
+
+The largest number of transverse modes below `E_max = 0.045` Ha on any slice,
+with the longitudinal diagonal shift `2.5 t`, is 5, as in the archive. The
+four enriched models it seeds:
+
+| seed:kept | lead DOF | max thermal rel. error | archive | max weighted spectrum error | archive |
+|---:|---:|---:|---:|---:|---:|
+| 5:7 | 693 | 4.954421e-3 | 4.954421e-3 | 4.99e-3 | 4.99e-3 |
+| 5:9 | 891 | 2.793821e-4 | 2.793823e-4 | 2.85e-4 | 2.85e-4 |
+| 5:11 | 1089 | 6.530563e-6 | 6.530737e-6 | 1.09e-5 | 1.09e-5 |
+| 5:13 | 1287 | 2.970803e-7 | 2.972403e-7 | 5.36e-6 | 5.35e-6 |
+
+The rule and the four rows run in 0.75 s on one thread.
+
+### Local closed-channel comparison model
+
+`LocalClosed` keeps `k` modes per slice in groups of four slices. It
+eliminates each slice's higher modes exactly against the retained modes of
+its neighbours, after dropping the high-high links. The archive uses this
+passive model as a comparison for the certified ladder. One thread:
+
+| k | lead DOF | max thermal rel. error | archive | Rust total s | Python total s |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 196 | 0.5310843 | 0.5310843 | 0.47 | 1.40 |
+| 4 | 392 | 0.1119746 | 0.1119746 | 0.63 | 2.02 |
+| 6 | 588 | 0.0259315 | 0.0259315 | 0.95 | 3.01 |
+| 8 | 784 | 5.654451e-3 | 5.654451e-3 | 1.36 | 4.59 |
+| 12 | 1176 | 1.371341e-4 | 1.371339e-4 | 2.41 | 7.87 |
+| 16 | 1568 | 2.479814e-4 | 2.479812e-4 | 3.76 | 12.19 |
+
+The thermal errors agree with the archive to at least six digits; k = 12
+and 16 show where the ladder stops converging, as the archive does. With every
+transverse mode retained, `LocalClosed` equals the full grid to `1e-9`
+(test `local_closed_with_every_mode_is_the_full_grid`).
+
+### Reactant levels
+
+The H₂ levels come from the same surface with the third atom far away, on
+`dx = 0.004` bohr up to 10 bohr with a second-order stencil. Sturm bisection
+gives the eight lowest eigenvalues to adjacent-double spacing. The
+maximum difference from the archived levels shrinks with the third atom's
+distance: `1.7e-7` Ha at 20 bohr, `2.9e-9` at 40 and `5.3e-11` at 80.
+`E₀ = 0.0099321334527` Ha at 80 bohr against the archived
+`0.0099321335025`. Each set takes 0.25 s.
+
+### Saddle, crossover and instanton orbit
+
+Newton on the analytic gradient and Hessian from potlibc converges in five
+steps. `find_instanton` then continues the two-cosine seed to `β = 2β_c` in
+0.47 s:
+
+| quantity | Rust | `orbit.py` |
+|---|---:|---:|
+| saddle `y` (bohr) | 2.4850454279 | 2.48504543 |
+| `V‡` (Ha) | 0.0153011011568 | 0.0153011011549 |
+| unweighted `ω` | 0.29325892460 | 0.2932589244 |
+| `T_c` (K) | 343.85593585 | 343.85593563 |
+| `S(2β_c)` | 23.046632548 | 23.046632555 |
+
+The archive's action measures energy from zero; the crate's measures it from
+the saddle, so the table reports `S_rel + β V‡` (`S_rel = −5.0564484`, 128
+cosines). The two agree to `3e-10` relative, inside the 5e-8 orbit
+tolerance. The CCI plugin has Hessian-vector products but no gradient jet,
+so the seed runs without the quartic window and starts its continuation at
+`1.5 β_c`.
 
 ### Weighted inertia and energy panels
 

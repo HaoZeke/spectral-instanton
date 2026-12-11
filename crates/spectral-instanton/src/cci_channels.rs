@@ -438,6 +438,280 @@ pub fn full_slab(domain: &SlabDomain) -> GroupedSlab {
     )
 }
 
+/// The `count` lowest eigenvalues of the symmetric tridiagonal matrix with
+/// diagonal `diag` and constant off-diagonal `off`, by Sturm-count
+/// bisection to the spacing of adjacent doubles.
+pub fn tridiagonal_lowest(diag: &[f64], off: f64, count: usize) -> Vec<f64> {
+    let below = |x: f64| {
+        let mut n = 0;
+        let mut q = 1.0;
+        for (i, &d) in diag.iter().enumerate() {
+            q = d - x - if i == 0 { 0.0 } else { off * off / q };
+            if q == 0.0 {
+                q = f64::MIN_POSITIVE;
+            }
+            if q < 0.0 {
+                n += 1;
+            }
+        }
+        n
+    };
+    let lo = diag.iter().copied().fold(f64::INFINITY, f64::min) - 2.0 * off.abs();
+    let hi = diag.iter().copied().fold(f64::NEG_INFINITY, f64::max) + 2.0 * off.abs();
+    (0..count)
+        .map(|k| {
+            let (mut a, mut b) = (lo, hi);
+            loop {
+                let m = 0.5 * (a + b);
+                if m <= a || m >= b {
+                    break 0.5 * (a + b);
+                }
+                if below(m) > k {
+                    b = m;
+                } else {
+                    a = m;
+                }
+            }
+        })
+        .collect()
+}
+
+/// Lowest vibrational levels of the reactant diatom: the collinear surface
+/// along `r₁` with the third atom `far` bohr away, on the grid
+/// `r = dx, 2 dx, … < r_max` with a second-order stencil and reduced mass
+/// `mass / 2`. `pes(r₁, r₂)` returns energies for bond-length arrays.
+///
+/// # Errors
+///
+/// Any error of `pes`.
+pub fn diatom_levels<F>(
+    mut pes: F,
+    mass: f64,
+    dx: f64,
+    r_max: f64,
+    far: f64,
+    count: usize,
+) -> Result<Vec<f64>, SiError>
+where
+    F: FnMut(&[f64], &[f64]) -> Result<Vec<f64>, SiError>,
+{
+    let n = ((r_max - dx) / dx).ceil() as usize;
+    let r: Vec<f64> = (1..=n)
+        .map(|i| i as f64 * dx)
+        .filter(|&x| x < r_max)
+        .collect();
+    let v = pes(&r, &vec![far; r.len()])?;
+    let t = 1.0 / (mass * dx * dx);
+    let diag: Vec<f64> = v.iter().map(|&x| 2.0 * t + x).collect();
+    Ok(tridiagonal_lowest(&diag, -t, count))
+}
+
+/// Local exact high-channel elimination after dropping high-high
+/// interslice links: a passive comparison model, not a certificate.
+///
+/// Each slice keeps its `k` lowest transverse modes; slices are grouped in
+/// fours outward from `x = 3` with the center `[−2, 2]`. Every slice's
+/// higher modes (CAP-shifted, `w − i·cap`) are eliminated exactly against
+/// the retained modes of the slices within two steps, after their mutual
+/// high-high links are dropped, which leaves a diagonal energy-dependent
+/// closure. The left lead is the mirror of the right.
+#[derive(Debug, Clone)]
+pub struct LocalClosed {
+    base: Vec<Mat<c64>>,
+    off: Vec<Mat<c64>>,
+    closures: Vec<(Vec<c64>, Vec<(usize, Mat<f64>)>)>,
+    perm: Vec<usize>,
+    /// Retained lead dimension (all groups but the center).
+    pub lead: usize,
+    /// Center dimension.
+    pub center: usize,
+}
+
+impl LocalClosed {
+    /// Build with `k` retained modes per slice.
+    ///
+    /// # Errors
+    ///
+    /// A failed transverse eigensolve.
+    pub fn new(domain: &SlabDomain, k: usize) -> Result<Self, SiError> {
+        let nx = domain.nx() as isize;
+        let mut groups: Vec<Vec<isize>> = (3..=nx)
+            .step_by(4)
+            .map(|i| (i..(i + 4).min(nx + 1)).collect())
+            .collect();
+        groups.reverse();
+        groups.push((-2..=2).collect());
+        let mut modes: BTreeMap<isize, (Vec<f64>, Mat<f64>)> = BTreeMap::new();
+        for i in 0..=nx {
+            let a = domain.transverse(i, 5.0);
+            let eig = a
+                .self_adjoint_eigen(Side::Lower)
+                .map_err(|e| SiError::runtime(format!("transverse eigen {i}: {e:?}")))?;
+            let w: Vec<f64> = (0..a.nrows()).map(|r| eig.S().column_vector()[r]).collect();
+            modes.insert(i, (w, eig.U().to_owned()));
+        }
+        let mode = |i: isize| &modes[&i.abs()];
+        let cplx = |i: isize, e: f64| c64::new(e, -domain.slice(i).w);
+        let mut cuts: BTreeMap<isize, (usize, usize, usize)> = BTreeMap::new();
+        let mut sizes = Vec::new();
+        for (g, members) in groups.iter().enumerate() {
+            let mut off = 0;
+            for &i in members {
+                let n = k.min(mode(i).0.len());
+                cuts.insert(i, (g, off, n));
+                off += n;
+            }
+            sizes.push(off);
+        }
+        // coupling(i, j)[a, b] over modes a of i and b of j.
+        let coupling = |i: isize, j: isize| -> Mat<f64> {
+            let (ui, uj) = (&mode(i).1, &mode(j).1);
+            let val = domain.coupling_value(i.abs_diff(j));
+            let mut c = Mat::<f64>::zeros(ui.ncols(), uj.ncols());
+            for (pa, pb) in domain.coupling_pairs(i, j) {
+                for a in 0..ui.ncols() {
+                    let x = val * ui[(pa, a)];
+                    for b in 0..uj.ncols() {
+                        c[(a, b)] += x * uj[(pb, b)];
+                    }
+                }
+            }
+            c
+        };
+        let mut base: Vec<Mat<c64>> = sizes.iter().map(|&n| Mat::zeros(n, n)).collect();
+        let mut off: Vec<Mat<c64>> = sizes.windows(2).map(|w| Mat::zeros(w[0], w[1])).collect();
+        for (&i, &(gi, si, ni)) in &cuts {
+            for r in 0..ni {
+                base[gi][(si + r, si + r)] = cplx(i, mode(i).0[r]);
+            }
+            for j in [i + 1, i + 2] {
+                let Some(&(gj, sj, nj)) = cuts.get(&j) else {
+                    continue;
+                };
+                let c = coupling(i, j);
+                for a in 0..ni {
+                    for b in 0..nj {
+                        let v = c64::new(c[(a, b)], 0.0);
+                        if gi == gj {
+                            base[gi][(si + a, sj + b)] = v;
+                            base[gi][(sj + b, si + a)] = v;
+                        } else if gj + 1 == gi {
+                            off[gj][(sj + b, si + a)] = v;
+                        } else {
+                            return Err(SiError::runtime(format!(
+                                "local closure links groups {gi} and {gj}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        let mut closures = Vec::new();
+        for i in -nx.min(4)..=nx {
+            let all = &mode(i).0;
+            if all.len() <= k {
+                continue;
+            }
+            let w: Vec<c64> = all[k..].iter().map(|&e| cplx(i, e)).collect();
+            let mut blocks: BTreeMap<usize, Mat<f64>> = BTreeMap::new();
+            for j in [i - 2, i - 1, i + 1, i + 2] {
+                let Some(&(gj, sj, nj)) = cuts.get(&j) else {
+                    continue;
+                };
+                let c = coupling(i, j);
+                let blk = blocks
+                    .entry(gj)
+                    .or_insert_with(|| Mat::zeros(w.len(), sizes[gj]));
+                for a in 0..w.len() {
+                    for b in 0..nj {
+                        blk[(a, sj + b)] = c[(k + a, b)];
+                    }
+                }
+            }
+            if !blocks.is_empty() {
+                closures.push((w, blocks.into_iter().collect::<Vec<_>>()));
+            }
+        }
+        let last = groups.len() - 1;
+        let perm = groups[last]
+            .iter()
+            .flat_map(|&i| {
+                let (_, s, n) = cuts[&-i];
+                s..s + n
+            })
+            .collect();
+        Ok(Self {
+            lead: sizes[..last].iter().sum(),
+            center: sizes[last],
+            base,
+            off,
+            closures,
+            perm,
+        })
+    }
+
+    /// Transmission `P(E)`.
+    pub fn eval(&self, e: f64) -> f64 {
+        let mut b = self.base.clone();
+        let mut off = self.off.clone();
+        for m in &mut b {
+            for i in 0..m.nrows() {
+                m[(i, i)] -= c64::new(e, 0.0);
+            }
+        }
+        for (w, blocks) in &self.closures {
+            let inv: Vec<c64> = w.iter().map(|&x| (x - c64::new(e, 0.0)).inv()).collect();
+            let scaled =
+                |c: &Mat<f64>| Mat::<c64>::from_fn(c.nrows(), c.ncols(), |a, j| inv[a] * c[(a, j)]);
+            let real = |c: &Mat<f64>| {
+                Mat::<c64>::from_fn(c.nrows(), c.ncols(), |a, j| c64::new(c[(a, j)], 0.0))
+            };
+            for (g, c) in blocks {
+                b[*g] -= real(c).transpose() * scaled(c);
+            }
+            if let [(g, cg), (l, cl)] = blocks.as_slice() {
+                debug_assert_eq!(*l, g + 1);
+                off[*g] -= real(cg).transpose() * scaled(cl);
+            }
+        }
+        let last = b.len() - 1;
+        let mut prev: Option<Mat<c64>> = None;
+        for i in 0..last {
+            let mut m = b[i].clone();
+            if let Some(p) = &prev {
+                m -= off[i - 1].transpose() * p;
+            }
+            let mut z = off[i].clone();
+            m.partial_piv_lu()
+                .solve_in_place_with_conj(Conj::No, z.as_mut());
+            prev = Some(z);
+        }
+        let r = off[last - 1].transpose() * prev.expect("at least one lead group");
+        let n = r.nrows();
+        let l = Mat::<c64>::from_fn(n, n, |i, j| r[(self.perm[i], self.perm[j])]);
+        let mut z = b[last].clone();
+        z -= &r;
+        z -= &l;
+        let mut g = Mat::<c64>::from_fn(n, 2 * n, |i, j| {
+            if j < n {
+                c64::new(2.0 * l[(i, j)].im, 0.0)
+            } else {
+                c64::new(2.0 * r[(i, j - n)].im, 0.0)
+            }
+        });
+        z.partial_piv_lu()
+            .solve_in_place_with_conj(Conj::No, g.as_mut());
+        let mut p = 0.0;
+        for i in 0..n {
+            for j in 0..n {
+                let (a, bb) = (g[(i, j)], g[(j, n + i)]);
+                p += a.re * bb.re + a.im * bb.im;
+            }
+        }
+        p
+    }
+}
+
 /// Whole-grid sparse direct baseline: `P(E) = 4 Tr[W_L G W_R G*]` with
 /// `G = (E − H + iW)⁻¹` from one sparse LU of the full complex grid operator
 /// per energy, solved against the left CAP columns. This is the standard
@@ -1780,6 +2054,35 @@ pub mod cci_potlibc {
     type Destroy = unsafe extern "C" fn(*mut std::ffi::c_void);
     type Evaluate =
         unsafe extern "C" fn(*mut std::ffi::c_void, usize, *const f64, *mut f64, *mut f64) -> c_int;
+    type Hvp = unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        usize,
+        *const f64,
+        *const f64,
+        *mut f64,
+    ) -> c_int;
+    type GradientJet = unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        usize,
+        usize,
+        *const f64,
+        *const f64,
+        *mut f64,
+        *mut JetReport,
+    ) -> c_int;
+
+    /// `POTLIBC_ERROR_UNSUPPORTED` in `potlibc_status`.
+    const POTLIBC_ERROR_UNSUPPORTED: c_int = 10;
+
+    /// `potlibc_jet_report`.
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct JetReport {
+        /// Forward-mode operations counted for the batch.
+        pub operations: i64,
+        /// Largest magnitude among the gradient and the returned orders.
+        pub scale: f64,
+    }
 
     /// One potlibc handle on a surface.
     pub struct Potlibc {
@@ -1787,6 +2090,8 @@ pub mod cci_potlibc {
         handle: *mut std::ffi::c_void,
         destroy: Destroy,
         evaluate: Evaluate,
+        hvp: Option<Hvp>,
+        gradient_jet: Option<GradientJet>,
     }
 
     // Calls on one handle never overlap: every method takes `&mut self`.
@@ -1807,6 +2112,13 @@ pub mod cci_potlibc {
                 .map_err(|e| SiError::runtime(format!("potlibc_destroy: {e}")))?;
             let evaluate: Evaluate = *unsafe { lib.get::<Evaluate>(b"potlibc_evaluate\0") }
                 .map_err(|e| SiError::runtime(format!("potlibc_evaluate: {e}")))?;
+            let hvp: Option<Hvp> = unsafe { lib.get::<Hvp>(b"potlibc_hessian_vector_product\0") }
+                .ok()
+                .map(|f| *f);
+            let gradient_jet: Option<GradientJet> =
+                unsafe { lib.get::<GradientJet>(b"potlibc_gradient_jet\0") }
+                    .ok()
+                    .map(|f| *f);
             let id = CString::new(surface).map_err(|_| SiError::value("surface id has a NUL"))?;
             let mut handle = std::ptr::null_mut();
             let status = unsafe { create(id.as_ptr(), &mut handle) };
@@ -1820,6 +2132,8 @@ pub mod cci_potlibc {
                 handle,
                 destroy,
                 evaluate,
+                hvp,
+                gradient_jet,
             })
         }
 
@@ -1851,6 +2165,165 @@ pub mod cci_potlibc {
             Ok(e)
         }
 
+        /// Energies and analytic forces `−∂E/∂x` of Cartesian geometries.
+        ///
+        /// # Errors
+        ///
+        /// A nonzero potlibc status.
+        pub fn energies_forces(
+            &mut self,
+            x: &[f64],
+            atoms: usize,
+        ) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+            let count = x.len() / (3 * atoms);
+            let mut e = vec![0.0; count];
+            let mut f = vec![0.0; x.len()];
+            if count == 0 {
+                return Ok((e, f));
+            }
+            let status = unsafe {
+                (self.evaluate)(
+                    self.handle,
+                    count,
+                    x.as_ptr(),
+                    e.as_mut_ptr(),
+                    f.as_mut_ptr(),
+                )
+            };
+            if status != 0 {
+                return Err(SiError::runtime(format!(
+                    "potlibc_evaluate status {status}"
+                )));
+            }
+            Ok((e, f))
+        }
+
+        /// Analytic Hessian-vector products `H(x) d`, one direction per geometry.
+        ///
+        /// # Errors
+        ///
+        /// A library without `potlibc_hessian_vector_product`, or a nonzero
+        /// status (a surface without the capability answers unsupported).
+        pub fn hessian_products(
+            &mut self,
+            x: &[f64],
+            direction: &[f64],
+            atoms: usize,
+        ) -> Result<Vec<f64>, SiError> {
+            let hvp = self
+                .hvp
+                .ok_or_else(|| SiError::runtime("potlibc_hessian_vector_product is missing"))?;
+            let count = x.len() / (3 * atoms);
+            let mut out = vec![0.0; x.len()];
+            if count == 0 {
+                return Ok(out);
+            }
+            let status = unsafe {
+                hvp(
+                    self.handle,
+                    count,
+                    x.as_ptr(),
+                    direction.as_ptr(),
+                    out.as_mut_ptr(),
+                )
+            };
+            if status != 0 {
+                return Err(SiError::runtime(format!(
+                    "potlibc_hessian_vector_product status {status}"
+                )));
+            }
+            Ok(out)
+        }
+
+        /// Exact forward-mode derivatives of the gradient along `direction`
+        /// through `order` (`[order][count][3 · atoms]`), with potlibc's
+        /// operation count and scale.
+        ///
+        /// # Errors
+        ///
+        /// [`SiError::NoDirectional`] for a library without
+        /// `potlibc_gradient_jet` or a surface that answers
+        /// `POTLIBC_ERROR_UNSUPPORTED`; any other nonzero status.
+        pub fn gradient_jet(
+            &mut self,
+            x: &[f64],
+            direction: &[f64],
+            atoms: usize,
+            order: usize,
+        ) -> Result<(Vec<f64>, JetReport), SiError> {
+            let jet_fn = self.gradient_jet.ok_or(SiError::NoDirectional)?;
+            let count = x.len() / (3 * atoms);
+            let mut out = vec![0.0; order * x.len()];
+            let mut report = JetReport::default();
+            let status = unsafe {
+                jet_fn(
+                    self.handle,
+                    count,
+                    order,
+                    x.as_ptr(),
+                    direction.as_ptr(),
+                    out.as_mut_ptr(),
+                    &mut report,
+                )
+            };
+            match status {
+                0 => Ok((out, report)),
+                POTLIBC_ERROR_UNSUPPORTED => Err(SiError::NoDirectional),
+                _ => Err(SiError::runtime(format!(
+                    "potlibc_gradient_jet status {status}"
+                ))),
+            }
+        }
+
+        /// Energy, gradient and Hessian in the skewed coordinates `(x, y)` at
+        /// each point of the row-major `[n][2]` array `q`. The Cartesian
+        /// geometry is linear in `(x, y)`, so the chain rule is exact:
+        /// `∂X/∂x` moves atom 2 by `√6/2`, `∂X/∂y` moves atom 2 by `√2/2` and
+        /// atom 3 by `√2`, all along the molecular axis.
+        ///
+        /// # Errors
+        ///
+        /// See [`Self::energies_forces`] and [`Self::hessian_products`].
+        pub fn skewed_jet(&mut self, q: &[f64], deriv: u8) -> Result<SkewedJet, SiError> {
+            let n = q.len() / 2;
+            let xs: Vec<f64> = (0..n).map(|i| q[2 * i]).collect();
+            let ys: Vec<f64> = (0..n).map(|i| q[2 * i + 1]).collect();
+            let cart = collinear_bohr(&xs, &ys);
+            let jac = SKEW_JACOBIAN;
+            let (energy, force) = self.energies_forces(&cart, 3)?;
+            let gradient = (deriv >= 1).then(|| {
+                (0..n)
+                    .flat_map(|i| {
+                        let fz = [force[9 * i + 2], force[9 * i + 5], force[9 * i + 8]];
+                        jac.map(|row| -(row[0] * fz[0] + row[1] * fz[1] + row[2] * fz[2]))
+                    })
+                    .collect::<Vec<f64>>()
+            });
+            let hessian = if deriv >= 2 {
+                let mut h = vec![0.0; 4 * n];
+                for (col, row) in jac.iter().enumerate() {
+                    let dir: Vec<f64> = (0..n)
+                        .flat_map(|_| [0.0, 0.0, row[0], 0.0, 0.0, row[1], 0.0, 0.0, row[2]])
+                        .collect();
+                    let hd = self.hessian_products(&cart, &dir, 3)?;
+                    for i in 0..n {
+                        let hz = [hd[9 * i + 2], hd[9 * i + 5], hd[9 * i + 8]];
+                        for (r, jr) in jac.iter().enumerate() {
+                            h[4 * i + 2 * r + col] = jr[0] * hz[0] + jr[1] * hz[1] + jr[2] * hz[2];
+                        }
+                    }
+                }
+                Some(h)
+            } else {
+                None
+            };
+            Ok(SkewedJet {
+                energy,
+                gradient,
+                hessian,
+            })
+        }
+
         /// CCI energies at skewed coordinates `(x, y)`.
         ///
         /// # Errors
@@ -1859,6 +2332,123 @@ pub mod cci_potlibc {
         pub fn skewed(&mut self, xs: &[f64], ys: &[f64]) -> Result<Vec<f64>, SiError> {
             self.energies(&collinear_bohr(xs, ys), 3)
         }
+    }
+
+    /// `∂X/∂(x, y)` of the collinear geometry, nonzero along the axis only:
+    /// rows are `x` and `y`, columns atoms 1 to 3.
+    const SKEW_JACOBIAN: [[f64; 3]; 2] = [
+        [0.0, 1.224_744_871_391_589, 0.0],
+        [
+            0.0,
+            std::f64::consts::FRAC_1_SQRT_2,
+            std::f64::consts::SQRT_2,
+        ],
+    ];
+
+    /// The collinear CCI surface in skewed coordinates as a [`crate::Pes`]:
+    /// energies, analytic gradients and Hessians from potlibc, and exact
+    /// directional jets through the fourth derivative where the surface's
+    /// plugin provides `potlib_plugin_gradient_jet` (CCI does not, and the
+    /// orbit seed then runs without the quartic window).
+    pub struct CollinearCci {
+        /// The potlibc handle.
+        pub pot: Potlibc,
+    }
+
+    impl CollinearCci {
+        /// Cartesian geometry and direction for a skewed point and direction.
+        fn lift(x: &[f64], v: &[f64]) -> Result<(Vec<f64>, [f64; 9]), SiError> {
+            if x.len() != 2 || v.len() != 2 {
+                return Err(SiError::value(
+                    "the collinear CCI surface has two coordinates",
+                ));
+            }
+            let mut dir = [0.0; 9];
+            for atom in 0..3 {
+                dir[3 * atom + 2] = SKEW_JACOBIAN[0][atom] * v[0] + SKEW_JACOBIAN[1][atom] * v[1];
+            }
+            Ok((collinear_bohr(&x[..1], &x[1..]), dir))
+        }
+    }
+
+    impl crate::Pes for CollinearCci {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> crate::PesDeriv {
+            self.try_evaluate(xs, n_geom, n_dof, deriv)
+                .expect("potlibc collinear CCI evaluation")
+        }
+
+        fn try_evaluate(
+            &mut self,
+            xs: &[f64],
+            _n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> Result<crate::PesDeriv, SiError> {
+            if n_dof != 2 {
+                return Err(SiError::value(
+                    "the collinear CCI surface has two coordinates",
+                ));
+            }
+            let jet = self.pot.skewed_jet(xs, deriv)?;
+            Ok(crate::PesDeriv {
+                energy: jet.energy,
+                gradient: jet.gradient,
+                hessian: jet.hessian,
+            })
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let (cart, dir) = Self::lift(x, v)?;
+            let hd = self.pot.hessian_products(&cart, &dir, 3)?;
+            Ok(SKEW_JACOBIAN
+                .iter()
+                .map(|row| (0..3).map(|atom| row[atom] * hd[3 * atom + 2]).sum())
+                .collect())
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::DirectionalProduct, SiError> {
+            let (cart, dir) = Self::lift(x, v)?;
+            let (jet, report) = self.pot.gradient_jet(&cart, &dir, 3, 3)?;
+            let project = |k: usize| -> Vec<f64> {
+                SKEW_JACOBIAN
+                    .iter()
+                    .map(|row| {
+                        (0..3)
+                            .map(|atom| row[atom] * jet[9 * k + 3 * atom + 2])
+                            .sum()
+                    })
+                    .collect()
+            };
+            Ok(crate::DirectionalProduct {
+                value: project(0),
+                cubic: project(1),
+                quartic: project(2),
+                ops: u64::try_from(report.operations.max(0)).unwrap_or(u64::MAX),
+                scale: report.scale,
+            })
+        }
+    }
+
+    /// Energy (hartree), gradient `[n][2]` and Hessian `[n][2][2]` in skewed
+    /// coordinates, from [`Potlibc::skewed_jet`].
+    #[derive(Debug, Clone)]
+    pub struct SkewedJet {
+        /// Energies.
+        pub energy: Vec<f64>,
+        /// Gradients, when asked for.
+        pub gradient: Option<Vec<f64>>,
+        /// Hessians, when asked for.
+        pub hessian: Option<Vec<f64>>,
     }
 
     /// Collinear H₃ Cartesian geometries (bohr) for skewed `(x, y)`, with
@@ -2026,6 +2616,38 @@ mod tests {
         for e in [0.08, 0.15, 0.3] {
             let a = full.eval(e);
             let b = direct.eval(e).unwrap();
+            assert!((a - b).abs() <= 1e-9 * a.abs().max(1e-12), "{e}: {a} {b}");
+        }
+    }
+
+    #[test]
+    fn tridiagonal_bisection_finds_harmonic_levels() {
+        let (dx, n) = (0.01, 2001);
+        let t = 1.0 / (dx * dx);
+        let diag: Vec<f64> = (0..n)
+            .map(|i| {
+                let x = (i as f64 - 1000.0) * dx;
+                2.0 * t + 0.5 * x * x * 2.0
+            })
+            .collect();
+        // H = −d² + x², a harmonic oscillator with levels 2j + 1; the
+        // second-order grid is accurate to O(dx²).
+        let ev = tridiagonal_lowest(&diag, -t, 3);
+        for (j, e) in ev.iter().enumerate() {
+            let exact = 2.0 * j as f64 + 1.0;
+            assert!((e - exact).abs() < 1e-3, "{j}: {e} {exact}");
+        }
+    }
+
+    #[test]
+    fn local_closed_with_every_mode_is_the_full_grid() {
+        let d = toy();
+        let full = full_slab(&d);
+        let max_n = d.slices.iter().map(|s| s.idx.len()).max().unwrap();
+        let closed = LocalClosed::new(&d, max_n).unwrap();
+        for e in [0.08, 0.15, 0.3] {
+            let a = full.eval(e);
+            let b = closed.eval(e);
             assert!((a - b).abs() <= 1e-9 * a.abs().max(1e-12), "{e}: {a} {b}");
         }
     }

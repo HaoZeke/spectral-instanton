@@ -1057,4 +1057,126 @@ mod tests {
         let exact = ((-1.5f64).exp() - (-6.0f64).exp()) / 3.0;
         assert!((got / exact - 1.0).abs() < 1e-13, "{got} {exact}");
     }
+
+    /// Exact complex rationals for the Galerkin identity check.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Q(i128, i128);
+    impl Q {
+        fn new(n: i128, d: i128) -> Self {
+            fn gcd(a: i128, b: i128) -> i128 {
+                if b == 0 {
+                    a.abs()
+                } else {
+                    gcd(b, a % b)
+                }
+            }
+            let g = gcd(n, d).max(1) * d.signum();
+            Q(n / g, d / g)
+        }
+        fn add(self, o: Q) -> Q {
+            Q::new(self.0 * o.1 + o.0 * self.1, self.1 * o.1)
+        }
+        fn neg(self) -> Q {
+            Q(-self.0, self.1)
+        }
+        fn mul(self, o: Q) -> Q {
+            Q::new(self.0 * o.0, self.1 * o.1)
+        }
+        fn inv(self) -> Q {
+            Q::new(self.1, self.0)
+        }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Z(Q, Q);
+    impl Z {
+        fn r(n: i128, d: i128) -> Z {
+            Z(Q::new(n, d), Q(0, 1))
+        }
+        fn c(re: i128, im: i128) -> Z {
+            Z(Q::new(re, 1), Q::new(im, 1))
+        }
+        fn add(self, o: Z) -> Z {
+            Z(self.0.add(o.0), self.1.add(o.1))
+        }
+        fn sub(self, o: Z) -> Z {
+            Z(self.0.add(o.0.neg()), self.1.add(o.1.neg()))
+        }
+        fn mul(self, o: Z) -> Z {
+            Z(
+                self.0.mul(o.0).add(self.1.mul(o.1).neg()),
+                self.0.mul(o.1).add(self.1.mul(o.0)),
+            )
+        }
+        fn conj(self) -> Z {
+            Z(self.0, self.1.neg())
+        }
+        fn inv(self) -> Z {
+            let n = self.0.mul(self.0).add(self.1.mul(self.1)).inv();
+            Z(self.0.mul(n), self.1.neg().mul(n))
+        }
+    }
+    type M = Vec<Vec<Z>>;
+    fn mm(a: &M, b: &M) -> M {
+        (0..a.len())
+            .map(|i| {
+                (0..b[0].len())
+                    .map(|j| (0..b.len()).fold(Z::r(0, 1), |s, k| s.add(a[i][k].mul(b[k][j]))))
+                    .collect()
+            })
+            .collect()
+    }
+    fn tr(a: &M) -> M {
+        (0..a[0].len())
+            .map(|j| (0..a.len()).map(|i| a[i][j]).collect())
+            .collect()
+    }
+    fn ct(a: &M) -> M {
+        tr(a)
+            .into_iter()
+            .map(|r| r.into_iter().map(Z::conj).collect())
+            .collect()
+    }
+    fn sub(a: &M, b: &M) -> M {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| x.iter().zip(y).map(|(p, q)| p.sub(*q)).collect())
+            .collect()
+    }
+    fn scale(a: &M, s: Z) -> M {
+        a.iter()
+            .map(|r| r.iter().map(|x| x.mul(s)).collect())
+            .collect()
+    }
+    fn inv2(a: &M) -> M {
+        let det = a[0][0].mul(a[1][1]).sub(a[0][1].mul(a[1][0])).inv();
+        let z = Z::r(0, 1);
+        vec![
+            vec![a[1][1].mul(det), z.sub(a[0][1]).mul(det)],
+            vec![z.sub(a[1][0]).mul(det), a[0][0].mul(det)],
+        ]
+    }
+    fn zero(a: &M) -> bool {
+        a.iter().flatten().all(|x| *x == Z::r(0, 1))
+    }
+
+    #[test]
+    fn galerkin_identity_holds_in_exact_complex_rationals() {
+        // D complex symmetric, C real, Q one retained direction (unnormalised:
+        // Z is invariant to its scale).
+        let d: M = vec![vec![Z::c(3, -1), Z::r(1, 2)], vec![Z::r(1, 2), Z::c(5, -2)]];
+        let c: M = vec![vec![Z::r(1, 1), Z::r(2, 1)], vec![Z::r(3, 1), Z::r(-1, 1)]];
+        let q: M = vec![vec![Z::r(1, 1)], vec![Z::r(2, 1)]];
+        let s = mm(&mm(&tr(&q), &d), &q)[0][0].inv();
+        let zz = scale(&mm(&q, &mm(&tr(&q), &c)), s);
+        let r = sub(&c, &mm(&d, &zz));
+        assert!(zero(&mm(&tr(&q), &r)));
+        let di = inv2(&d);
+        let sigma = mm(&mm(&tr(&c), &di), &c);
+        let sr = mm(&tr(&c), &zz);
+        assert!(zero(&sub(&sub(&sigma, &sr), &mm(&mm(&tr(&r), &di), &r))));
+        let half_i = Z::c(0, 2).inv();
+        let w = scale(&sub(&ct(&d), &d), half_i);
+        let flux = scale(&sub(&sr, &ct(&sr)), half_i);
+        assert!(zero(&sub(&flux, &mm(&mm(&ct(&zz), &w), &zz))));
+    }
 }
