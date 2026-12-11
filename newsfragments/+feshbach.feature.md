@@ -1,0 +1,1 @@
+`feshbach::eliminate` removes the high modes of a symmetric operator by a truncated Neumann resolvent about a positive diagonal reference and returns deterministic bounds on the resolvent, the retained Schur complement, its inertia, its inverse and both log-determinants. The bounds include the coupling between high and retained modes.

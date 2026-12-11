@@ -1,0 +1,1 @@
+`soft_mode` gives the effective quartic of a soft direction after its hard modes relax, `Q − 3 cᵀH⁻¹c`, and the exact log of the plane integral of `a r²/2 + b r⁴/4`, finite through `a = 0` and on the unstable side, with a log-safe `erfcx` for every finite argument.
