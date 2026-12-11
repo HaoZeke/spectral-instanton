@@ -34048,11 +34048,15 @@ mod tests {
             Some(fallback) => {
                 assert_same_rate(&surface, &carried);
                 assert!(fallback.forces > 0, "{fallback:?}");
+                // Either the march or the determinant polish meets the
+                // branch point, where surface Newton rejects its step.
                 assert!(
                     fallback.reason.contains(
                         "branch point whose surface Newton step is rejected from a converged \
                          predictor",
-                    ),
+                    ) || fallback
+                        .reason
+                        .contains("the carried determinant polish corrector rejected its step"),
                     "{fallback:?}"
                 );
             }
