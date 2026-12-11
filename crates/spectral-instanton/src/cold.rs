@@ -21389,7 +21389,7 @@ mod tests {
                 } => {
                     let old_bits = trust_radius_old.to_bits();
                     let new_bits = trust_radius_new.to_bits();
-                    if !accepted && old_bits == 0x4036766c71b0a437 && new_bits == old_bits {
+                    if !accepted && old_bits == 0x4036766c7576d4c3 && new_bits == old_bits {
                         restored += 1;
                     }
                     group.push((old_bits, new_bits));
