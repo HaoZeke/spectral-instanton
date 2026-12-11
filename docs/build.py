@@ -65,6 +65,9 @@ def main() -> None:
         changelog = ROOT / "CHANGELOG.md"
         if changelog.exists():
             shutil.copy2(changelog, source / "_changelog.txt")
+        citation = ROOT / "CITATION.cff"
+        if citation.exists():
+            shutil.copy2(citation, source / "_citation.cff")
         for org in sorted((DOCS / "orgmode").glob("*.org")):
             subprocess.run(
                 [

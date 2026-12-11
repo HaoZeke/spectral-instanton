@@ -49,7 +49,7 @@ for row in report["results"]:
 #+end_src
 
 * =spectral_instanton.__version__=
-The crate version as a string, for example ="0.2.0"=.
+The crate version as a string, for example ="0.12.0"=.
 
 * What is not exposed
 The module has no interface for passing a Python callable as the potential energy surface. Surfaces are the kinds the configuration file names.

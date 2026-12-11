@@ -4,6 +4,14 @@ The notes are built from `newsfragments/` with towncrier.
 
 <!-- towncrier release notes start -->
 
+## spectral-instanton 0.12.0 (2026-12-11)
+
+### Features
+
+- Add `soft_doublet`: the plane integral of a symmetry-protected soft `E` doublet on a `C3v` orbit with the cubic invariant `r³ cos 3θ` and the hard-relaxed quartic (`C3vDoubletJet`), the strict coercivity condition `σ² < 8κħ/p` for its moments under an uncertain curvature, a two-sided value bracket and a one-gradient signed completion for the hard elimination, an interpolation bound for the signed log-determinant along a chart, the nearest symmetric Hessian obeying the rigid-motion Ward identity, and the `si-cbe-doublet` driver that finds the doublet on the H + CH4 ring and integrates the hard-stationary disk.
+- Move potlibc engine configuration onto `rgpot_core::engine::PotlibcConfig` (pinning `rgpot-core` at `174071195`), drop raw `libpotlibc.so` `dlopen` bindings and H3 benchmark constants from the library crate (keeping them private to `si-cci-certificate`), and rename the surface-agnostic scattering modules `cci_channels` and `cci_optical_bounds` to `cap_slab_channels` and `optical_bounds`.
+
+
 ## spectral-instanton 0.11.0 (2026-12-11)
 
 ### Features
