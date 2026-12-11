@@ -425,6 +425,131 @@ pub fn full_slab(domain: &SlabDomain) -> GroupedSlab {
     )
 }
 
+/// Whole-grid sparse direct baseline: `P(E) = 4 Tr[W_L G W_R G*]` with
+/// `G = (E − H + iW)⁻¹` from one sparse LU of the full complex grid operator
+/// per energy, solved against the left CAP columns. This is the standard
+/// direct CAP flux evaluation, independent of the slice grouping and of
+/// [`GroupedSlab`].
+#[derive(Debug, Clone)]
+pub struct FullSparse {
+    base: SparseColMat<usize, c64>,
+    diag: Vec<usize>,
+    symbolic: SymbolicLu<usize>,
+    /// Grid index and CAP height of each left (x < 0) absorbing point.
+    left: Vec<(usize, f64)>,
+    /// Grid index and CAP height of each right (x > 0) absorbing point.
+    right: Vec<(usize, f64)>,
+}
+
+impl FullSparse {
+    /// Assemble `H − iW` on every slice `−nx..=nx`.
+    ///
+    /// # Errors
+    ///
+    /// An assembly or symbolic-analysis failure.
+    pub fn new(domain: &SlabDomain) -> Result<Self, SiError> {
+        let nx = domain.nx() as isize;
+        let mut off = std::collections::BTreeMap::new();
+        let mut n = 0usize;
+        for i in -nx..=nx {
+            off.insert(i, n);
+            n += domain.slice(i).idx.len();
+        }
+        let mut trip = Vec::new();
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for i in -nx..=nx {
+            for j in (i - 2).max(-nx)..=(i + 2).min(nx) {
+                let b = domain.h_block(i, j);
+                for r in 0..b.nrows() {
+                    for c in 0..b.ncols() {
+                        if b[(r, c)] != 0.0 || (i == j && r == c) {
+                            trip.push(Triplet::new(off[&i] + r, off[&j] + c, c64::new(b[(r, c)], 0.0)));
+                        }
+                    }
+                }
+            }
+            let w = domain.slice(i).w;
+            let o = off[&i];
+            for k in 0..domain.slice(i).idx.len() {
+                if w > 0.0 {
+                    trip.push(Triplet::new(o + k, o + k, c64::new(0.0, -w)));
+                    if i < 0 {
+                        left.push((o + k, w));
+                    } else {
+                        right.push((o + k, w));
+                    }
+                }
+            }
+        }
+        let base = SparseColMat::try_new_from_triplets(n, n, &trip)
+            .map_err(|e| SiError::runtime(format!("full grid assembly: {e:?}")))?;
+        let diag = (0..n).map(|j| value_index(&base, j, j)).collect();
+        let symbolic =
+            SymbolicLu::try_new(base.symbolic()).map_err(|e| SiError::runtime(format!("full grid symbolic: {e:?}")))?;
+        Ok(Self {
+            base,
+            diag,
+            symbolic,
+            left,
+            right,
+        })
+    }
+
+    /// Grid dimension.
+    pub fn dim(&self) -> usize {
+        self.base.nrows()
+    }
+
+    /// Absorbing points on each side.
+    pub fn ports(&self) -> (usize, usize) {
+        (self.left.len(), self.right.len())
+    }
+
+    /// Transmission `P(E)`.
+    ///
+    /// # Errors
+    ///
+    /// A singular grid operator.
+    pub fn eval(&self, e: f64) -> Result<f64, SiError> {
+        let mut a = self.base.clone();
+        {
+            let vals = a.val_mut();
+            for &k in &self.diag {
+                vals[k] -= c64::new(e, 0.0);
+            }
+        }
+        let lu = Lu::try_new_with_symbolic(self.symbolic.clone(), a.as_ref())
+            .map_err(|err| SiError::runtime(format!("full grid LU at E = {e}: {err:?}")))?;
+        // (H − iW − E) X = √W_L: X = −G √W_L, and the sign drops in |X|².
+        // Left ports go through in blocks so the right-hand side stays small.
+        const BLOCK: usize = 256;
+        let mut p = 0.0;
+        for chunk in self.left.chunks(BLOCK) {
+            let mut x = Mat::<c64>::zeros(self.dim(), chunk.len());
+            for (c, &(k, w)) in chunk.iter().enumerate() {
+                x[(k, c)] = c64::new(w.sqrt(), 0.0);
+            }
+            lu.solve_in_place_with_conj(Conj::No, x.as_mut());
+            for &(k, w) in &self.right {
+                let row: f64 = (0..x.ncols()).map(|c| x[(k, c)].norm_sqr()).sum();
+                p += w * row;
+            }
+        }
+        Ok(4.0 * p)
+    }
+}
+
+/// Index into the value array of the stored entry `(i, j)` of a CSC matrix.
+fn value_index<T>(a: &SparseColMat<usize, T>, i: usize, j: usize) -> usize {
+    let sym = a.symbolic();
+    let at = sym
+        .row_idx_of_col_raw(j)
+        .iter()
+        .position(|&r| r == i)
+        .expect("entry is in the stored pattern");
+    sym.col_ptr()[j] + at
+}
+
 /// Response-enriched slice basis.
 #[derive(Debug, Clone)]
 pub struct ChannelBasis {
@@ -1756,6 +1881,19 @@ mod tests {
             let b = red.eval(e);
             assert!((a - b).abs() <= 1e-10 * a.abs().max(1e-12), "{e}: {a} {b}");
             assert!(a > 0.0 && a < 2.0);
+        }
+    }
+
+    #[test]
+    fn sparse_direct_flux_matches_the_grouped_caroli_trace() {
+        let d = toy();
+        let full = full_slab(&d);
+        let direct = FullSparse::new(&d).unwrap();
+        assert_eq!(direct.dim(), d.dof());
+        for e in [0.08, 0.15, 0.3] {
+            let a = full.eval(e);
+            let b = direct.eval(e).unwrap();
+            assert!((a - b).abs() <= 1e-9 * a.abs().max(1e-12), "{e}: {a} {b}");
         }
     }
 

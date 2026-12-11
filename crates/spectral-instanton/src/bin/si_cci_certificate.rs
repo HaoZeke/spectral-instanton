@@ -32,7 +32,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use spectral_instanton::cci_channels::{
-    cci_potlibc::{Potlibc, RgpotPotlib}, full_slab, local_closed_check, wing_direct, ChannelBasis, Hybrid, SlabDomain, SlabParams,
+    cci_potlibc::{Potlibc, RgpotPotlib}, full_slab, local_closed_check, FullSparse, wing_direct, ChannelBasis, Hybrid, SlabDomain, SlabParams,
     WeightedModel, H_MASS,
 };
 use spectral_instanton::coherent_certificate::{panel_cover, thermal_enclosure, verified_inertia, ThermalModel};
@@ -63,6 +63,8 @@ struct Cli {
 enum Cmd {
     /// Repeat the full-grid transmissions and rates.
     Full,
+    /// Whole-grid sparse direct CAP flux baseline, `4 Tr[W_L G W_R G*]`.
+    Direct,
     /// Reduced transmissions and rates for `m:k` pairs.
     Enriched { pairs: Vec<String> },
     /// Weighted inertia at 17 energies with bisected gamma.
@@ -162,6 +164,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "full.json",
                 &json!({"dof": domain.dof(), "lead": full.lead_dim(), "center": full.center_dim(),
                     "seconds": sec, "threads": rayon::current_num_threads(), "rates": r,
+                    "max_relative_p_vs_archive": max_p, "max_relative_rate_vs_archive": max_rate, "p": p}),
+            )?;
+        }
+        Cmd::Direct => {
+            let s = Instant::now();
+            let direct = FullSparse::new(&domain)?;
+            let setup = s.elapsed().as_secs_f64();
+            let s = Instant::now();
+            let p: Vec<f64> = es.par_iter().map(|&e| direct.eval(e)).collect::<Result<_, _>>()?;
+            let sec = s.elapsed().as_secs_f64();
+            let r = rates(&reference, &p)?;
+            let max_p = p
+                .iter()
+                .zip(&reference.p)
+                .map(|(a, b)| (a - b).abs() / b.abs().max(1e-300))
+                .fold(0.0, f64::max);
+            let max_rate = r.iter().zip(ref_rates).map(|(a, b)| (a / b - 1.0).abs()).fold(0.0, f64::max);
+            let (left, right) = direct.ports();
+            write(
+                &cli.out,
+                "direct.json",
+                &json!({"dof": direct.dim(), "left_ports": left, "right_ports": right,
+                    "setup": setup, "seconds": sec, "threads": rayon::current_num_threads(), "rates": r,
                     "max_relative_p_vs_archive": max_p, "max_relative_rate_vs_archive": max_rate, "p": p}),
             )?;
         }
