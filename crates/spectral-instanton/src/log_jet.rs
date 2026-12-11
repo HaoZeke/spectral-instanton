@@ -402,6 +402,127 @@ pub fn scalar_nlo(f2: f64, f3: f64, f4: f64, b1: f64, b2: f64) -> f64 {
         + 5. * f3 * f3 / (24. * f2 * f2 * f2)
 }
 
+/// `E p(ξ)²` under `N(0, h⁻¹)` for a Taylor polynomial `ts` (degrees
+/// `0..ts.len()`), from its Wiener–Hermite chaos expansion.
+///
+/// In whitened coordinates `ξ = Mζ`, `MMᵀ = h⁻¹`, the Taylor term
+/// `T_n[ζ^n]/n!` splits into Hermite tensors, and the chaos kernel of order
+/// `m` is `f_m = Σ_j tr^j T_{m+2j} / (j! 2^j m!)`, `tr` contracting one
+/// index pair with the identity. Chaos orthogonality then gives
+/// `‖p‖² = Σ_m m! ‖f_m‖²_F`, the norm in which a compressed representation
+/// reports what it discarded. `h` must be positive: a signed contour needs
+/// its own latent map, which this does not supply.
+pub fn chaos_norm_sq(ts: &[Vec<f64>], n: usize, h: &[f64]) -> Result<f64, SiError> {
+    if h.len() != n * n
+        || ts
+            .iter()
+            .enumerate()
+            .any(|(k, t)| t.len() != tensor_len(n, k))
+        || ts.iter().flatten().chain(h).any(|x| !x.is_finite())
+    {
+        return Err(SiError::value("chaos norm input has the wrong shape"));
+    }
+    if n == 0 {
+        let c: f64 = ts.first().map_or(0., |t| t[0]);
+        return Ok(c * c);
+    }
+    let (w, v) = linalg::eigh(h, n)?;
+    if w.iter().any(|x| !(*x > 0.)) {
+        return Err(SiError::value("the chaos norm needs a positive precision"));
+    }
+    let m: Vec<f64> = (0..n * n).map(|ia| v[ia] / w[ia % n].sqrt()).collect();
+    let white: Vec<Vec<f64>> = ts
+        .iter()
+        .enumerate()
+        .map(|(k, t)| transform_tensor(t, n, k, &m, n))
+        .collect();
+    let degree = ts.len();
+    let mut total = 0.;
+    for order in 0..degree {
+        let mut f = vec![0.; tensor_len(n, order)];
+        let mut j = 0;
+        let mut fact_j = 1.;
+        while order + 2 * j < degree {
+            if j > 0 {
+                fact_j *= j as f64;
+            }
+            let mut t = white[order + 2 * j].clone();
+            for step in 0..j {
+                t = partial_trace(&t, n, order + 2 * (j - step));
+            }
+            let scale = 1. / (fact_j * 2f64.powi(j as i32));
+            for (fi, ti) in f.iter_mut().zip(&t) {
+                *fi += scale * ti;
+            }
+            j += 1;
+        }
+        let fact_m: f64 = (1..=order).map(|x| x as f64).product();
+        // f holds m! f_m, so m! ‖f_m‖² = ‖f‖² / m!.
+        total += f.iter().map(|x| x * x).sum::<f64>() / fact_m;
+    }
+    Ok(total)
+}
+
+/// The certified change of `J = E Q + ½ Var P` when a representation
+/// replaces `(P, Q)` by `(P̃, Q̃)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompressionBound {
+    /// `‖P − P̃‖` in the chaos norm.
+    pub e1: f64,
+    /// `‖Q − Q̃‖` in the chaos norm.
+    pub e2: f64,
+    /// `‖P‖` and `‖P̃‖`.
+    pub norm_p: f64,
+    pub norm_p_tilde: f64,
+    /// `e2 + ½ e1 (‖P‖ + ‖P̃‖)`.
+    pub bound: f64,
+}
+
+/// Bound `|J(P,Q) − J(P̃,Q̃)|` under `N(0, h⁻¹)`.
+///
+/// Centering is an orthogonal projection, so
+/// `Var P − Var P̃ = E[Π(P−P̃) Π(P+P̃)]` and Cauchy–Schwarz gives
+/// `|ΔJ| ≤ e2 + ½ e1 (‖P‖ + ‖P̃‖)`. Exact elimination leaves `J`
+/// unchanged, so along an elimination tree with truncations the bounds of
+/// the truncations add, with no factor for the depth of the tree.
+pub fn compression_bound(
+    exact: &LogJet,
+    compressed: &LogJet,
+    h: &[f64],
+) -> Result<CompressionBound, SiError> {
+    exact.check()?;
+    compressed.check()?;
+    let n = exact.n;
+    if compressed.n != n {
+        return Err(SiError::value("compared log jets differ in size"));
+    }
+    let diff = |a: &[Vec<f64>], b: &[Vec<f64>]| -> Vec<Vec<f64>> {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| x.iter().zip(y).map(|(u, v)| u - v).collect())
+            .collect()
+    };
+    let e1 = chaos_norm_sq(&diff(&exact.p, &compressed.p), n, h)?.sqrt();
+    let e2 = chaos_norm_sq(&diff(&exact.q, &compressed.q), n, h)?.sqrt();
+    let norm_p = chaos_norm_sq(&exact.p, n, h)?.sqrt();
+    let norm_p_tilde = chaos_norm_sq(&compressed.p, n, h)?.sqrt();
+    Ok(CompressionBound {
+        e1,
+        e2,
+        norm_p,
+        norm_p_tilde,
+        bound: e2 + 0.5 * e1 * (norm_p + norm_p_tilde),
+    })
+}
+
+/// Contract the first two indices of an order-`k` tensor.
+fn partial_trace(t: &[f64], n: usize, k: usize) -> Vec<f64> {
+    let rest = tensor_len(n, k - 2);
+    (0..rest)
+        .map(|r| (0..n).map(|i| t[(i * n + i) * rest + r]).sum())
+        .collect()
+}
+
 fn permutations(k: usize) -> Vec<Vec<usize>> {
     if k == 0 {
         return vec![vec![]];
@@ -612,6 +733,85 @@ mod tests {
         eq + 0.5 * (ep2 - ep * ep)
     }
 
+    /// E p² under N(0, h⁻¹) by tensor Gauss–Hermite quadrature.
+    fn brute_norm_sq(ts: &[Vec<f64>], n: usize, h: &[f64]) -> f64 {
+        let mut jet = LogJet::zeros(n);
+        for (k, t) in ts.iter().enumerate() {
+            jet.q[k] = t.clone();
+        }
+        let (w, v) = linalg::eigh(h, n).unwrap();
+        let (x, wt) = hermite(6);
+        let mut total = 0.;
+        for o in 0..6usize.pow(n as u32) {
+            let mut rem = o;
+            let mut z = vec![0.; n];
+            let mut weight = 1.;
+            for zi in z.iter_mut() {
+                *zi = x[rem % 6];
+                weight *= wt[rem % 6];
+                rem /= 6;
+            }
+            let xi: Vec<f64> = (0..n)
+                .map(|i| (0..n).map(|a| v[i * n + a] * z[a] / w[a].sqrt()).sum())
+                .collect();
+            let (_, qv) = jet.eval(&xi);
+            total += weight * qv * qv;
+        }
+        total
+    }
+
+    #[test]
+    fn the_chaos_norm_is_the_gaussian_second_moment() {
+        let mut rng = Lcg(21);
+        for n in [1, 2, 3] {
+            let jet = random_jet(&mut rng, n);
+            let h = random_precision(&mut rng, n);
+            for ts in [&jet.p[..], &jet.q[..]] {
+                let got = chaos_norm_sq(ts, n, &h).unwrap();
+                let want = brute_norm_sq(ts, n, &h);
+                assert!(
+                    (got - want).abs() <= 1e-11 * want.max(1.),
+                    "{n}: {got} {want}"
+                );
+            }
+        }
+        let bad = [1.0, 0.0, 0.0, -1.0];
+        assert!(chaos_norm_sq(&LogJet::zeros(2).q, 2, &bad).is_err());
+    }
+
+    #[test]
+    fn a_truncation_moves_the_nlo_coefficient_within_its_bound() {
+        let mut rng = Lcg(33);
+        let n = 3;
+        let jet = random_jet(&mut rng, n);
+        let h = random_precision(&mut rng, n);
+        for scale in [1e-1, 1e-3, 1e-6] {
+            let mut cut = jet.clone();
+            // Drop the smallest-weight variable's cubic couplings and perturb
+            // the quartic, as a rank truncation would.
+            for (i, x) in cut.p[3].iter_mut().enumerate() {
+                if i % n == n - 1 {
+                    *x *= 1. - scale;
+                }
+            }
+            let noise: Vec<f64> = (0..tensor_len(n, 4)).map(|_| scale * rng.next()).collect();
+            let noise = symmetrize(&noise, n, 4);
+            for (x, d) in cut.q[4].iter_mut().zip(&noise) {
+                *x += d;
+            }
+            let moved = (jet.nlo(&h).unwrap() - cut.nlo(&h).unwrap()).abs();
+            let b = compression_bound(&jet, &cut, &h).unwrap();
+            assert!(
+                moved <= b.bound * (1. + 1e-12),
+                "{scale}: {moved} > {}",
+                b.bound
+            );
+            assert!(b.e1 > 0. && b.e2 > 0.);
+        }
+        let same = compression_bound(&jet, &jet, &h).unwrap();
+        assert_eq!(same.bound, 0.);
+    }
+
     #[test]
     fn joint_elimination_matches_quadrature() {
         let mut rng = Lcg(7);
@@ -753,6 +953,37 @@ mod tests {
                 "{got} {want}"
             );
         }
+    }
+
+    #[test]
+    fn the_period_is_eliminated_last_on_its_inverse_laplace_direction() {
+        // Joint (q, τ) jet of a fixed-energy integral: q positive, the
+        // on-shell curvature F'' = c − bᵀH⁻¹b negative. Integrating q first
+        // and then τ along its formal direction equals the joint formal
+        // Gaussian, which is what a fixed-energy first correction needs.
+        let mut rng = Lcg(41);
+        let n = 3;
+        let jet = random_jet(&mut rng, n);
+        let mut h = random_precision(&mut rng, n);
+        let (b0, b1) = (0.4, -0.3);
+        h[2] = b0;
+        h[6] = b0;
+        h[5] = b1;
+        h[7] = b1;
+        h[8] = -1.1;
+        let spatial = jet.eliminate(&h, &[2]).unwrap();
+        assert_eq!(spatial.negative, 0);
+        let f2 = spatial.schur[0];
+        let hq = [h[0], h[1], h[3], h[4]];
+        let x = linalg::solve(&hq, 2, &[b0, b1]).unwrap();
+        assert!((f2 - (h[8] - b0 * x[0] - b1 * x[1])).abs() < 1e-14);
+        assert!(f2 < 0.);
+        let temporal = spatial.jet.eliminate(&spatial.schur, &[]).unwrap();
+        assert_eq!(temporal.negative, 1);
+        let joint = jet.eliminate(&h, &[]).unwrap();
+        let (a, b) = (temporal.jet.q[0][0], joint.jet.q[0][0]);
+        assert!((a - b).abs() <= 1e-11 * b.abs().max(1.), "{a} {b}");
+        assert_eq!(joint.negative, 1);
     }
 
     #[test]
