@@ -1692,12 +1692,16 @@ fn sqrt_rung_spacing() -> bool {
     RUNG_SQRT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-static RUNG_FACTOR_BITS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0x3FF0000000000000);
+/// Default multiple of the action tolerance for intermediate rungs.
+pub const INTERMEDIATE_RUNG_FACTOR: f64 = 10.0;
 
-/// Multiple of the action tolerance to which the intermediate rung of a
-/// saddle-seeded continuation is converged. Default 1: every rung to the
-/// final tolerance.
+static RUNG_FACTOR_BITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0x4024000000000000);
+
+/// Multiple of the action tolerance to which the intermediate rungs of a
+/// saddle-seeded continuation are converged. Default
+/// [`INTERMEDIATE_RUNG_FACTOR`]; 1 converges every rung to the final
+/// tolerance. The last rung always converges to the final tolerance.
 pub fn set_intermediate_rung_factor(factor: f64) {
     assert!(
         factor >= 1.0 && factor.is_finite(),

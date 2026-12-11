@@ -1169,8 +1169,8 @@ pub fn uniform_ln_kappa_with_orbit<P: Pes>(
 
 /// Solve at a requested cosine floor, optionally starting from a measured even orbit.
 /// Process-wide switch for the two-grid cosine acceptance of the uniform
-/// route. Off by default.
-static TWO_GRID_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// route. On by default.
+static TWO_GRID_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Let [`uniform_ln_kappa_refined`] accept a cosine count by the second-order
 /// estimate of `orbit::set_two_grid_curvature` instead of solving again at
@@ -3051,9 +3051,9 @@ mod tests {
                 }
             }
         }
-        crate::orbit::set_intermediate_rung_factor(1.0);
+        crate::orbit::set_intermediate_rung_factor(crate::orbit::INTERMEDIATE_RUNG_FACTOR);
         crate::orbit::set_intermediate_rungs(2, false);
-        set_uniform_two_grid(false);
+        set_uniform_two_grid(true);
         set_hill_interpolation(false);
     }
 }
