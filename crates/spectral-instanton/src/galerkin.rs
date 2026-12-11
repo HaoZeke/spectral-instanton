@@ -2302,6 +2302,28 @@ pub fn newton_cc<P: Pes>(
     tol: f64,
     m: usize,
 ) -> Result<NewtonOut, SiError> {
+    newton_cc_floor(
+        coeff_in, k_count, beta, masses, motion, pes, counter, tol, m, None,
+    )
+}
+
+/// [`newton_cc`], except that below `floor_below` a step that does not lower
+/// the residual, or the step limit, ends the iteration at the current orbit:
+/// the residual has reached the floor that the gradient and Hessians allow.
+#[allow(clippy::too_many_arguments)]
+pub fn newton_cc_floor<P: Pes>(
+    coeff_in: &[f64],
+    k_count: usize,
+    beta: f64,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+    m: usize,
+    floor_below: Option<f64>,
+) -> Result<NewtonOut, SiError> {
+    let at_floor = |gmax: f64| floor_below.is_some_and(|floor| gmax < floor);
     if !tol.is_finite() || tol <= 0.0 {
         return Err(SiError::value(
             "the cosine Newton tolerance must be positive and finite",
@@ -2325,6 +2347,9 @@ pub fn newton_cc<P: Pes>(
     while gmax >= tol {
         guard += 1;
         if guard > ORBIT_STEPS {
+            if at_floor(gmax) {
+                break;
+            }
             return Err(SiError::runtime("Newton did not finish"));
         }
         let n = k_count * d;
@@ -2397,6 +2422,9 @@ pub fn newton_cc<P: Pes>(
         // its next Jacobian differs from the one that failed.
         let relearns = pes.curvature_without_surface_calls();
         let Some((trial, r_trial, q_trial, rank_trial, g_trial)) = accepted else {
+            if cache_is_fresh && at_floor(gmax) {
+                break;
+            }
             if cache_is_fresh && !relearns {
                 return Err(SiError::runtime(format!(
                     "Newton step rejected down to one eighth at residual {gmax:.3e} with {k_count} cosines"
