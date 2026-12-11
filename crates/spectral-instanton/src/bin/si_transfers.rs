@@ -7,14 +7,26 @@
 
 use serde_json::{json, Value};
 use spectral_instanton::certified_orbit::{certify_radii_polynomial, dwr_output_correction};
-use spectral_instanton::feshbach::{eliminate_hill_samples, signed_factor_coupling};
-use spectral_instanton::log_jet::{
-    chaos_norm_sq, eliminate_chain_sequential, eliminate_chain_tree, naive_block_diagonal_nlo,
-    nelson_intermediate_q_bound, on_shell_temporal_nlo, ChainNloProblem, LogJet, TelescopingLedger,
+use spectral_instanton::dissipative_hill::{
+    continuum_dissipative_fredholm_det, OhmicRationalApproximant,
 };
+use spectral_instanton::feshbach::{eliminate_hill_samples, signed_factor_coupling};
+use spectral_instanton::kubo_mori::{compress_positive_spectrum, pauli_composition_benchmark};
+use spectral_instanton::log_jet::{
+    chaos_norm_sq, eliminate_chain_scalar_terminal, eliminate_chain_sequential,
+    eliminate_chain_tree, naive_block_diagonal_nlo, nelson_intermediate_q_bound,
+    on_shell_temporal_nlo, ChainNloProblem, LogJet, TelescopingLedger,
+};
+use spectral_instanton::ohtst_response::{optimize_ohtst_plane_2d, SkewedDoubleWell};
 use spectral_instanton::soft_mode::{
     lyapunov_schmidt_quartic, lyapunov_schmidt_via_log_jet, CoupledSaddleSoftMode,
     EckartSoftModeModel,
+};
+use spectral_instanton::transmission_enclosure::{
+    amplitude_tilt_sandwich, boonserm_visser_bound, forbidden_core_enclosure,
+};
+use spectral_instanton::variational_schur::{
+    build_variational_schur_basis, hutchpp_positive_trace_split, open_channel_unitarity_bound,
 };
 use spectral_instanton::{dense_solve, eigvalsh_values, InvertedBarrier};
 use std::f64::consts::PI;
@@ -564,9 +576,188 @@ fn run_moment_tomography_record() -> Value {
     })
 }
 
+fn run_ohtst_response_record() -> Value {
+    let pes = SkewedDoubleWell::default();
+    let r2 = optimize_ohtst_plane_2d(&pes, 2.0, 0.15, 0.4, 8.0, 256).expect("ohtst beta=2");
+    let h = 1e-4;
+    let p2 = optimize_ohtst_plane_2d(&pes, 2.0 + h, r2.stats.s, r2.stats.phi, 8.0, 256).expect("p2");
+    let m2 = optimize_ohtst_plane_2d(&pes, 2.0 - h, r2.stats.s, r2.stats.phi, 8.0, 256).expect("m2");
+    let fd_curv_2 = (p2.stats.log_z - 2.0 * r2.stats.log_z + m2.stats.log_z) / (h * h);
+
+    let r10 = optimize_ohtst_plane_2d(&pes, 10.0, 0.05, 0.5, 6.0, 256).expect("ohtst beta=10");
+    let p10 = optimize_ohtst_plane_2d(&pes, 10.0 + h, r10.stats.s, r10.stats.phi, 6.0, 256).expect("p10");
+    let m10 = optimize_ohtst_plane_2d(&pes, 10.0 - h, r10.stats.s, r10.stats.phi, 6.0, 256).expect("m10");
+    let fd_curv_10 = (p10.stats.log_z - 2.0 * r10.stats.log_z + m10.stats.log_z) / (h * h);
+
+    json!({
+        "beta2": {
+            "s_opt": r2.stats.s,
+            "phi_opt": r2.stats.phi,
+            "flux_ratio": r2.flux_ratio,
+            "flux_reduction_pct": 100.0 * (1.0 - r2.flux_ratio),
+            "frozen_curvature": r2.frozen_curvature,
+            "relaxation_shift": r2.relaxation_shift,
+            "relaxation_fraction_pct": 100.0 * r2.relaxation_shift / r2.frozen_curvature,
+            "optimized_curvature": r2.optimized_curvature,
+            "fd_reoptimized_curvature": fd_curv_2,
+            "abs_diff": (r2.optimized_curvature - fd_curv_2).abs(),
+        },
+        "beta10": {
+            "flux_ratio": r10.flux_ratio,
+            "frozen_curvature": r10.frozen_curvature,
+            "relaxation_shift": r10.relaxation_shift,
+            "optimized_curvature": r10.optimized_curvature,
+            "fd_reoptimized_curvature": fd_curv_10,
+            "abs_diff": (r10.optimized_curvature - fd_curv_10).abs(),
+        }
+    })
+}
+
+fn run_kubo_mori_and_compression_record() -> Value {
+    let pauli = pauli_composition_benchmark();
+    let spec = |e: f64| {
+        let a0 = 0.4 * (-0.5 * e).exp();
+        let b0 = -0.5 / (1.0 + e);
+        let r = ((0.25 * (e - 1.0).tanh() + 0.15 / (1.0 + e)).powi(2)
+            + 0.35_f64.powi(2)
+            + 0.75_f64.powi(2))
+        .sqrt();
+        2.0 * (-2.2 + 0.9 * (e - 1.0).tanh() + a0 + b0).exp() * r.cosh()
+    };
+    let betas = [0.5, 1.0, 2.0, 4.0, 8.0];
+    let mut comp_rows = Vec::new();
+    for n_panels in [16usize, 64, 256] {
+        let panels = compress_positive_spectrum(spec, 0.0, 12.0, n_panels).expect("compress");
+        let mut worst_rel_width = 0.0_f64;
+        for &beta in &betas {
+            let (mut lo_s, mut hi_s) = (0.0, 0.0);
+            for p in &panels {
+                let (l, u) = p.thermal_enclosure(beta);
+                lo_s += l;
+                hi_s += u;
+            }
+            worst_rel_width = worst_rel_width.max((hi_s - lo_s) / (0.5 * (lo_s + hi_s)));
+        }
+        comp_rows.push(json!({
+            "panels": n_panels,
+            "worst_rel_width": worst_rel_width,
+            "worst_rel_width_pct": 100.0 * worst_rel_width,
+        }));
+    }
+    json!({
+        "pauli": {
+            "naive_product_factor": pauli.naive_product_factor,
+            "joint_factor": pauli.joint_factor,
+            "naive_relative_error_pct": 100.0 * pauli.naive_relative_error,
+            "exact_log_interaction": pauli.exact_log_interaction,
+            "cov_integral_interaction": pauli.cov_integral_interaction,
+            "interaction_abs_diff": pauli.interaction_abs_diff,
+            "path_attribution": pauli.path_attribution,
+        },
+        "gauss_lobatto_compression": comp_rows,
+    })
+}
+
+fn run_variational_schur_and_dissipative_record() -> Value {
+    // 1. Block-Krylov variational Schur complement across shifts + Hutch++ split + unitarity cutoff.
+    let m = 64usize;
+    let h_apply = |v: &[f64]| -> Vec<f64> {
+        let mut out = vec![0.0; m];
+        for i in 0..m {
+            let diag = 1.0 + 0.04 * (i as f64 / m as f64).powi(2) + 0.4;
+            let mut s = diag * v[i];
+            if i > 0 {
+                s -= 0.2 * v[i - 1];
+            }
+            if i + 1 < m {
+                s -= 0.2 * v[i + 1];
+            }
+            out[i] = s;
+        }
+        out
+    };
+    let b_cols: Vec<Vec<f64>> = [12.0_f64, 30.0, 48.0]
+        .into_iter()
+        .map(|c| (0..m).map(|i| (-0.08 * (i as f64 - c).powi(2)).exp()).collect())
+        .collect();
+    let basis = build_variational_schur_basis(m, h_apply, &b_cols, 6).expect("schur basis");
+    let br_08 = basis.evaluate_shift(0.8, 1.0).expect("shift 0.8");
+    let br_095 = basis.evaluate_shift(0.95, 1.0).expect("shift 0.95");
+
+    let x_mat: Vec<f64> = (0..20).map(|i| ((i as f64) * 0.7 - 1.2).sin()).collect();
+    let x_tot: f64 = x_mat.iter().map(|v| v * v).sum();
+    let mut y0 = vec![1.0, -1.0, 0.5, 0.25, -0.5];
+    let n0 = y0.iter().map(|v| v * v).sum::<f64>().sqrt();
+    for v in &mut y0 {
+        *v /= n0;
+    }
+    let (h_det, h_rem) = hutchpp_positive_trace_split(&x_mat, 4, 5, &[y0]).expect("hutchpp");
+    let unitarity_tail = open_channel_unitarity_bound(4.0, &[3.5, 4.2, 5.0]).expect("unitarity");
+
+    // 2. Positive rational Ohmic bath approximant + continuum dissipative Hill determinant.
+    let ohmic_8 = OhmicRationalApproximant::build(1.0, 1e6, 1e-8).expect("ohmic 1e-8");
+    let ohmic_12 = OhmicRationalApproximant::build(1.0, 1e6, 1e-12).expect("ohmic 1e-12");
+    let mut ohmic_max_rel_12 = 0.0_f64;
+    for k in 0..=200 {
+        let s = (1e6_f64).powf(k as f64 / 200.0);
+        let rel = (ohmic_12.eval(s) - s.sqrt()).abs() / s.sqrt();
+        ohmic_max_rel_12 = ohmic_max_rel_12.max(rel);
+    }
+    let u_cos = [-3.0_f64, 0.9, 0.2, 0.04];
+    let u_sup = u_cos[0].abs() + 2.0 * u_cos[1..].iter().map(|x| x.abs()).sum::<f64>();
+    let det48 = continuum_dissipative_fredholm_det(&u_cos, 6.0, 0.3, 8.0, 48, 2048, u_sup).expect("det48");
+    let det96 = continuum_dissipative_fredholm_det(&u_cos, 6.0, 0.3, 8.0, 96, 4096, u_sup).expect("det96");
+
+    // 3. Monotone forbidden-core enclosure + Boonserm-Visser + amplitude tilt + two-pass scalar terminal.
+    let x_turn = (5.0_f64).ln().sqrt();
+    let enc2048 =
+        forbidden_core_enclosure(|x| (-x * x).exp(), 2.0, -x_turn, x_turn, 0.2, 0.2, 2048)
+            .expect("forbidden enc");
+    let (bv_lo, bv_hi) = boonserm_visser_bound(0.4, 0.05).expect("bv");
+    let depths: Vec<f64> = (-20..=20).map(|i| 0.025 * i as f64).collect();
+    let raw_w: Vec<f64> = depths.iter().map(|&d| (-4.0 * d * d).exp()).collect();
+    let sum_w: f64 = raw_w.iter().sum();
+    let w: Vec<f64> = raw_w.iter().map(|x| x / sum_w).collect();
+    let (amp_lo, amp_hi) = amplitude_tilt_sandwich(&depths, &w, 0.0, 0.2, -0.36, -0.24).expect("amp");
+
+    let ring32 = build_ring_problem(44, 32, 2);
+    let tree32 = eliminate_chain_tree(&ring32).expect("tree32");
+    let st32 = eliminate_chain_scalar_terminal(&ring32).expect("scalar_terminal32");
+
+    json!({
+        "variational_schur": {
+            "subspace_rank": basis.rank,
+            "rel_width_e0p8": br_08.rel_trace_width,
+            "rel_width_e0p95": br_095.rel_trace_width,
+            "hutchpp_split_residual": (h_det + h_rem - x_tot).abs(),
+            "open_channel_unitarity_bound": unitarity_tail,
+        },
+        "dissipative_hill": {
+            "ohmic_poles_1e8": ohmic_8.num_poles(),
+            "ohmic_poles_1e12": ohmic_12.num_poles(),
+            "ohmic_bound_1e12": ohmic_12.relative_error_bound,
+            "ohmic_max_rel_1e12": ohmic_max_rel_12,
+            "det_m48": det48.total_log_abs_det,
+            "det_m96": det96.total_log_abs_det,
+            "det_m48_vs_m96_diff": (det96.total_log_abs_det - det48.total_log_abs_det).abs(),
+            "det_m96_tail_radius": det96.high_tail_radius,
+        },
+        "transmission_and_scalar_terminal": {
+            "forbidden_t_lo": enc2048.t_lo,
+            "forbidden_t_hi": enc2048.t_hi,
+            "forbidden_rel_width": enc2048.rel_width,
+            "boonserm_visser_lo": bv_lo,
+            "boonserm_visser_hi": bv_hi,
+            "amplitude_tilt_lo": amp_lo,
+            "amplitude_tilt_hi": amp_hi,
+            "scalar_terminal_32site_abs_diff": (st32.nlo - tree32.nlo).abs(),
+        }
+    })
+}
+
 fn main() {
     let record = json!({
-        "schema": "spectral-instanton.disciplinary-transfers.v2",
+        "schema": "spectral-instanton.disciplinary-transfers.v3",
         "feshbach_schur": run_feshbach_record(),
         "wiener_chaos_elimination": run_wiener_chaos_record(),
         "soft_mode_crossover": run_soft_mode_record(),
@@ -574,6 +765,9 @@ fn main() {
         "signed_factor_and_dwr": run_signed_factor_and_dwr_record(),
         "temporal_inversion_nlo": run_temporal_inversion_record(),
         "moment_abel_tomography": run_moment_tomography_record(),
+        "ohtst_response": run_ohtst_response_record(),
+        "kubo_mori_composition": run_kubo_mori_and_compression_record(),
+        "hpc_dissipative_enclosures": run_variational_schur_and_dissipative_record(),
     });
     println!(
         "{}",

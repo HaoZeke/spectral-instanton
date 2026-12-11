@@ -1258,6 +1258,288 @@ pub fn naive_block_diagonal_nlo(prob: &ChainNloProblem) -> Result<f64, SiError> 
     Ok(total)
 }
 
+/// Zero-mean Gaussian expectation `E[Q(x)]` for a symmetric degree-≤4 Taylor
+/// jet `q = [q0, q1, q2, q3, q4]` under `x ~ N(0, cov)` (row-major `n × n`).
+fn gaussian_expectation_q(q: &[Vec<f64>; 5], n: usize, cov: &[f64]) -> f64 {
+    let mut acc = q[0][0];
+    // ½ Σ_{a,b} q2[a,b] cov[a,b].
+    let mut s2 = 0.0;
+    for a in 0..n {
+        for b in 0..n {
+            s2 += q[2][a * n + b] * cov[a * n + b];
+        }
+    }
+    acc += 0.5 * s2;
+    // ⅛ Σ_{a,b,c,d} q4[a,b,c,d] cov[a,b] cov[c,d] (symmetric q4, 3/24 = 1/8).
+    let mut s4 = 0.0;
+    for a in 0..n {
+        for b in 0..n {
+            let cab = cov[a * n + b];
+            let ab = (a * n + b) * n;
+            for c in 0..n {
+                let abc = (ab + c) * n;
+                for d in 0..n {
+                    s4 += q[4][abc + d] * cab * cov[c * n + d];
+                }
+            }
+        }
+    }
+    acc + 0.125 * s4
+}
+
+/// Tree node saved during Pass 1 of the scalar-terminal two-pass elimination
+/// (carries ONLY odd cubic `P` upward; quartic messages are NEVER propagated).
+struct ScalarTerminalNode {
+    /// `D⁻¹` (`d × d`) of eliminated middle site `k`.
+    d_inv: Vec<f64>,
+    /// Conditional regression matrix `W = −D⁻¹ Cᵀ` (`d × 2d`, row-major).
+    w_reg: Vec<f64>,
+    /// Local variance contribution `½ Var_k(P_in)` as a degree-≤4 polynomial in `(i, j)`.
+    var_local_q: [Vec<f64>; 5],
+    /// Left child `(i, k)` index in `nodes` (if internal) or leaf edge index.
+    left: ScalarChild,
+    /// Right child `(k, j)` index in `nodes` (if internal) or leaf edge index.
+    right: ScalarChild,
+}
+
+#[derive(Clone, Copy)]
+enum ScalarChild {
+    Leaf(usize),
+    Node(usize),
+}
+
+struct UpwardOddFactor {
+    hess: Vec<f64>,
+    /// Odd-only jet (`q` is identically zero; NEVER populated or propagated).
+    p_only: LogJet,
+    log_abs_det: f64,
+    negative: usize,
+    child: ScalarChild,
+}
+
+/// Two-pass selected-covariance scalar-terminal chain/ring elimination.
+///
+/// Pass 1 (upward binary tree): propagates **only** the `2d × 2d` Schur
+/// precision and the odd cubic polynomial `P` (degree ≤ 3); local variance
+/// polynomials `½ Var_k(P)` stay on their tree node and zero quartic tensors
+/// are ever transmitted upward.
+///
+/// Pass 2 (downward Takahashi selected-covariance recursion): recovers the
+/// exact marginal Gaussian covariance `Σ` on every tree node, leaf edge, and
+/// site, evaluating `E[Q_local]` and `E[½ Var_k(P)]` as linear scalar
+/// contractions. Matches `eliminate_chain_tree` to machine precision while
+/// eliminating all upward quartic message passing.
+pub fn eliminate_chain_scalar_terminal(prob: &ChainNloProblem) -> Result<ChainElimination, SiError> {
+    let m = prob.validate()?;
+    let d = prob.d;
+    let n2 = 2 * d;
+    let left_map: Vec<usize> = (0..d).collect();
+    let right_map: Vec<usize> = (d..n2).collect();
+
+    // Build leaf odd-only factors (q stays zero) while recording original leaf Q polynomials.
+    let mut level: Vec<UpwardOddFactor> = Vec::with_capacity(m - 1);
+    let mut leaf_q: Vec<[Vec<f64>; 5]> = Vec::with_capacity(m - 1);
+    for i in 0..(m - 1) {
+        let mut h = vec![0.0; n2 * n2];
+        let mut p_only = LogJet::zeros(n2);
+        let mut q_hold = LogJet::zeros(n2);
+
+        add_embedded_mat(&mut h, n2, &prob.site_hess[i], d, &left_map);
+        add_embedded_jet(&mut q_hold, &prob.site_jets[i], &left_map);
+        if i == m - 2 {
+            add_embedded_mat(&mut h, n2, &prob.site_hess[m - 1], d, &right_map);
+            add_embedded_jet(&mut q_hold, &prob.site_jets[m - 1], &right_map);
+        }
+        for r in 0..d {
+            for c in 0..d {
+                let v = prob.edge_hess[i][r * d + c];
+                h[r * n2 + (d + c)] += v;
+                h[(d + c) * n2 + r] += v;
+            }
+        }
+        if let Some(ej) = &prob.edge_jets {
+            add_embedded_jet(&mut q_hold, &ej[i], &(0..n2).collect::<Vec<_>>());
+        }
+        // Move only odd P into upward factor; keep Q strictly local at the leaf.
+        p_only.p = q_hold.p;
+        leaf_q.push(q_hold.q);
+        level.push(UpwardOddFactor {
+            hess: h,
+            p_only,
+            log_abs_det: 0.0,
+            negative: 0,
+            child: ScalarChild::Leaf(i),
+        });
+    }
+
+    // Pass 1: upward binary tree carrying ONLY odd P.
+    let mut nodes: Vec<ScalarTerminalNode> = Vec::new();
+    let n3 = 3 * d;
+    let map_lhs: Vec<usize> = (0..d).chain(2 * d..3 * d).collect();
+    let map_rhs: Vec<usize> = (2 * d..3 * d).chain(d..2 * d).collect();
+    let keep_2d: Vec<usize> = (0..n2).collect();
+
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let mut iter = level.into_iter();
+        while let Some(lhs) = iter.next() {
+            if let Some(rhs) = iter.next() {
+                let mut h = vec![0.0; n3 * n3];
+                let mut jet_p_only = LogJet::zeros(n3);
+                add_embedded_mat(&mut h, n3, &lhs.hess, n2, &map_lhs);
+                add_embedded_mat(&mut h, n3, &rhs.hess, n2, &map_rhs);
+                add_embedded_jet(&mut jet_p_only, &lhs.p_only, &map_lhs);
+                add_embedded_jet(&mut jet_p_only, &rhs.p_only, &map_rhs);
+
+                // Extract D = H_{kk} (d × d) and C^T = H_{k, (i,j)} (d × 2d) for Takahashi pass.
+                let mut d_mat = vec![0.0; d * d];
+                let mut ct_mat = vec![0.0; d * n2];
+                for r in 0..d {
+                    for c in 0..d {
+                        d_mat[r * d + c] = h[(2 * d + r) * n3 + (2 * d + c)];
+                    }
+                    for c in 0..n2 {
+                        ct_mat[r * n2 + c] = h[(2 * d + r) * n3 + c];
+                    }
+                }
+                let d_inv = linalg::solve_columns(&d_mat, d, &linalg::eye(d), d)?;
+                let mut w_reg = linalg::solve_columns(&d_mat, d, &ct_mat, n2)?;
+                for v in &mut w_reg {
+                    *v = -*v;
+                }
+
+                // Eliminate middle site k with Q = 0 -> elim.jet.p is P', elim.jet.q is ½ Var_k(P).
+                let elim = jet_p_only.eliminate(&h, &keep_2d)?;
+                let mut next_p = LogJet::zeros(n2);
+                next_p.p = elim.jet.p;
+
+                let node_id = nodes.len();
+                nodes.push(ScalarTerminalNode {
+                    d_inv,
+                    w_reg,
+                    var_local_q: elim.jet.q,
+                    left: lhs.child,
+                    right: rhs.child,
+                });
+                next.push(UpwardOddFactor {
+                    hess: elim.schur,
+                    p_only: next_p,
+                    log_abs_det: lhs.log_abs_det + rhs.log_abs_det + elim.log_abs_det,
+                    negative: lhs.negative + rhs.negative + elim.negative,
+                    child: ScalarChild::Node(node_id),
+                });
+            } else {
+                next.push(lhs);
+            }
+        }
+        level = next;
+    }
+
+    let mut root = level
+        .into_iter()
+        .next()
+        .ok_or_else(|| SiError::value("chain has no edges"))?;
+
+    // Close periodic ring on root boundary (0, m-1) if periodic.
+    let mut wrap_q: Option<[Vec<f64>; 5]> = None;
+    if prob.periodic {
+        let wrap = &prob.edge_hess[m - 1];
+        for r in 0..d {
+            for c in 0..d {
+                let v = wrap[r * d + c];
+                root.hess[(d + r) * n2 + c] += v;
+                root.hess[c * n2 + (d + r)] += v;
+            }
+        }
+        if let Some(ej) = &prob.edge_jets {
+            let mut q_wrap = LogJet::zeros(n2);
+            let wrap_map: Vec<usize> = (d..n2).chain(0..d).collect();
+            add_embedded_jet(&mut q_wrap, &ej[m - 1], &wrap_map);
+            for k in 0..4 {
+                for (dst, &src) in root.p_only.p[k].iter_mut().zip(&q_wrap.p[k]) {
+                    *dst += src;
+                }
+            }
+            wrap_q = Some(q_wrap.q);
+        }
+    }
+
+    // Root terminal elimination: gives ½ Var(P_root), E[P], root log_abs_det, inertia, and Σ_root.
+    let root_done = root.p_only.eliminate(&root.hess, &[])?;
+    let cov_root = linalg::solve_columns(&root.hess, n2, &linalg::eye(n2), n2)?;
+
+    let mut total_nlo = root_done.jet.q[0][0];
+    if let Some(wq) = &wrap_q {
+        total_nlo += gaussian_expectation_q(wq, n2, &cov_root);
+    }
+
+    // Pass 2: downward Takahashi selected-covariance recursion.
+    let mut stack: Vec<(ScalarChild, Vec<f64>)> = vec![(root.child, cov_root)];
+    while let Some((child, cov_ij)) = stack.pop() {
+        match child {
+            ScalarChild::Leaf(edge_idx) => {
+                total_nlo += gaussian_expectation_q(&leaf_q[edge_idx], n2, &cov_ij);
+            }
+            ScalarChild::Node(node_idx) => {
+                let node = &nodes[node_idx];
+                // Accumulate E[½ Var_k(P)] using marginal covariance on (i, j).
+                total_nlo += gaussian_expectation_q(&node.var_local_q, n2, &cov_ij);
+
+                // Recover joint marginal covariance on (i, j, k):
+                // Cov(k, (i,j)) = W Σ_ij (d × 2d), Cov(k, k) = D⁻¹ + W Σ_ij Wᵀ (d × d).
+                let mut w_sig = vec![0.0; d * n2];
+                for r in 0..d {
+                    for c in 0..n2 {
+                        let mut s = 0.0;
+                        for t in 0..n2 {
+                            s += node.w_reg[r * n2 + t] * cov_ij[t * n2 + c];
+                        }
+                        w_sig[r * n2 + c] = s;
+                    }
+                }
+                let mut cov_kk = node.d_inv.clone();
+                for r in 0..d {
+                    for c in 0..d {
+                        let mut s = 0.0;
+                        for t in 0..n2 {
+                            s += w_sig[r * n2 + t] * node.w_reg[c * n2 + t];
+                        }
+                        cov_kk[r * d + c] += s;
+                    }
+                }
+
+                // Assemble child marginal covariances: left = (i, k), right = (k, j).
+                let mut cov_left = vec![0.0; n2 * n2];
+                let mut cov_right = vec![0.0; n2 * n2];
+                for r in 0..d {
+                    for c in 0..d {
+                        // Left (i, k): (0..d, 0..d) = Σ_ii, (0..d, d..2d) = Σ_ik = (W Σ_ij)ᵀ_{i,k}
+                        cov_left[r * n2 + c] = cov_ij[r * n2 + c];
+                        cov_left[r * n2 + (d + c)] = w_sig[c * n2 + r];
+                        cov_left[(d + r) * n2 + c] = w_sig[r * n2 + c];
+                        cov_left[(d + r) * n2 + (d + c)] = cov_kk[r * d + c];
+
+                        // Right (k, j): (0..d, 0..d) = Σ_kk, (0..d, d..2d) = Σ_kj, (d..2d, d..2d) = Σ_jj
+                        cov_right[r * n2 + c] = cov_kk[r * d + c];
+                        cov_right[r * n2 + (d + c)] = w_sig[r * n2 + (d + c)];
+                        cov_right[(d + r) * n2 + c] = w_sig[c * n2 + (d + r)];
+                        cov_right[(d + r) * n2 + (d + c)] = cov_ij[(d + r) * n2 + (d + c)];
+                    }
+                }
+                stack.push((node.left, cov_left));
+                stack.push((node.right, cov_right));
+            }
+        }
+    }
+
+    Ok(ChainElimination {
+        nlo: total_nlo,
+        mean_p: root_done.jet.p[0][0],
+        log_abs_det: root.log_abs_det + root_done.log_abs_det,
+        negative: root.negative + root_done.negative,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1699,6 +1981,38 @@ mod tests {
         );
         assert!((seq.log_abs_det - tree.log_abs_det).abs() <= 1e-10);
         assert_eq!(seq.negative, tree.negative);
+
+        // Two-pass selected-covariance scalar-terminal elimination (zero quartic upward messages)
+        // must match tree elimination to machine precision on open & periodic rings.
+        let scalar_term = eliminate_chain_scalar_terminal(&prob).unwrap();
+        assert!(
+            (scalar_term.nlo - tree.nlo).abs() <= 1e-10 * tree.nlo.abs().max(1.0),
+            "scalar_terminal={} vs tree={}",
+            scalar_term.nlo,
+            tree.nlo
+        );
+        assert!((scalar_term.mean_p - tree.mean_p).abs() <= 1e-10);
+        assert!((scalar_term.log_abs_det - tree.log_abs_det).abs() <= 1e-10);
+        assert_eq!(scalar_term.negative, tree.negative);
+    }
+
+    #[test]
+    fn scalar_terminal_matches_dense_with_edge_jets() {
+        let mut rng = Lcg(155);
+        for (m, d, periodic) in [(4, 2, false), (5, 2, true), (6, 1, true)] {
+            let prob = random_chain_problem(&mut rng, m, d, periodic, true);
+            let tree = eliminate_chain_tree(&prob).unwrap();
+            let st = eliminate_chain_scalar_terminal(&prob).unwrap();
+            assert!(
+                (st.nlo - tree.nlo).abs() <= 1e-10 * tree.nlo.abs().max(1.0),
+                "({m},{d},{periodic}): st={} vs tree={}",
+                st.nlo,
+                tree.nlo
+            );
+            assert!((st.mean_p - tree.mean_p).abs() <= 1e-11);
+            assert!((st.log_abs_det - tree.log_abs_det).abs() <= 1e-11);
+            assert_eq!(st.negative, tree.negative);
+        }
     }
 
     #[test]
