@@ -4,6 +4,13 @@ The notes are built from `newsfragments/` with towncrier.
 
 <!-- towncrier release notes start -->
 
+## spectral-instanton 0.11.0 (2026-12-11)
+
+### Features
+
+- `CollinearCci` exposes the collinear CCI surface as a `Pes` with exact potlibc Hessians, so `find_instanton` reproduces the archived saddle, crossover and orbit action. `LocalClosed`, the threshold seed rule and `diatom_levels` port the remaining archived comparison scripts, and an exact complex-rational test checks the Galerkin identity.
+
+
 ## spectral-instanton 0.10.0 (2026-12-11)
 
 ### Features
