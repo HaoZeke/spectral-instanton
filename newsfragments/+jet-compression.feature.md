@@ -1,0 +1,1 @@
+`log_jet::chaos_norm_sq` gives the Gaussian second moment of a Taylor-form polynomial from its Wiener–Hermite chaos kernels, and `log_jet::compression_bound` certifies how far a compressed jet can move the NLO coefficient, `e2 + ½ e1 (‖P‖ + ‖P̃‖)`, a bound that adds over the truncations of an elimination tree.
