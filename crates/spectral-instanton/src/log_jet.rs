@@ -651,6 +651,320 @@ fn trace_prod(x: &[f64], y: &[f64], m: usize) -> f64 {
         .sum()
 }
 
+/// Add a `LogJet` over `src_n` variables into `dst` (over `dst_n` variables)
+/// by placing variable `a` of `src` at `map[a]` in `dst`.
+fn add_embedded_jet(dst: &mut LogJet, src: &LogJet, map: &[usize]) {
+    let sn = src.n;
+    let dn = dst.n;
+    dst.p[0][0] += src.p[0][0];
+    dst.q[0][0] += src.q[0][0];
+    for a in 0..sn {
+        let da = map[a];
+        dst.p[1][da] += src.p[1][a];
+        dst.q[1][da] += src.q[1][a];
+        for b in 0..sn {
+            let db = map[b];
+            dst.p[2][da * dn + db] += src.p[2][a * sn + b];
+            dst.q[2][da * dn + db] += src.q[2][a * sn + b];
+            for c in 0..sn {
+                let dc = map[c];
+                let s3 = (a * sn + b) * sn + c;
+                let d3 = (da * dn + db) * dn + dc;
+                dst.p[3][d3] += src.p[3][s3];
+                dst.q[3][d3] += src.q[3][s3];
+                for e in 0..sn {
+                    let de = map[e];
+                    dst.q[4][d3 * dn + de] += src.q[4][s3 * sn + e];
+                }
+            }
+        }
+    }
+}
+
+/// Add an `sn × sn` matrix `src` into `dn × dn` matrix `dst` under index map `map`.
+fn add_embedded_mat(dst: &mut [f64], dn: usize, src: &[f64], sn: usize, map: &[usize]) {
+    for i in 0..sn {
+        let di = map[i];
+        for j in 0..sn {
+            dst[di * dn + map[j]] += src[i * sn + j];
+        }
+    }
+}
+
+/// A chain or periodic ring of `m` sites, each of dimension `d`, carrying
+/// nearest-neighbor precision couplings and local (plus optional cross-site)
+/// cubic/quartic log jets.
+#[derive(Debug, Clone)]
+pub struct ChainNloProblem {
+    /// Dimension `d` per site.
+    pub d: usize,
+    /// Local symmetric `d × d` Hessian blocks `H_{i,i}`, length `m`.
+    pub site_hess: Vec<Vec<f64>>,
+    /// Nearest-neighbor `d × d` off-diagonal Hessian blocks `H_{i, (i+1) % m}`.
+    /// Length `m - 1` when `periodic == false`, length `m` when `periodic == true`.
+    pub edge_hess: Vec<Vec<f64>>,
+    /// Local `d`-variable cubic/quartic log jets, length `m`.
+    pub site_jets: Vec<LogJet>,
+    /// Optional `2d`-variable cross-site log jets on `(site i, site (i+1)%m)`.
+    pub edge_jets: Option<Vec<LogJet>>,
+    /// Whether site `m - 1` couples back to site `0`.
+    pub periodic: bool,
+}
+
+/// One associative edge factor over two `d`-dimensional boundary sites
+/// `(left, right)`, closed under exact Gaussian Schur elimination.
+#[derive(Debug, Clone)]
+pub struct ChainEdgeFactor {
+    /// Dimension `d` of each endpoint.
+    pub d: usize,
+    /// Symmetric `(2d) × (2d)` effective precision over `(left, right)`.
+    pub hess: Vec<f64>,
+    /// Effective cubic/quartic `LogJet` over `(left, right)` (degree ≤ 4).
+    pub jet: LogJet,
+    /// Accumulated `ln |det D|` of all eliminated interior sites.
+    pub log_abs_det: f64,
+    /// Accumulated negative eigenvalues of eliminated interior sites.
+    pub negative: usize,
+}
+
+/// Result of eliminating an entire chain or periodic ring.
+#[derive(Debug, Clone)]
+pub struct ChainElimination {
+    /// Connected NLO cumulant `J = E Q + ½ Var P`.
+    pub nlo: f64,
+    /// Expected odd polynomial `E P`.
+    pub mean_p: f64,
+    /// Total `ln |det H|`.
+    pub log_abs_det: f64,
+    /// Total negative eigenvalues of `H`.
+    pub negative: usize,
+}
+
+impl ChainEdgeFactor {
+    /// Associatively compose `(i, k)` with `(k, j)` by integrating out the
+    /// shared middle site `k` via exact Wiener-chaos Gaussian elimination.
+    ///
+    /// Because the connected cumulant cancels degree six, the output is again
+    /// a cubic/quartic `ChainEdgeFactor` over `(i, j)`.
+    pub fn compose(&self, rhs: &Self) -> Result<Self, SiError> {
+        if self.d != rhs.d {
+            return Err(SiError::value("edge factors must share site dimension d"));
+        }
+        let d = self.d;
+        let n3 = 3 * d;
+        // Layout of the 3d local workspace: [left i (0..d), right j (d..2d), middle k (2d..3d)].
+        let mut h = vec![0.0; n3 * n3];
+        let mut jet = LogJet::zeros(n3);
+        let map_lhs: Vec<usize> = (0..d).chain(2 * d..3 * d).collect();
+        let map_rhs: Vec<usize> = (2 * d..3 * d).chain(d..2 * d).collect();
+        add_embedded_mat(&mut h, n3, &self.hess, 2 * d, &map_lhs);
+        add_embedded_mat(&mut h, n3, &rhs.hess, 2 * d, &map_rhs);
+        add_embedded_jet(&mut jet, &self.jet, &map_lhs);
+        add_embedded_jet(&mut jet, &rhs.jet, &map_rhs);
+        let keep: Vec<usize> = (0..2 * d).collect();
+        let elim = jet.eliminate(&h, &keep)?;
+        Ok(Self {
+            d,
+            hess: elim.schur,
+            jet: elim.jet,
+            log_abs_det: self.log_abs_det + rhs.log_abs_det + elim.log_abs_det,
+            negative: self.negative + rhs.negative + elim.negative,
+        })
+    }
+}
+
+impl ChainNloProblem {
+    fn validate(&self) -> Result<usize, SiError> {
+        let m = self.site_hess.len();
+        if self.d == 0 || m < 2 {
+            return Err(SiError::value(
+                "chain elimination requires d >= 1 and at least 2 sites",
+            ));
+        }
+        let need_edges = if self.periodic { m } else { m - 1 };
+        if self.edge_hess.len() != need_edges || self.site_jets.len() != m {
+            return Err(SiError::value("chain site/edge lengths do not match"));
+        }
+        if let Some(ej) = &self.edge_jets {
+            if ej.len() != need_edges {
+                return Err(SiError::value("edge_jets length does not match edge_hess"));
+            }
+        }
+        let dd = self.d * self.d;
+        for (h, j) in self.site_hess.iter().zip(&self.site_jets) {
+            if h.len() != dd || j.n != self.d {
+                return Err(SiError::value("site Hessian or jet dimension mismatch"));
+            }
+        }
+        for e in &self.edge_hess {
+            if e.len() != dd {
+                return Err(SiError::value("edge Hessian dimension mismatch"));
+            }
+        }
+        if let Some(ej) = &self.edge_jets {
+            for j in ej {
+                if j.n != 2 * self.d {
+                    return Err(SiError::value("edge jet dimension must be 2*d"));
+                }
+            }
+        }
+        Ok(m)
+    }
+
+    /// Build the `m - 1` open-chain edge factors `(i, i + 1)` with site `i`'s
+    /// local factor placed on edge `i` (and site `m - 1`'s local factor placed
+    /// on the final edge `m - 2`).
+    fn build_open_factors(&self) -> Result<Vec<ChainEdgeFactor>, SiError> {
+        let m = self.validate()?;
+        let d = self.d;
+        let n2 = 2 * d;
+        let left_map: Vec<usize> = (0..d).collect();
+        let right_map: Vec<usize> = (d..n2).collect();
+        let mut factors = Vec::with_capacity(m - 1);
+        for i in 0..(m - 1) {
+            let mut h = vec![0.0; n2 * n2];
+            let mut jet = LogJet::zeros(n2);
+            // Attach site i to the left endpoint of edge i.
+            add_embedded_mat(&mut h, n2, &self.site_hess[i], d, &left_map);
+            add_embedded_jet(&mut jet, &self.site_jets[i], &left_map);
+            // Attach site m - 1 to the right endpoint of the last edge.
+            if i == m - 2 {
+                add_embedded_mat(&mut h, n2, &self.site_hess[m - 1], d, &right_map);
+                add_embedded_jet(&mut jet, &self.site_jets[m - 1], &right_map);
+            }
+            // Off-diagonal coupling H_{i, i+1} and its transpose.
+            for r in 0..d {
+                for c in 0..d {
+                    let v = self.edge_hess[i][r * d + c];
+                    h[r * n2 + (d + c)] += v;
+                    h[(d + c) * n2 + r] += v;
+                }
+            }
+            if let Some(ej) = &self.edge_jets {
+                add_embedded_jet(&mut jet, &ej[i], &(0..n2).collect::<Vec<_>>());
+            }
+            factors.push(ChainEdgeFactor {
+                d,
+                hess: h,
+                jet,
+                log_abs_det: 0.0,
+                negative: 0,
+            });
+        }
+        Ok(factors)
+    }
+
+    fn finish_boundary(&self, mut boundary: ChainEdgeFactor) -> Result<ChainElimination, SiError> {
+        let m = self.site_hess.len();
+        let d = self.d;
+        let n2 = 2 * d;
+        // For a periodic ring, add the closing edge (m - 1, 0) between right (m-1) and left (0).
+        if self.periodic {
+            let wrap = &self.edge_hess[m - 1];
+            for r in 0..d {
+                for c in 0..d {
+                    let v = wrap[r * d + c];
+                    // wrap[r, c] = H_{m-1, 0}[r, c], with m-1 in d..2d and 0 in 0..d.
+                    boundary.hess[(d + r) * n2 + c] += v;
+                    boundary.hess[c * n2 + (d + r)] += v;
+                }
+            }
+            if let Some(ej) = &self.edge_jets {
+                // edge_jets[m-1] is ordered (site m-1, site 0) -> map to (right d..2d, left 0..d).
+                let wrap_map: Vec<usize> = (d..n2).chain(0..d).collect();
+                add_embedded_jet(&mut boundary.jet, &ej[m - 1], &wrap_map);
+            }
+        }
+        let done = boundary.jet.eliminate(&boundary.hess, &[])?;
+        Ok(ChainElimination {
+            nlo: done.jet.q[0][0],
+            mean_p: done.jet.p[0][0],
+            log_abs_det: boundary.log_abs_det + done.log_abs_det,
+            negative: boundary.negative + done.negative,
+        })
+    }
+
+    /// Assemble the full dense `(m d) × (m d)` precision and `LogJet` (only
+    /// intended for small validation problems).
+    pub fn to_dense(&self) -> Result<(Vec<f64>, LogJet), SiError> {
+        let m = self.validate()?;
+        let d = self.d;
+        let n = m * d;
+        let mut h = vec![0.0; n * n];
+        let mut jet = LogJet::zeros(n);
+        for i in 0..m {
+            let map: Vec<usize> = (i * d..(i + 1) * d).collect();
+            add_embedded_mat(&mut h, n, &self.site_hess[i], d, &map);
+            add_embedded_jet(&mut jet, &self.site_jets[i], &map);
+        }
+        let n_edges = if self.periodic { m } else { m - 1 };
+        for i in 0..n_edges {
+            let j = (i + 1) % m;
+            for r in 0..d {
+                for c in 0..d {
+                    let v = self.edge_hess[i][r * d + c];
+                    h[(i * d + r) * n + (j * d + c)] += v;
+                    h[(j * d + c) * n + (i * d + r)] += v;
+                }
+            }
+            if let Some(ej) = &self.edge_jets {
+                let map: Vec<usize> = (i * d..(i + 1) * d).chain(j * d..(j + 1) * d).collect();
+                add_embedded_jet(&mut jet, &ej[i], &map);
+            }
+        }
+        Ok((h, jet))
+    }
+}
+
+/// Eliminate a chain or periodic ring sequentially (left-to-right sweep),
+/// touching only `3d`-variable local jets at each step (`O(m)` cost in sites).
+pub fn eliminate_chain_sequential(prob: &ChainNloProblem) -> Result<ChainElimination, SiError> {
+    let mut factors = prob.build_open_factors()?.into_iter();
+    let mut acc = factors
+        .next()
+        .ok_or_else(|| SiError::value("chain has no edges"))?;
+    for next in factors {
+        acc = acc.compose(&next)?;
+    }
+    prob.finish_boundary(acc)
+}
+
+/// Eliminate a chain or periodic ring via a balanced binary elimination tree
+/// (depth `⌈log₂ m⌉`, each level's pairs independent), verifying associative
+/// invariance of Wiener-chaos Gaussian closure.
+pub fn eliminate_chain_tree(prob: &ChainNloProblem) -> Result<ChainElimination, SiError> {
+    let mut level = prob.build_open_factors()?;
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let mut iter = level.into_iter();
+        while let Some(a) = iter.next() {
+            if let Some(b) = iter.next() {
+                next.push(a.compose(&b)?);
+            } else {
+                next.push(a);
+            }
+        }
+        level = next;
+    }
+    let root = level
+        .into_iter()
+        .next()
+        .ok_or_else(|| SiError::value("chain has no edges"))?;
+    prob.finish_boundary(root)
+}
+
+/// Uncoupled per-site partial average ignoring off-diagonal Schur couplings
+/// and cross-site mixed diagrams, useful to quantify what exact Gaussian Schur
+/// elimination recovers.
+pub fn naive_block_diagonal_nlo(prob: &ChainNloProblem) -> Result<f64, SiError> {
+    let m = prob.validate()?;
+    let mut total = 0.0;
+    for i in 0..m {
+        total += prob.site_jets[i].nlo(&prob.site_hess[i])?;
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -994,5 +1308,103 @@ mod tests {
         let e = jet.eliminate(&h, &[0]).unwrap();
         assert_eq!(e.negative, 1);
         assert!(jet.eliminate(&vec![1., 0., 0., 0.], &[0]).is_err());
+    }
+
+    fn random_chain_problem(
+        rng: &mut Lcg,
+        m: usize,
+        d: usize,
+        periodic: bool,
+        with_edge_jets: bool,
+    ) -> ChainNloProblem {
+        let mut site_hess = Vec::with_capacity(m);
+        let mut site_jets = Vec::with_capacity(m);
+        for _ in 0..m {
+            let mut h = random_precision(rng, d);
+            for i in 0..d {
+                h[i * d + i] += 2.5;
+            }
+            site_hess.push(h);
+            site_jets.push(random_jet(rng, d));
+        }
+        let n_edges = if periodic { m } else { m - 1 };
+        let mut edge_hess = Vec::with_capacity(n_edges);
+        for _ in 0..n_edges {
+            let e: Vec<f64> = (0..d * d).map(|_| 0.45 * rng.next()).collect();
+            edge_hess.push(e);
+        }
+        let edge_jets = if with_edge_jets {
+            Some((0..n_edges).map(|_| random_jet(rng, 2 * d)).collect())
+        } else {
+            None
+        };
+        ChainNloProblem {
+            d,
+            site_hess,
+            edge_hess,
+            site_jets,
+            edge_jets,
+            periodic,
+        }
+    }
+
+    #[test]
+    fn chain_and_ring_tree_elimination_matches_dense_and_sequential() {
+        let mut rng = Lcg(42);
+        for (m, d, periodic, with_edges) in [
+            (5, 1, false, false),
+            (6, 1, true, true),
+            (4, 2, false, true),
+            (4, 2, true, false),
+        ] {
+            let prob = random_chain_problem(&mut rng, m, d, periodic, with_edges);
+            let seq = eliminate_chain_sequential(&prob).unwrap();
+            let tree = eliminate_chain_tree(&prob).unwrap();
+            let (h_dense, jet_dense) = prob.to_dense().unwrap();
+            let dense_done = jet_dense.eliminate(&h_dense, &[]).unwrap();
+
+            assert!(
+                (seq.nlo - dense_done.jet.q[0][0]).abs()
+                    <= 1e-10 * dense_done.jet.q[0][0].abs().max(1.0),
+                "seq vs dense ({m},{d},{periodic}): {} vs {}",
+                seq.nlo,
+                dense_done.jet.q[0][0]
+            );
+            assert!(
+                (tree.nlo - dense_done.jet.q[0][0]).abs()
+                    <= 1e-10 * dense_done.jet.q[0][0].abs().max(1.0),
+                "tree vs dense ({m},{d},{periodic}): {} vs {}",
+                tree.nlo,
+                dense_done.jet.q[0][0]
+            );
+            assert!((seq.mean_p - dense_done.jet.p[0][0]).abs() <= 1e-11);
+            assert!((tree.mean_p - dense_done.jet.p[0][0]).abs() <= 1e-11);
+            assert!((seq.log_abs_det - dense_done.log_abs_det).abs() <= 1e-11);
+            assert!((tree.log_abs_det - dense_done.log_abs_det).abs() <= 1e-11);
+            assert_eq!(seq.negative, dense_done.negative);
+            assert_eq!(tree.negative, dense_done.negative);
+
+            // Verify partial averaging misses the mixed high-low diagrams.
+            let naive = naive_block_diagonal_nlo(&prob).unwrap();
+            assert!((naive - tree.nlo).abs() > 1e-3);
+        }
+    }
+
+    #[test]
+    fn large_ring_tree_elimination_matches_sequential_without_dense_tensors() {
+        // m = 32 sites, d = 2 -> n = 64 variables (dense n^4 = 16.7M entries!),
+        // yet chain/tree elimination touches only 3d = 6 variables per node.
+        let mut rng = Lcg(99);
+        let prob = random_chain_problem(&mut rng, 32, 2, true, false);
+        let seq = eliminate_chain_sequential(&prob).unwrap();
+        let tree = eliminate_chain_tree(&prob).unwrap();
+        assert!(
+            (seq.nlo - tree.nlo).abs() <= 1e-10 * tree.nlo.abs().max(1.0),
+            "{} vs {}",
+            seq.nlo,
+            tree.nlo
+        );
+        assert!((seq.log_abs_det - tree.log_abs_det).abs() <= 1e-10);
+        assert_eq!(seq.negative, tree.negative);
     }
 }

@@ -196,6 +196,165 @@ pub fn eliminate(
     })
 }
 
+/// Feshbach–Schur elimination of high Fourier modes (`j_low < k <= j_high`)
+/// on a sampled periodic Hill operator `−d²/dτ² + W(τ)`, including a
+/// projected-subspace NLO propagator tail bound.
+#[derive(Debug, Clone)]
+pub struct HillFeshbach {
+    /// Underlying Feshbach–Schur elimination certificate.
+    pub feshbach: Feshbach,
+    /// Spatial dimension `d`.
+    pub d: usize,
+    /// Retained Fourier cutoff `J_low`.
+    pub j_low: usize,
+    /// High Fourier ceiling `J_high`.
+    pub j_high: usize,
+    /// Dimension of the retained block `r = d (2 J_low + 1)`.
+    pub n_low: usize,
+    /// Dimension of the eliminated high block `m = 2 d (J_high − J_low)`.
+    pub n_high: usize,
+    /// Minimum diagonal symbol `λ_min(K)` on the high block.
+    pub k_diag_min: f64,
+    /// Spectral norm `‖C‖₂` of the low–high Fourier coupling block.
+    pub coupling_norm: f64,
+    /// Deterministic upper bound `1 / (λ_min(K)(1 − η))` on `‖D⁻¹‖₂`.
+    pub high_resolvent_norm_bound: f64,
+    /// Exact high–low Schur shift `ln|det' S̃| − ln|det' A|` omitted by a
+    /// diagonal/uncoupled high-mode tail (zero-modes excluded when `zero_tol`
+    /// is provided).
+    pub schur_coupling_log_det_shift: f64,
+    /// Number of retained modes excluded as near-zero (e.g. phase/translation).
+    pub zero_modes_excluded: usize,
+    /// Smallest absolute non-zero eigenvalue of `S̃` after excluding near-zero modes.
+    pub projected_gap: f64,
+    /// Certified negative-mode count of `S` on the projected subspace (when
+    /// `projected_gap > schur_error`).
+    pub projected_negative: usize,
+    /// Deterministic bound `δ / (g_proj (g_proj − δ))` on the projected NLO
+    /// propagator error `‖S_proj⁻¹ − S̃_proj⁻¹‖₂`, or `None` if uncertified.
+    pub projected_inverse_error: Option<f64>,
+    /// Certified log-determinant error bound `r_proj ln(g_proj / (g_proj − δ))`
+    /// on the projected Schur block.
+    pub projected_log_det_error: Option<f64>,
+}
+
+/// Apply Feshbach–Schur elimination to the Fourier Hill operator assembled from
+/// uniform periodic Hessian samples `w_samples` (`nq × d × d`, row-major) at
+/// inverse temperature `beta`, retaining Fourier modes `0..=j_low` and
+/// eliminating modes `j_low + 1 ..= j_high` with `terms = p ≥ 1` Neumann terms.
+///
+/// The high-block diagonal reference `K` is the exact Fourier Matsubara symbol
+/// `ν_k² + ω_a²` in the eigenbasis of the mean Hessian `W_0` (falling back to
+/// `ν_k²` if any `ν_k² + ω_a² ≤ 0`). If `zero_tol` is `Some(tol)`, modes of `S̃`
+/// and `A` with `|λ| ≤ tol` (such as the instanton phase zero mode) are
+/// excluded when certifying the projected NLO propagator error `‖S_proj⁻¹ − S̃_proj⁻¹‖₂`.
+#[allow(clippy::too_many_arguments)]
+pub fn eliminate_hill_samples(
+    w_samples: &[f64],
+    nq: usize,
+    d: usize,
+    beta: f64,
+    j_low: usize,
+    j_high: usize,
+    terms: usize,
+    zero_tol: Option<f64>,
+) -> Result<HillFeshbach, SiError> {
+    if j_high <= j_low {
+        return Err(SiError::value(
+            "Feshbach Hill elimination requires j_high > j_low",
+        ));
+    }
+    if let Some(tol) = zero_tol {
+        if !(tol.is_finite() && tol >= 0.0) {
+            return Err(SiError::value("zero_tol must be finite and non-negative"));
+        }
+    }
+    let (h, mean_evals) =
+        crate::hill::real_hill_matrix_in_mean_basis(w_samples, nq, d, beta, j_high)?;
+    let n = d * (2 * j_high + 1);
+    let r = d * (2 * j_low + 1);
+    let m = n - r;
+    let low: Vec<usize> = (0..r).collect();
+
+    // Build exact Matsubara diagonal symbol K_k = ν_k² + ω_a² on high modes.
+    let mut k_diag = Vec::with_capacity(m);
+    let mut all_shifted_pos = true;
+    for k in (j_low + 1)..=j_high {
+        let nu2 = (2.0 * std::f64::consts::PI * k as f64 / beta).powi(2);
+        for _sector in 0..2 {
+            for &w0 in &mean_evals {
+                if !(nu2 + w0).is_finite() || nu2 + w0 <= 0.0 {
+                    all_shifted_pos = false;
+                }
+            }
+        }
+    }
+    for k in (j_low + 1)..=j_high {
+        let nu2 = (2.0 * std::f64::consts::PI * k as f64 / beta).powi(2);
+        for _sector in 0..2 {
+            for &w0 in &mean_evals {
+                k_diag.push(if all_shifted_pos { nu2 + w0 } else { nu2 });
+            }
+        }
+    }
+
+    let feshbach = eliminate(&h, n, &low, &k_diag, terms)?;
+    let k_diag_min = k_diag.iter().copied().fold(f64::INFINITY, f64::min);
+    let high_resolvent_norm_bound = 1.0 / (k_diag_min * (1.0 - feshbach.eta));
+    let coupling_norm = if feshbach.resolvent_error > 0.0 {
+        (feshbach.schur_error / feshbach.resolvent_error).sqrt()
+    } else {
+        let c: Vec<f64> = (0..r * m).map(|x| h[(x / m) * n + r + x % m]).collect();
+        let cct = matmul(&c, &transpose(&c, r, m), r, m, r);
+        sym_norm2(&cct, r)?.sqrt()
+    };
+
+    // Compare bare retained block A against Schur-corrected block S̃.
+    let a: Vec<f64> = (0..r * r).map(|x| h[(x / r) * n + x % r]).collect();
+    let ev_a = linalg::eigvalsh(&a, r)?;
+    let ev_s = linalg::eigvalsh(&feshbach.schur, r)?;
+    let tol = zero_tol.unwrap_or(0.0);
+    let kept_s: Vec<f64> = ev_s.iter().copied().filter(|x| x.abs() > tol).collect();
+    let kept_a: Vec<f64> = ev_a.iter().copied().filter(|x| x.abs() > tol).collect();
+    let zero_modes_excluded = r.saturating_sub(kept_s.len());
+    let log_det_s_proj: f64 = kept_s.iter().map(|x| x.abs().ln()).sum();
+    let log_det_a_proj: f64 = kept_a.iter().map(|x| x.abs().ln()).sum();
+    let schur_coupling_log_det_shift = log_det_s_proj - log_det_a_proj;
+
+    let projected_gap = kept_s.iter().fold(f64::INFINITY, |g, x| g.min(x.abs()));
+    let projected_negative = kept_s.iter().filter(|x| **x < 0.0).count();
+    let (projected_inverse_error, projected_log_det_error) = if projected_gap.is_finite()
+        && projected_gap > feshbach.schur_error
+    {
+        (
+            Some(feshbach.schur_error / (projected_gap * (projected_gap - feshbach.schur_error))),
+            Some(
+                kept_s.len() as f64 * (projected_gap / (projected_gap - feshbach.schur_error)).ln(),
+            ),
+        )
+    } else {
+        (None, None)
+    };
+
+    Ok(HillFeshbach {
+        feshbach,
+        d,
+        j_low,
+        j_high,
+        n_low: r,
+        n_high: m,
+        k_diag_min,
+        coupling_norm,
+        high_resolvent_norm_bound,
+        schur_coupling_log_det_shift,
+        zero_modes_excluded,
+        projected_gap,
+        projected_negative,
+        projected_inverse_error,
+        projected_log_det_error,
+    })
+}
+
 fn transpose(a: &[f64], m: usize, n: usize) -> Vec<f64> {
     let mut out = vec![0.; m * n];
     for i in 0..m {
@@ -337,5 +496,75 @@ mod tests {
         let (h, _) = operator(&mut rng, 2, 4, 1.0);
         assert!(eliminate(&h, 6, &[0, 1], &[1e-3; 4], 2).is_err());
         assert!(eliminate(&h, 6, &[0, 1], &[-1.; 4], 2).is_err());
+    }
+
+    #[test]
+    fn hill_operator_feshbach_certifies_inertia_and_projected_inverse() {
+        // 2D coupled periodic Hill curvature W(tau) resembling an Eckart barrier
+        // coupled to a perpendicular oscillator along a bounce orbit.
+        let nq = 64usize;
+        let d = 2usize;
+        let beta = 9.0_f64;
+        let mut w_samples = vec![0.0; nq * d * d];
+        for t in 0..nq {
+            let theta = 2.0 * std::f64::consts::PI * (t as f64) / (nq as f64);
+            // Localized negative-curvature barrier well near theta = 0, pi
+            let sech2 = 1.0 / (1.8 * theta.sin()).cosh().powi(2);
+            let w00 = 0.35 - 1.6 * sech2 + 0.12 * (2.0 * theta).cos();
+            let w11 = 2.4 + 0.45 * (2.0 * theta).cos() + 0.15 * (4.0 * theta).cos();
+            let w01 = 0.35 * theta.cos() + 0.18 * (3.0 * theta).cos();
+            let base = t * d * d;
+            w_samples[base] = w00;
+            w_samples[base + 1] = w01;
+            w_samples[base + 2] = w01;
+            w_samples[base + 3] = w11;
+        }
+        let j_low = 4;
+        let j_high = 12;
+        let (h_full, _) =
+            crate::hill::real_hill_matrix_in_mean_basis(&w_samples, nq, d, beta, j_high).unwrap();
+        let n = d * (2 * j_high + 1);
+        let r = d * (2 * j_low + 1);
+        let (s_exact, _, ld_exact) = exact(&h_full, n, r);
+        let inv_exact = linalg::solve_columns(&s_exact, r, &linalg::eye(r), r).unwrap();
+
+        let mut prev_err = f64::INFINITY;
+        for p in [1, 2, 4, 8] {
+            let hf =
+                eliminate_hill_samples(&w_samples, nq, d, beta, j_low, j_high, p, None).unwrap();
+            assert!(hf.feshbach.eta < 1.0 && hf.feshbach.eta > 0.0);
+            let diff: Vec<f64> = s_exact
+                .iter()
+                .zip(&hf.feshbach.schur)
+                .map(|(x, y)| x - y)
+                .collect();
+            let err_s = sym_norm2(&diff, r).unwrap();
+            assert!(
+                err_s <= hf.feshbach.schur_error * (1.0 + 1e-10) + 1e-13,
+                "p={p}: err_s={err_s} > bound={}",
+                hf.feshbach.schur_error
+            );
+            assert!(
+                (hf.feshbach.log_det_high - ld_exact).abs()
+                    <= hf.feshbach.log_det_high_error + 1e-11
+            );
+            let inv_approx =
+                linalg::solve_columns(&hf.feshbach.schur, r, &linalg::eye(r), r).unwrap();
+            let inv_diff: Vec<f64> = inv_exact
+                .iter()
+                .zip(&inv_approx)
+                .map(|(x, y)| x - y)
+                .collect();
+            let err_inv = sym_norm2(&inv_diff, r).unwrap();
+            let inv_bound = hf.projected_inverse_error.unwrap();
+            assert!(
+                err_inv <= inv_bound * (1.0 + 1e-10) + 1e-13,
+                "p={p}: err_inv={err_inv} > bound={inv_bound}"
+            );
+            assert!(hf.feshbach.schur_error < prev_err);
+            prev_err = hf.feshbach.schur_error;
+            // High-low coupling shifts ln|det S| relative to bare retained block A.
+            assert!(hf.schur_coupling_log_det_shift.abs() > 1e-6);
+        }
     }
 }
