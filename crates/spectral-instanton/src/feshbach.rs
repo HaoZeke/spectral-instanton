@@ -318,7 +318,17 @@ mod tests {
         for w in b.windows(2) {
             assert!((w[1] / w[0] - eta).abs() < 1e-12);
         }
-        assert_eq!(eliminate(&h, 13, &low, &k, 4).unwrap().negative, 1);
+        // At four terms the bound is far below the gap, so the inertia of
+        // the exact Schur complement is certified.
+        let f = eliminate(&h, 13, &low, &k, 4).unwrap();
+        assert!(f.inverse_error.is_some());
+        let (s, _, _) = exact(&h, 13, 3);
+        let neg = linalg::eigvalsh(&s, 3)
+            .unwrap()
+            .iter()
+            .filter(|x| **x < 0.)
+            .count();
+        assert_eq!(f.negative, neg);
     }
 
     #[test]
