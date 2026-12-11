@@ -1210,58 +1210,58 @@ fn find_instanton_any_index<P: Pes>(
         x_ts, e_ts, rayleigh, mode, masses, motion, seed_beta, pes, counter, tol,
     )?;
     if seed_beta < beta {
-        let mid = HALVING * (seed_beta + beta);
-        // The rung at `mid` only seeds the predictor of the last rung; the
-        // last rung converges the orbit at `beta` to `tol` on its own.
+        // Every rung before the last only seeds the predictor of the next;
+        // the last rung converges the orbit at `beta` to `tol` on its own.
         let rung_tol = tol * intermediate_rung_factor();
-        let ContinuedCosines {
-            coeff,
-            k_count: k,
-            index,
-            tangent,
-            newton,
-        } = continue_in_beta(
-            orbit.coeff,
-            orbit.k_count,
-            orbit.index,
-            orbit.tangent,
-            ContinuationParams {
-                beta0: seed_beta,
-                beta1: mid,
-                masses,
-                motion,
-                pes,
-                counter,
-                e_ts,
-                tol: rung_tol,
-                require_index,
-            },
-        )?;
-        orbit.newton.extend(newton);
-        let ContinuedCosines {
-            coeff,
-            k_count: k,
-            index,
-            tangent,
-            newton,
-        } = continue_in_beta(
-            coeff,
-            k,
-            index,
-            tangent,
-            ContinuationParams {
-                beta0: mid,
-                beta1: beta,
-                masses,
-                motion,
-                pes,
-                counter,
-                e_ts,
-                tol,
-                require_index,
-            },
-        )?;
-        orbit.newton.extend(newton);
+        let rungs = intermediate_rung_count().max(1);
+        let sqrt_spacing = sqrt_rung_spacing();
+        let rung_beta = |j: usize| -> f64 {
+            if j == 0 {
+                return seed_beta;
+            }
+            if j == rungs {
+                return beta;
+            }
+            let f = j as f64 / rungs as f64;
+            if sqrt_spacing {
+                // The bounce amplitude grows as the root of beta - beta_c, so
+                // equal steps in that root are steps of equal orbit change.
+                let u0 = (seed_beta - beta_c).max(0.0).sqrt();
+                let u1 = (beta - beta_c).sqrt();
+                let u = u0 + f * (u1 - u0);
+                beta_c + u * u
+            } else {
+                seed_beta + f * (beta - seed_beta)
+            }
+        };
+        let mut coeff = std::mem::take(&mut orbit.coeff);
+        let mut k = orbit.k_count;
+        let mut index = orbit.index;
+        let mut tangent = std::mem::take(&mut orbit.tangent);
+        for j in 1..=rungs {
+            let continued = continue_in_beta(
+                coeff,
+                k,
+                index,
+                tangent,
+                ContinuationParams {
+                    beta0: rung_beta(j - 1),
+                    beta1: rung_beta(j),
+                    masses,
+                    motion,
+                    pes,
+                    counter,
+                    e_ts,
+                    tol: if j == rungs { tol } else { rung_tol },
+                    require_index,
+                },
+            )?;
+            orbit.newton.extend(continued.newton);
+            coeff = continued.coeff;
+            k = continued.k_count;
+            index = continued.index;
+            tangent = continued.tangent;
+        }
         orbit.coeff = coeff;
         orbit.k_count = k;
         orbit.index = index;
@@ -1670,6 +1670,26 @@ fn truncate_to_tail(inst: Instanton, masses: &[f64], beta: f64, eta: f64) -> Ins
         tangent,
         ..inst
     }
+}
+
+static RUNG_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
+static RUNG_SQRT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Rungs from the seed period to the target in a saddle-seeded continuation,
+/// and whether they are equal steps in `sqrt(beta - beta_c)` rather than in
+/// beta. Default two equal steps in beta.
+pub fn set_intermediate_rungs(count: usize, sqrt_spacing: bool) {
+    assert!(count >= 1, "at least one rung");
+    RUNG_COUNT.store(count, std::sync::atomic::Ordering::Relaxed);
+    RUNG_SQRT.store(sqrt_spacing, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn intermediate_rung_count() -> usize {
+    RUNG_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn sqrt_rung_spacing() -> bool {
+    RUNG_SQRT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static RUNG_FACTOR_BITS: std::sync::atomic::AtomicU64 =
