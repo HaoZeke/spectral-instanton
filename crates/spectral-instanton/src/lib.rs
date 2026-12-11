@@ -107,6 +107,7 @@ mod reaction_measure;
 mod green_transfer;
 pub mod tensor_prefix;
 pub mod log_jet;
+pub mod feshbach;
 pub mod symbol_tail;
 mod matched_molecule;
 mod matched_thermal;
