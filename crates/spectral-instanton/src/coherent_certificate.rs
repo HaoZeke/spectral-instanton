@@ -216,38 +216,52 @@ fn point(x: f64) -> Interval {
 /// `A + s I`, evaluated with directed-rounding intervals. The row-sum norm of
 /// the symmetric residual bounds its spectral norm.
 pub fn ldl_residual_bound(a: &EnvelopeMatrix, shift: f64, ldl: &EnvelopeLdl) -> f64 {
+    use rayon::prelude::*;
     let n = a.dim();
     let f = &ldl.factor;
-    let mut rows = vec![Interval::ZERO; n];
     let d: Vec<Interval> = (0..n).map(|i| point(ldl.pivot(i))).collect();
-    for i in 0..n {
-        let fi = f.first[i];
-        let ri = f.row(i);
-        for j in fi..=i {
-            let fj = f.first[j];
-            let rj = f.row(j);
-            let lo = fi.max(fj);
-            let mut m = Interval::ZERO;
-            for k in lo..j {
-                m += point(ri[k - fi]) * d[k] * point(rj[k - fj]);
-            }
-            // l_jj = 1, and l_ij multiplies d_j.
-            m += if i == j {
-                d[j]
-            } else {
-                point(ri[j - fi]) * d[j]
-            };
-            let mut aij = point(a.get(i, j));
-            if i == j {
-                aij += point(shift);
-            }
-            let r = mag(aij - m);
-            rows[i] += point(r);
-            if i != j {
-                rows[j] += point(r);
-            }
-        }
-    }
+    // Row i contributes |R_ij| to rows i and j (j < i); each worker keeps its
+    // own row sums and the partial sums are added with outward rounding.
+    let rows = (0..n)
+        .into_par_iter()
+        .fold(
+            || vec![Interval::ZERO; n],
+            |mut acc, i| {
+                let fi = f.first[i];
+                let ri = f.row(i);
+                // l_ik d_k enclosed once per row, shared by every column j.
+                let ld: Vec<Interval> = (fi..i).map(|k| point(ri[k - fi]) * d[k]).collect();
+                for j in fi..=i {
+                    let fj = f.first[j];
+                    let rj = f.row(j);
+                    let lo = fi.max(fj);
+                    let mut m = Interval::ZERO;
+                    for k in lo..j {
+                        m += ld[k - fi] * point(rj[k - fj]);
+                    }
+                    m += if i == j { d[j] } else { ld[j - fi] };
+                    let mut aij = point(a.get(i, j));
+                    if i == j {
+                        aij += point(shift);
+                    }
+                    let r = point(mag(aij - m));
+                    acc[i] += r;
+                    if i != j {
+                        acc[j] += r;
+                    }
+                }
+                acc
+            },
+        )
+        .reduce(
+            || vec![Interval::ZERO; n],
+            |mut x, y| {
+                for (a, b) in x.iter_mut().zip(y) {
+                    *a += b;
+                }
+                x
+            },
+        );
     rows.iter().map(|r| r.sup()).fold(0.0, f64::max)
 }
 
@@ -331,38 +345,48 @@ pub struct PanelCover {
 
 /// Cover `[lo, hi]` with dyadic panels on which `test(center, half_width)`
 /// returns `Some((min_pivot, growth))`. Failing panels are halved until the
-/// midpoint coincides with an endpoint or `max_tests` is spent.
+/// midpoint coincides with an endpoint or `max_tests` is spent. Each dyadic
+/// generation is tested in parallel; every interval is tested once, so the
+/// cover and the test count do not depend on the thread count.
 ///
 /// # Errors
 ///
 /// Any error of `test`.
-pub fn panel_cover<F>(lo: f64, hi: f64, max_tests: usize, mut test: F) -> Result<PanelCover, SiError>
+pub fn panel_cover<F>(lo: f64, hi: f64, max_tests: usize, test: F) -> Result<PanelCover, SiError>
 where
-    F: FnMut(f64, f64) -> Result<Option<(f64, f64)>, SiError>,
+    F: Fn(f64, f64) -> Result<Option<(f64, f64)>, SiError> + Sync,
 {
-    let mut stack = vec![(lo, hi)];
+    use rayon::prelude::*;
+    let mut frontier = vec![(lo, hi)];
     let mut panels = Vec::new();
     let mut failed = Vec::new();
     let mut tests = 0usize;
-    while let Some((a, b)) = stack.pop() {
-        let c = 0.5 * (a + b);
-        let half = 0.5 * (b - a);
-        tests += 1;
-        if let Some((min_pivot, growth)) = test(c, half)? {
-            panels.push(Panel {
-                lo: a,
-                hi: b,
-                min_pivot,
-                growth,
-            });
-            continue;
+    while !frontier.is_empty() {
+        let results: Vec<_> = frontier
+            .par_iter()
+            .map(|&(a, b)| test(0.5 * (a + b), 0.5 * (b - a)).map(|r| (a, b, r)))
+            .collect::<Result<_, _>>()?;
+        tests += results.len();
+        let mut next = Vec::new();
+        for (a, b, r) in results {
+            if let Some((min_pivot, growth)) = r {
+                panels.push(Panel {
+                    lo: a,
+                    hi: b,
+                    min_pivot,
+                    growth,
+                });
+                continue;
+            }
+            let c = 0.5 * (a + b);
+            if c <= a || c >= b || tests >= max_tests {
+                failed.push((a, b));
+                continue;
+            }
+            next.push((a, c));
+            next.push((c, b));
         }
-        if c <= a || c >= b || tests >= max_tests {
-            failed.push((a, b));
-            continue;
-        }
-        stack.push((c, b));
-        stack.push((a, c));
+        frontier = next;
     }
     panels.sort_by(|x, y| x.lo.total_cmp(&y.lo));
     Ok(PanelCover {

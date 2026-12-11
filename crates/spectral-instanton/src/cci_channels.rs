@@ -1258,7 +1258,11 @@ impl Hybrid {
             SparseColMat::<usize, f64>::try_new_from_triplets(self.q, self.q, &trip)
                 .map_err(|e| SiError::runtime(format!("D assembly: {e:?}")))?
         };
-        let d_lu = d_mat.sp_lu().map_err(|e| SiError::runtime(format!("D LU: {e:?}")))?;
+        // D − E ⪰ A(E) − E ≻ γ I on a certified energy, so the exact
+        // preconditioner is a sparse Cholesky factor; failure is a refusal.
+        let d_lu = d_mat
+            .sp_cholesky(Side::Lower)
+            .map_err(|e| SiError::runtime(format!("D − E is not positive definite: {e:?}")))?;
         let q = self.q;
         let unpack = |x: ArrayView1<f64>| Mat::<c64>::from_fn(q, rank, |i, j| c64::new(x[2 * q * j + i], x[2 * q * j + q + i]));
         let pack = |m: &Mat<c64>| {
