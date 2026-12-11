@@ -7,10 +7,20 @@
 
 use serde_json::{json, Value};
 use spectral_instanton::certified_orbit::{certify_radii_polynomial, dwr_output_correction};
+use spectral_instanton::channel_operator::{
+    uniform_isotope_scale_collinear, verify_channel_operator_schur,
+};
 use spectral_instanton::dissipative_hill::{
     continuum_dissipative_fredholm_det, OhmicRationalApproximant,
 };
 use spectral_instanton::feshbach::{eliminate_hill_samples, signed_factor_coupling};
+use spectral_instanton::goal_acquisition::{
+    select_goal_directed_observation, signed_logdet_remainder_certificate,
+    transverse_curvature_identifiability_witness,
+};
+use spectral_instanton::isotope_transport::{
+    high_dim_fourier_transport_benchmark, three_coord_fourier_benchmark,
+};
 use spectral_instanton::kubo_mori::{compress_positive_spectrum, pauli_composition_benchmark};
 use spectral_instanton::log_jet::{
     chaos_norm_sq, eliminate_chain_scalar_terminal, eliminate_chain_sequential,
@@ -755,9 +765,94 @@ fn run_variational_schur_and_dissipative_record() -> Value {
     })
 }
 
+fn run_isotope_channel_goal_record() -> Value {
+    // 1. Positive spectral isotope transport (3-coord quadrature + 16D harmonic-whitened ray).
+    let iso3 = three_coord_fourier_benchmark().expect("3-coord isotope");
+    let iso16 = high_dim_fourier_transport_benchmark(8, 4000, 17).expect("16D isotope");
+
+    // 2. Positive coherent channel operator + PSD compression + uniform isotope scaling.
+    let chan = verify_channel_operator_schur(15, 5, 1.85, 2).expect("channel operator");
+    let s_h = 23.04663255516;
+    let k0_h = 0.00794508;
+    let g1_h = (0.01219945_f64 / k0_h).ln();
+    let (_, k0_d, _, k1c_d) =
+        uniform_isotope_scale_collinear(1.998467, s_h, k0_h, g1_h).expect("D scale");
+    let (_, k0_t, _, k1c_t) =
+        uniform_isotope_scale_collinear(2.993718, s_h, k0_h, g1_h).expect("T scale");
+
+    // 3. Observable-directed GP acquisition, signed logdet remainder, & transverse identifiability.
+    let h_signed = vec![
+        -1.4, 0.2, -0.1, 0.05, //
+        0.2, 2.3, 0.3, -0.2, //
+        -0.1, 0.3, 3.1, 0.15, //
+        0.05, -0.2, 0.15, 4.0, //
+    ];
+    let delta = vec![
+        0.12, -0.05, 0.03, -0.02, //
+        -0.05, 0.18, -0.04, 0.06, //
+        0.03, -0.04, -0.15, 0.05, //
+        -0.02, 0.06, 0.05, 0.20, //
+    ];
+    let rem = signed_logdet_remainder_certificate(&h_signed, &delta, 4).expect("signed rem");
+    let goal_a = vec![0.2, 0.1, 0.0, 1.0, 0.1, 0.0];
+    let obs = vec![
+        vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+    ];
+    let cands = vec![
+        vec![0.0, 0.0, 0.0, 0.0, 0.0, 2.0],
+        vec![0.0, 0.0, 0.0, 1.0, 0.1, 0.0],
+    ];
+    let acq = select_goal_directed_observation(&goal_a, &obs, &cands, 1e-12, 1e-12).expect("acq");
+    let f_rows = vec![vec![0.0, 0.8, -0.4, 0.2], vec![0.0, 0.1, 0.6, 0.7]];
+    let wit = transverse_curvature_identifiability_witness(&h_signed, 4, &f_rows).expect("wit");
+
+    json!({
+        "isotope_transport": {
+            "z_ratio_3d": iso3.z_ratio,
+            "cv2_direct_3d": iso3.cv2_direct,
+            "cv2_ray_3d": iso3.cv2_equal_action_ray,
+            "cv2_rb_3d": iso3.cv2_rao_blackwell,
+            "ray_gain_3d": iso3.ray_variance_reduction,
+            "rb_gain_3d": iso3.rb_variance_reduction,
+            "dim_hd": iso16.dim,
+            "cv2_direct_hd": iso16.cv2_direct,
+            "cv2_ray_hd": iso16.cv2_unwhitened_ray,
+            "cv2_whitened_hd": iso16.cv2_whitened_ray,
+            "whitened_vs_direct_gain_hd": iso16.cv2_direct / iso16.cv2_whitened_ray,
+        },
+        "channel_operator": {
+            "full_dim": chan.full_dim,
+            "center_dim": chan.center_dim,
+            "p_schur": chan.p_schur_center,
+            "schur_vs_full_rel_diff": chan.schur_vs_full_rel_diff,
+            "retained_rank": chan.retained_rank,
+            "actual_tail_error": chan.actual_tail_error,
+            "certified_tail_bound": chan.certified_tail_bound,
+            "max_singular_value": chan.max_singular_value,
+            "uniform_scale_d_k0": k0_d,
+            "uniform_scale_d_k1c": k1c_d,
+            "uniform_scale_t_k0": k0_t,
+            "uniform_scale_t_k1c": k1c_t,
+        },
+        "goal_acquisition": {
+            "signed_rem_r": rem.spectral_radius_r,
+            "signed_rem_actual": rem.actual_remainder,
+            "signed_rem_bound": rem.certified_remainder_bound,
+            "initial_goal_var": acq.initial_goal_var,
+            "goal_var_after_best": acq.best_goal_var_after,
+            "goal_var_after_marginal": acq.marginal_goal_var_after,
+            "identifiability_delta_l": wit.lemma_delta_l,
+            "identifiability_abs_diff": wit.abs_diff,
+            "identifiability_neg_modes": wit.negative_modes_after,
+        }
+    })
+}
+
 fn main() {
     let record = json!({
-        "schema": "spectral-instanton.disciplinary-transfers.v3",
+        "schema": "spectral-instanton.disciplinary-transfers.v4",
         "feshbach_schur": run_feshbach_record(),
         "wiener_chaos_elimination": run_wiener_chaos_record(),
         "soft_mode_crossover": run_soft_mode_record(),
@@ -768,6 +863,7 @@ fn main() {
         "ohtst_response": run_ohtst_response_record(),
         "kubo_mori_composition": run_kubo_mori_and_compression_record(),
         "hpc_dissipative_enclosures": run_variational_schur_and_dissipative_record(),
+        "isotope_channel_goal": run_isotope_channel_goal_record(),
     });
     println!(
         "{}",
