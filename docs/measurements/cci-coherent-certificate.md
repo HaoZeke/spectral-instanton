@@ -1,7 +1,10 @@
 # CCI H3 response-enriched channels and the global coherent enclosure
 
-**Verdict: reproduced in Rust, every archived number matched; faster at every
-stage.** Two private research archives of 11 December 2026 are now modules of
+**Verdict: reproduced in Rust, every archived number matched, and every
+stage faster than the archived Python.** The certificate itself still costs
+more than one full-grid solve at this size (see Limits).
+
+Two private research archives of 11 December 2026 are now modules of
 this crate: `cci-response-enriched-channel-evidence.zip` and
 `cci-global-coherent-certificate.zip`. Their checksums are in
 [`archive/SHA256SUMS`](cci-coherent-certificate/archive/SHA256SUMS). The
@@ -40,13 +43,32 @@ The Rust port changes no statement.
 The CCI H3 surface is the Minnesota POTLIB deposit `src/H3/cci.f`, SHA-256
 `63c7b99f…122ba`. potlibc vendors the file with that same SHA-256 as surface
 id `cci`. The potlibc build behind these runs checked that hash with `sha256sum -c`.
-The driver calls potlibc's C ABI in bohr and hartree (`--potlibc`). It also
-accepts rgpot's potlibc engine (`--engine`), which wraps the same plugin and
-converts through Å and eV. That engine sits on the rgpot branch
-`feat/units-constants-r5`, not on rgpot `main`, so these runs use potlibc
-directly. Every other dependency comes from the scimap set already pinned by
-this crate: `rgmin` FGMRES, `maryada` intervals, and the faer line that
-`rgsaddle` builds on.
+The driver reaches the surface two ways, and both are recorded:
+
+- `--engine`: rgpot's potlibc engine, the rgpot route. It wraps the same
+  plugin and converts through Å and eV. The engine is
+  `engines/potlibc_engine.c` from rgpot branch `feat/units-constants-r5` at
+  `2afb093e`. It is not yet on rgpot `main`. Records:
+  [`rust-rgpot/`](cci-coherent-certificate/rust-rgpot/).
+- `--potlibc`: potlibc's C ABI directly, in bohr and hartree. Records:
+  [`rust/`](cci-coherent-certificate/rust/).
+
+| | rgpot engine | potlibc direct |
+|---|---:|---:|
+| full grid, 1 thread | 9.30 s | 9.65 s |
+| max relative rate error vs archive | 1.77e-10 | 1.34e-10 |
+| hybrid certificate wall, 4 threads | 19.3 s | 19.4 s |
+| enclosed transmissions | 481/481 | 481/481 |
+| thermal reference rates inside intervals | 6/6 | 6/6 |
+
+The two routes' certified rate centers differ by `5.8e-11` relative, the
+round trip through Å and eV. Every other dependency comes from the scimap
+set already pinned by this crate: `rgmin` FGMRES, `maryada` intervals, and
+the faer line that `rgsaddle` builds on. `gauss-jacobi-quad` is not used.
+The certified quantity is the archive's Simpson rule on its fixed 481-point
+energy grid, and Gauss–Jacobi nodes would change that discrete reference.
+The archived Python scripts stay as provenance only; nothing in the crate
+calls them.
 
 ## Reproduce
 
@@ -209,3 +231,8 @@ These are carried from the archive and still hold:
   certificate. It produces a tight observable-directed interval with 1 to 3
   residual columns, independent of the 112 ports. It is no shortcut to the
   answer at 11,692 points.
+- No external code was run on this problem. The archive names WISE
+  (Jozwiak, Rahman and Tscherbul, 2026) and Prins–Tscherbul basis truncation
+  as the nearest comparison classes. Neither treats a reactive thermal trace,
+  and neither has a same-problem timing here. The speed claims on this page
+  compare against the archived Python only.
