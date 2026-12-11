@@ -42,6 +42,8 @@
 //! - N. J. Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed.,
 //!   SIAM (2002), ch. 3 for the `γ_n` dot-product bound.
 
+use std::collections::BTreeMap;
+
 use faer::linalg::solvers::SolveCore;
 use faer::{c64, Conj, Mat};
 use maryada::{Interval, IntervalOps};
@@ -694,6 +696,105 @@ impl ThermalModel {
     }
 }
 
+/// Composite Clenshaw–Curtis rule on `[lo, hi]`: `panels` equal panels of
+/// degree `degree`, nodes shared between neighbours merged. The weights are
+/// read from gauss-jacobi-quad's [`gauss_jacobi_quad::clenshaw_curtis_panel`]
+/// by sampling unit vectors, so the rule is exactly the one that integrates
+/// the samples. Returns ascending nodes and their weights.
+///
+/// # Errors
+///
+/// An empty or reversed interval, zero panels, a degree below 2, or a
+/// non-positive weight (the enclosures need positive weights).
+pub fn clenshaw_curtis_rule(lo: f64, hi: f64, panels: usize, degree: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    if !(hi > lo) || panels == 0 || degree < 2 {
+        return Err(SiError::value("clenshaw_curtis_rule needs lo < hi, panels > 0, degree >= 2"));
+    }
+    let mut rule: BTreeMap<u64, (f64, f64)> = BTreeMap::new();
+    for q in 0..panels {
+        let a = lo + (hi - lo) * q as f64 / panels as f64;
+        let b = lo + (hi - lo) * (q + 1) as f64 / panels as f64;
+        for unit in 0..=degree {
+            let mut calls = 0usize;
+            let mut node = 0.0;
+            let panel = gauss_jacobi_quad::clenshaw_curtis_panel(a, b, degree, |e| {
+                let v = if calls == unit {
+                    node = e;
+                    1.0
+                } else {
+                    0.0
+                };
+                calls += 1;
+                Ok::<_, SiError>((v, 0.0))
+            })?;
+            let slot = rule.entry(node.to_bits()).or_insert((node, 0.0));
+            slot.1 += panel.value;
+        }
+    }
+    let mut out: Vec<(f64, f64)> = rule.into_values().collect();
+    out.sort_by(|x, y| x.0.total_cmp(&y.0));
+    if out.iter().any(|&(_, w)| !(w > 0.0)) {
+        return Err(SiError::value("clenshaw_curtis_rule produced a non-positive weight"));
+    }
+    Ok(out.into_iter().unzip())
+}
+
+/// Rate interval from pointwise transmission intervals `[lower_i, upper_i]`
+/// on the nodes of a positive rule: `k ∈ c Σ w_i e^{−β(E_i − E₀)} [lower_i, upper_i]`.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct RuleRate {
+    /// Temperature in kelvin.
+    pub temperature: f64,
+    /// Rate from the point values `original`.
+    pub original: f64,
+    /// Lower end.
+    pub lower: f64,
+    /// Upper end.
+    pub upper: f64,
+    /// `(upper − lower) / (2 lower)`.
+    pub relative_radius: f64,
+    /// Bound on `|original − k| / k` for any `k` in the interval.
+    pub bound_on_original: f64,
+}
+
+/// [`RuleRate`] at each temperature for nodes `energies` with positive
+/// weights `weights`; `model` supplies `β`, the prefactor and `E₀`.
+///
+/// # Errors
+///
+/// Length mismatch.
+pub fn rule_rates(
+    model: &ThermalModel,
+    temperatures: &[f64],
+    energies: &[f64],
+    weights: &[f64],
+    original: &[f64],
+    lower: &[f64],
+    upper: &[f64],
+) -> Result<Vec<RuleRate>, SiError> {
+    let n = energies.len();
+    if weights.len() != n || original.len() != n || lower.len() != n || upper.len() != n {
+        return Err(SiError::value("rule_rates lengths"));
+    }
+    let e0 = model.energies[0];
+    Ok(temperatures
+        .iter()
+        .map(|&t| {
+            let (beta, fac) = model.boltzmann(t);
+            let dot = |v: &[f64]| fac * (0..n).map(|i| weights[i] * (-beta * (energies[i] - e0)).exp() * v[i]).sum::<f64>();
+            let (o, lo, hi) = (dot(original), dot(lower).max(0.0), dot(upper));
+            RuleRate {
+                temperature: t,
+                original: o,
+                lower: lo,
+                upper: hi,
+                relative_radius: (hi - lo) / (2.0 * lo),
+                bound_on_original: (o - lo).abs().max((o - hi).abs()) / lo,
+            }
+        })
+        .collect())
+}
+
 /// Carry pointwise transmission intervals `p ± radius` through positive
 /// Simpson weights into thermal rate intervals.
 ///
@@ -885,5 +986,17 @@ mod tests {
         let x = |i: usize| 2.0 * i as f64 / 8.0;
         let s: f64 = (0..9).map(|i| w[i] * x(i).powi(3)).sum();
         assert!((s - 4.0).abs() < 1e-14);
+    }
+
+    #[test]
+    fn clenshaw_curtis_rule_is_positive_and_integrates_smooth_functions() {
+        let (x, w) = clenshaw_curtis_rule(0.5, 2.0, 3, 16).unwrap();
+        assert_eq!(x.len(), 3 * 16 + 1);
+        assert!(w.iter().all(|&v| v > 0.0));
+        let len: f64 = w.iter().sum();
+        assert!((len - 1.5).abs() < 1e-14, "{len}");
+        let got: f64 = x.iter().zip(&w).map(|(a, b)| b * (-3.0 * a).exp()).sum();
+        let exact = ((-1.5f64).exp() - (-6.0f64).exp()) / 3.0;
+        assert!((got / exact - 1.0).abs() < 1e-13, "{got} {exact}");
     }
 }

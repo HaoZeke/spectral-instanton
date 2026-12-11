@@ -500,6 +500,16 @@ impl FullSparse {
         self.base.nrows()
     }
 
+    /// `H − iW` at `E = 0`, with an explicit diagonal.
+    pub fn matrix(&self) -> &SparseColMat<usize, c64> {
+        &self.base
+    }
+
+    /// Grid index and CAP height of the left and right absorbing points.
+    pub fn absorbers(&self) -> (&[(usize, f64)], &[(usize, f64)]) {
+        (&self.left, &self.right)
+    }
+
     /// Absorbing points on each side.
     pub fn ports(&self) -> (usize, usize) {
         (self.left.len(), self.right.len())
