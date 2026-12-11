@@ -65,6 +65,18 @@ enum Cmd {
     Full,
     /// Whole-grid sparse direct CAP flux baseline, `4 Tr[W_L G W_R G*]`.
     Direct,
+    /// Energy-quadrature error of the Simpson rates: Clenshaw-Curtis panels
+    /// of the full-grid transmission at two degrees.
+    Quadrature {
+        /// Panels over the energy interval.
+        #[arg(long, default_value_t = 30)]
+        panels: usize,
+        /// Lower and higher Clenshaw-Curtis degree per panel.
+        #[arg(long, default_value_t = 16)]
+        low: usize,
+        #[arg(long, default_value_t = 32)]
+        high: usize,
+    },
     /// Reduced transmissions and rates for `m:k` pairs.
     Enriched { pairs: Vec<String> },
     /// Weighted inertia at 17 energies with bisected gamma.
@@ -188,6 +200,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &json!({"dof": direct.dim(), "left_ports": left, "right_ports": right,
                     "setup": setup, "seconds": sec, "threads": rayon::current_num_threads(), "rates": r,
                     "max_relative_p_vs_archive": max_p, "max_relative_rate_vs_archive": max_rate, "p": p}),
+            )?;
+        }
+        Cmd::Quadrature { panels, low, high } => {
+            let full = full_slab(&domain);
+            let model = thermal(&reference);
+            let (lo, hi) = (es[0], es[es.len() - 1]);
+            let edges: Vec<f64> = (0..=panels).map(|i| lo + (hi - lo) * i as f64 / panels as f64).collect();
+            let node = |a: f64, b: f64, d: usize, i: usize| {
+                0.5 * (a + b) + 0.5 * (b - a) * (std::f64::consts::PI * i as f64 / d as f64).cos()
+            };
+            let mut energies = Vec::new();
+            for w in edges.windows(2) {
+                for d in [low, high] {
+                    energies.extend((0..=d).map(|i| node(w[0], w[1], d, i)));
+                }
+            }
+            energies.sort_by(f64::total_cmp);
+            energies.dedup();
+            let s = Instant::now();
+            let p: Vec<f64> = energies.par_iter().map(|&e| full.eval(e)).collect();
+            let sec = s.elapsed().as_secs_f64();
+            let lookup: std::collections::HashMap<u64, f64> =
+                energies.iter().zip(&p).map(|(e, v)| (e.to_bits(), *v)).collect();
+            let simpson = rates(&reference, &reference.p)?;
+            let mut rows = Vec::new();
+            for (ti, &t) in TEMPERATURES.iter().enumerate() {
+                let (beta, fac) = model.boltzmann(t);
+                let mut total = [0.0f64; 2];
+                let mut rounding = [0.0f64; 2];
+                for w in edges.windows(2) {
+                    for (slot, d) in [low, high].into_iter().enumerate() {
+                        let panel = gauss_jacobi_quad::clenshaw_curtis_panel(w[0], w[1], d, |e| {
+                            let pe = lookup.get(&e.to_bits()).copied().ok_or("node outside the sampled set")?;
+                            Ok::<_, &str>((pe * (-beta * (e - lo)).exp() * fac, 0.0))
+                        })
+                        .map_err(|e| format!("Clenshaw-Curtis panel: {e:?}"))?;
+                        total[slot] += panel.value;
+                        rounding[slot] += panel.rounding;
+                    }
+                }
+                let row = json!({"temperature": t, "simpson_481": simpson[ti],
+                    "cc_low": total[0], "cc_high": total[1],
+                    "cc_low_vs_high": (total[0] / total[1] - 1.0).abs(),
+                    "simpson_vs_cc_high": (simpson[ti] / total[1] - 1.0).abs(),
+                    "archive_rate": ref_rates[ti]});
+                eprintln!("{row}");
+                rows.push(row);
+            }
+            write(
+                &cli.out,
+                "quadrature.json",
+                &json!({"panels": panels, "low": low, "high": high, "energies": energies.len(),
+                    "seconds": sec, "threads": rayon::current_num_threads(), "rows": rows}),
             )?;
         }
         Cmd::Enriched { pairs } => {

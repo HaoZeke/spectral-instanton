@@ -665,6 +665,16 @@ pub const KB_HARTREE: f64 = 3.166811563e-6;
 pub const RATE_UNIT: f64 = 5.29177210903e-9 / 2.4188843265864e-17;
 
 impl ThermalModel {
+    /// `β` and the prefactor `c` of the rate `k(T) = c ∫ P(E) e^{−β(E − E₀)} dE`
+    /// over the energy grid, in the units of [`RATE_UNIT`].
+    pub fn boltzmann(&self, temperature: f64) -> (f64, f64) {
+        let beta = 1.0 / (KB_HARTREE * temperature);
+        let z = ((2.0 * self.mass / 3.0) / (2.0 * std::f64::consts::PI * beta)).sqrt()
+            * self.levels.iter().map(|&v| (-beta * v).exp()).sum::<f64>();
+        let fac = (-beta * self.energies[0]).exp() / (2.0 * std::f64::consts::PI * z) * RATE_UNIT;
+        (beta, fac)
+    }
+
     /// Row-major `(temperature, energy)` matrix `M` with `k(T) = Σ_E M_TE P(E)`.
     ///
     /// # Errors
@@ -677,10 +687,7 @@ impl ThermalModel {
         Ok(temperatures
             .iter()
             .map(|&t| {
-                let beta = 1.0 / (KB_HARTREE * t);
-                let z = ((2.0 * self.mass / 3.0) / (2.0 * std::f64::consts::PI * beta)).sqrt()
-                    * self.levels.iter().map(|&v| (-beta * v).exp()).sum::<f64>();
-                let fac = (-beta * e[0]).exp() / (2.0 * std::f64::consts::PI * z) * RATE_UNIT;
+                let (beta, fac) = self.boltzmann(t);
                 (0..n).map(|i| w[i] * (-beta * (e[i] - e[0])).exp() * fac).collect()
             })
             .collect())
