@@ -956,6 +956,37 @@ mod tests {
     }
 
     #[test]
+    fn the_period_is_eliminated_last_on_its_inverse_laplace_direction() {
+        // Joint (q, τ) jet of a fixed-energy integral: q positive, the
+        // on-shell curvature F'' = c − bᵀH⁻¹b negative. Integrating q first
+        // and then τ along its formal direction equals the joint formal
+        // Gaussian, which is what a fixed-energy first correction needs.
+        let mut rng = Lcg(41);
+        let n = 3;
+        let jet = random_jet(&mut rng, n);
+        let mut h = random_precision(&mut rng, n);
+        let (b0, b1) = (0.4, -0.3);
+        h[2] = b0;
+        h[6] = b0;
+        h[5] = b1;
+        h[7] = b1;
+        h[8] = -1.1;
+        let spatial = jet.eliminate(&h, &[2]).unwrap();
+        assert_eq!(spatial.negative, 0);
+        let f2 = spatial.schur[0];
+        let hq = [h[0], h[1], h[3], h[4]];
+        let x = linalg::solve(&hq, 2, &[b0, b1]).unwrap();
+        assert!((f2 - (h[8] - b0 * x[0] - b1 * x[1])).abs() < 1e-14);
+        assert!(f2 < 0.);
+        let temporal = spatial.jet.eliminate(&spatial.schur, &[]).unwrap();
+        assert_eq!(temporal.negative, 1);
+        let joint = jet.eliminate(&h, &[]).unwrap();
+        let (a, b) = (temporal.jet.q[0][0], joint.jet.q[0][0]);
+        assert!((a - b).abs() <= 1e-11 * b.abs().max(1.), "{a} {b}");
+        assert_eq!(joint.negative, 1);
+    }
+
+    #[test]
     fn signed_block_is_counted_and_formal() {
         let mut rng = Lcg(11);
         let jet = random_jet(&mut rng, 2);
