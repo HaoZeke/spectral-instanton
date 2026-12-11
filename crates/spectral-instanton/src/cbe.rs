@@ -3027,6 +3027,12 @@ mod tests {
             set_uniform_two_grid(two_grid);
             set_hill_interpolation(interp);
             for &(t, reference) in &cases {
+                if std::env::var("SI_PROFILE_BRACKET").is_ok() {
+                    // The bracket the secant unit test once left behind for
+                    // its cubic (a - 14/5)^3 on [1, 3].
+                    let slope = |a: f64| (a - 2.8_f64).powi(3);
+                    crate::orbit::set_amplitude_bracket(Some((1.0, slope(1.0), 3.0, slope(3.0))));
+                }
                 let start = std::time::Instant::now();
                 let got = cbe_ln_kappa(&mut pes, &saddle, energy, t * kb_ratio);
                 let wall = start.elapsed().as_secs_f64();
