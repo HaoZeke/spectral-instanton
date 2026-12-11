@@ -121,6 +121,7 @@ pub mod transmission_enclosure;
 pub mod isotope_transport;
 pub mod channel_operator;
 pub mod cci_channels;
+pub mod cci_optical_bounds;
 pub mod coherent_certificate;
 pub mod goal_acquisition;
 mod matched_molecule;
