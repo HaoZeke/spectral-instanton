@@ -1,14 +1,14 @@
 {
-  "title": "spectral-instanton: dealiased cosine instantons with a Hill determinant",
+  "title": "spectral-instanton: dealiased and chirped cosine instantons with a Hill determinant",
   "description": "Rust software that computes instanton tunnelling factors for chemical reaction rates. The instanton orbit is a dealiased cosine series in imaginary time, solved with Newton's method; the fluctuations around it are scored with a Hill determinant. Every reported ln kappa carries a stopping bar.",
   "upload_type": "software",
-  "version": "0.2.0",
+  "version": "0.12.0",
   "license": "MIT",
   "keywords": ["instanton", "tunnelling", "reaction rates", "ring-polymer"],
   "creators": [
     {
       "name": "Goswami, Rohit",
-      "affiliation": "TurtleTech ehf",
+      "affiliation": "TurtleTech ehf., Reykjavik, Iceland",
       "orcid": "0000-0002-2393-8056"
     }
   ],

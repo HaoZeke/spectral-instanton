@@ -48,7 +48,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
   "pes": "eckart",
   "provenance": {
     "blas": "OpenBLAS",
-    "crate_version": "0.2.0",
+    "crate_version": "0.12.0",
     "git_sha": "<commit>",
     "thread_policy": "serial"
   },

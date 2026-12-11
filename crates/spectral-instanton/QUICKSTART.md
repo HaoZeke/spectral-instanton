@@ -67,7 +67,7 @@ standard error. The first command prints this report on standard output
   "pes": "eckart",
   "provenance": {
     "blas": "OpenBLAS",
-    "crate_version": "0.2.0",
+    "crate_version": "0.12.0",
     "git_sha": "<commit>",
     "thread_policy": "serial"
   },

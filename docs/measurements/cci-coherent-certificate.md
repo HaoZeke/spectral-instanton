@@ -26,18 +26,18 @@ originals. The Rust records are in
   positive optical QR wing recursion `Y_k = R([√(2W_k) Z_k; Y_{k−1} Z_k])`.
   The complex-symmetric Galerkin identity `Σ − Σ_r = Rᵀ D⁻¹ R` and the Simpson
   thermal intervals complete it.
-- `cci_channels`: the fourth-order finite-difference slab with a complex
+- `cap_slab_channels` (formerly `cci_channels`): the fourth-order finite-difference slab with a complex
   absorbing potential (CAP), built from any potential energy surface closure. On it run the full and reduced block-tridiagonal Caroli
   trace, the response-enriched slice basis, and the weighted Haynsworth
   inertia model with the block-diagonal transverse metric of the omitted space.
   The hybrid certificate keeps whole interface slices, eliminates exact
   optical wings, factors with faer sparse LU and Cholesky (symbolic analysis
   reused across energies) and solves with rgmin FGMRES.
-- `cci_potlibc::CollinearCci`: the collinear surface in skewed coordinates as
-  a crate `Pes`, with analytic gradients and exact Hessians from potlibc's
-  forces and Hessian-vector products through the linear map `∂X/∂(x, y)`.
-  The crate's `find_instanton` runs on it unchanged.
-- `si-cci-certificate`: the evidence driver.
+- `si-cci-certificate`: the evidence driver. It keeps the CCI H₃ surface
+  bindings private to the binary — `RgpotPotlib` (using
+  `rgpot_core::engine::PotlibcConfig` against rgpot's potlibc engine), direct
+  `Potlibc`, and `CollinearCci` (a `Pes` adapter exposing analytic gradients
+  and exact Hessians through `∂X/∂(x, y)` so `find_instanton` runs unchanged).
 
 ### Archived scripts and their Rust counterparts
 
@@ -46,7 +46,7 @@ from the Rust run:
 
 | archived script | Rust | subcommand or test |
 |---|---|---|
-| `common/potential.py`, `common/setup.sh` | `cci_potlibc::{Potlibc, RgpotPotlib}` (potlibc vendors `cci.f`) | `--potlibc`, `--engine` |
+| `common/potential.py`, `common/setup.sh` | `si-cci-certificate` (`RgpotPotlib` via `rgpot_core::engine::PotlibcConfig`, `Potlibc`; potlibc vendors `cci.f`) | `--engine`, `--potlibc` |
 | `common/cap4.py`, `common/cap_scattering.py` (slab, Caroli trace) | `SlabDomain`, `full_slab`, `BlockTri` | `full` |
 | `cap_scattering.py::diatom` | `diatom_levels`, `tridiagonal_lowest` | `levels` |
 | `common/enriched_channels.py`, `response-enriched/channel_projection.py` | `ChannelBasis`, `reduced` | `enriched` |
