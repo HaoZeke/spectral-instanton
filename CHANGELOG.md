@@ -4,6 +4,18 @@ The notes are built from `newsfragments/` with towncrier.
 
 <!-- towncrier release notes start -->
 
+## spectral-instanton 0.7.0 (2026-12-10)
+
+### Features
+
+- `GreenTransfer::new_constrained_hill` factors a cyclic Hessian bordered by collective gauge columns with a signed Schur complement, returning the projected log determinant and inertia from the same elimination. `contract_factored_sites_tt` and `contract_radial_pairs_tt` contract the cubic sunset through a tensor-train prefix with a truncation bound, and `FactoredSite::from_hessian_jets` builds the cubic carrier from d directional Hessian derivatives per site.
+- `InvertedBarrier::from_orbit_moments` inverts an orbit family that also carries the first time moment of a signed coordinate. Each branch is placed at the midpoint plus or minus half the width, both Abel inverses of the family, so no square root and no symmetry threshold decide the side of each slope. A family whose moments do not give two monotone branches is refused, and the curvature integral is reported as an independent residual.
+- `feshbach::eliminate` removes the high modes of a symmetric operator by a truncated Neumann resolvent about a positive diagonal reference and returns deterministic bounds on the resolvent, the retained Schur complement, its inertia, its inverse and both log-determinants. The bounds include the coupling between high and retained modes.
+- `log_jet::LogJet` carries the cubic and quartic log polynomials of a Gaussian fluctuation integral and integrates out any block of variables exactly: the odd part becomes its conditional mean and the even part gains half the conditional variance, which stays quartic. Eliminating blocks in sequence gives the same NLO coefficient as eliminating them together, and the determinants compose.
+- `si-cbe-ring` computes the H + CH4 bead reference ladder with Hessians from the forward-mode jet of the analytic gradient, and brackets the limit with the even-power tail.
+- `soft_mode` gives the effective quartic of a soft direction after its hard modes relax, `Q − 3 cᵀH⁻¹c`, and the exact log of the plane integral of `a r²/2 + b r⁴/4`, finite through `a = 0` and on the unstable side, with a log-safe `erfcx` for every finite argument.
+
+
 ## spectral-instanton 0.6.1 (2026-12-10)
 
 ### Features

@@ -7,7 +7,6 @@ description = "Finite-bead ring-polymer instanton rate for a caller-supplied pot
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/lode-org/spectral-instanton"
-homepage = "https://github.com/lode-org/spectral-instanton"
 keywords = ["instanton", "ring-polymer", "tunnelling", "rate-theory", "chemistry"]
 categories = ["science", "mathematics"]
 rust-version = "1.89"

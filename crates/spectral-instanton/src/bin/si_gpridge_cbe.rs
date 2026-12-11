@@ -10,7 +10,7 @@
 //! record 9.712425801958842 at 300 K.
 //!
 //! ```
-//! si-gpridge-cbe --capi /path/libgpr_optim.so --cbe testdata/libcbe.so \
+//! si-gpridge-cbe --capi /path/libgpr_optim.so --cbe build/libcbe.so \
 //!     --saddle testdata/cbe_saddle_x.f64 --temperature 300 --hill true
 //! ```
 use std::path::PathBuf;

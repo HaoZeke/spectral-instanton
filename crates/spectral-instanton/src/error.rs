@@ -322,7 +322,7 @@ pub enum SectorRefusal {
     Uncertified { injected: f64, lower: f64 },
 }
 
-/// Name used by the first golden-rule export.
+// Name used by the first golden-rule export.
 
 /// A typed refusal from the generic prefactor mesh-convergence certificate.
 #[derive(Debug, Clone, PartialEq)]

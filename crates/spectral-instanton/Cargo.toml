@@ -1,13 +1,12 @@
 [package]
 name = "spectral-instanton"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2021"
 authors = ["Rohit Goswami <rgoswami@ieee.org>"]
 description = "Spectral instanton: cosine Galerkin orbit and Hill fluctuation ratio"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/lode-org/spectral-instanton"
-homepage = "https://github.com/lode-org/spectral-instanton"
 keywords = ["instanton", "tunnelling", "rate-theory", "chemistry", "spectral"]
 categories = ["science", "mathematics", "command-line-utilities"]
 rust-version = "1.89"
@@ -186,6 +185,10 @@ required-features = ["con"]
 [[bin]]
 name = "si-acc1x"
 path = "src/bin/si_acc1x.rs"
+
+[[bin]]
+name = "si-cbe-ring"
+path = "src/bin/si_cbe_ring.rs"
 
 [[bin]]
 name = "si-hpc-scaling"
