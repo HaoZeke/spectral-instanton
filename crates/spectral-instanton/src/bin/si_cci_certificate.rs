@@ -32,11 +32,13 @@ use serde::Deserialize;
 use serde_json::json;
 
 use spectral_instanton::cci_channels::{
-    cci_potlibc::{Potlibc, RgpotPotlib}, full_slab, local_closed_check, FullSparse, wing_direct, ChannelBasis, Hybrid, SlabDomain, SlabParams,
-    WeightedModel, H_MASS,
+    cci_potlibc::{Potlibc, RgpotPotlib},
+    full_slab, local_closed_check, FullSparse, wing_direct, ChannelBasis, Hybrid, SlabDomain,
+    SlabParams, WeightedModel, H_MASS,
 };
 use spectral_instanton::coherent_certificate::{
-    clenshaw_curtis_rule, panel_cover, rule_rates, thermal_enclosure, verified_inertia, ThermalModel,
+    clenshaw_curtis_rule, panel_cover, rule_rates, thermal_enclosure, verified_inertia,
+    ThermalModel,
 };
 
 const TEMPERATURES: [f64; 6] = [172.0, 180.0, 200.0, 250.0, 300.0, 340.0];
@@ -139,7 +141,11 @@ struct Reference {
 
 const SAMPLE: [usize; 8] = [0, 15, 50, 100, 150, 250, 350, 480];
 
-fn write(out: &Path, name: &str, value: &serde_json::Value) -> Result<(), Box<dyn std::error::Error>> {
+fn write(
+    out: &Path,
+    name: &str,
+    value: &serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(out)?;
     let path = out.join(name);
     std::fs::write(&path, serde_json::to_string_pretty(value)?)?;
@@ -157,7 +163,9 @@ fn thermal(r: &Reference) -> ThermalModel {
 
 fn rates(r: &Reference, p: &[f64]) -> Result<Vec<f64>, Box<dyn std::error::Error>> {
     let w = thermal(r).weights(&TEMPERATURES)?;
-    Ok(w.iter().map(|row| row.iter().zip(p).map(|(a, b)| a * b).sum()).collect())
+    Ok(w.iter()
+        .map(|row| row.iter().zip(p).map(|(a, b)| a * b).sum())
+        .collect())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -195,7 +203,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .zip(&reference.p)
                 .map(|(a, b)| (a - b).abs() / b.abs().max(1e-300))
                 .fold(0.0, f64::max);
-            let max_rate = r.iter().zip(ref_rates).map(|(a, b)| (a / b - 1.0).abs()).fold(0.0, f64::max);
+            let max_rate = r
+                .iter()
+                .zip(ref_rates)
+                .map(|(a, b)| (a / b - 1.0).abs())
+                .fold(0.0, f64::max);
             write(
                 &cli.out,
                 "full.json",
@@ -211,9 +223,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if export {
                 use std::io::Write as _;
                 let a = direct.matrix();
-                let mut f = std::io::BufWriter::new(std::fs::File::create(cli.out.join("full-grid.mtx"))?);
+                let mut f =
+                    std::io::BufWriter::new(std::fs::File::create(cli.out.join("full-grid.mtx"))?);
                 writeln!(f, "%%MatrixMarket matrix coordinate complex general")?;
-                writeln!(f, "{} {} {}", a.nrows(), a.ncols(), a.symbolic().compute_nnz())?;
+                writeln!(
+                    f,
+                    "{} {} {}",
+                    a.nrows(),
+                    a.ncols(),
+                    a.symbolic().compute_nnz()
+                )?;
                 for j in 0..a.ncols() {
                     let rows = a.symbolic().row_idx_of_col_raw(j);
                     let vals = a.val_of_col(j);
@@ -222,11 +241,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 let (l, r) = direct.absorbers();
-                write(&cli.out, "full-grid-absorbers.json", &json!({"left": l, "right": r, "energies": es}))?;
+                write(
+                    &cli.out,
+                    "full-grid-absorbers.json",
+                    &json!({"left": l, "right": r, "energies": es}),
+                )?;
             }
             let idx: Vec<usize> = (0..es.len()).step_by(stride.max(1)).collect();
             let s = Instant::now();
-            let p: Vec<f64> = idx.par_iter().map(|&j| direct.eval(es[j])).collect::<Result<_, _>>()?;
+            let p: Vec<f64> = idx
+                .par_iter()
+                .map(|&j| direct.eval(es[j]))
+                .collect::<Result<_, _>>()?;
             let sec = s.elapsed().as_secs_f64();
             let max_p = p
                 .iter()
@@ -235,7 +261,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .fold(0.0, f64::max);
             let (r, max_rate) = if idx.len() == es.len() {
                 let r = rates(&reference, &p)?;
-                let m = r.iter().zip(ref_rates).map(|(a, b)| (a / b - 1.0).abs()).fold(0.0, f64::max);
+                let m = r
+                    .iter()
+                    .zip(ref_rates)
+                    .map(|(a, b)| (a / b - 1.0).abs())
+                    .fold(0.0, f64::max);
                 (Some(r), Some(m))
             } else {
                 (None, None)
@@ -243,7 +273,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (left, right) = direct.ports();
             write(
                 &cli.out,
-                if stride > 1 { "direct-stride.json" } else { "direct.json" },
+                if stride > 1 {
+                    "direct-stride.json"
+                } else {
+                    "direct.json"
+                },
                 &json!({"dof": direct.dim(), "left_ports": left, "right_ports": right, "energies": idx.len(),
                     "stride": stride, "setup": setup, "seconds": sec, "seconds_per_energy": sec / idx.len() as f64,
                     "threads": rayon::current_num_threads(), "rates": r,
@@ -254,7 +288,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let full = full_slab(&domain);
             let model = thermal(&reference);
             let (lo, hi) = (es[0], es[es.len() - 1]);
-            let edges: Vec<f64> = (0..=panels).map(|i| lo + (hi - lo) * i as f64 / panels as f64).collect();
+            let edges: Vec<f64> = (0..=panels)
+                .map(|i| lo + (hi - lo) * i as f64 / panels as f64)
+                .collect();
             let node = |a: f64, b: f64, d: usize, i: usize| {
                 0.5 * (a + b) + 0.5 * (b - a) * (std::f64::consts::PI * i as f64 / d as f64).cos()
             };
@@ -269,8 +305,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let s = Instant::now();
             let p: Vec<f64> = energies.par_iter().map(|&e| full.eval(e)).collect();
             let sec = s.elapsed().as_secs_f64();
-            let lookup: std::collections::HashMap<u64, f64> =
-                energies.iter().zip(&p).map(|(e, v)| (e.to_bits(), *v)).collect();
+            let lookup: std::collections::HashMap<u64, f64> = energies
+                .iter()
+                .zip(&p)
+                .map(|(e, v)| (e.to_bits(), *v))
+                .collect();
             let simpson = rates(&reference, &reference.p)?;
             let mut rows = Vec::new();
             for (ti, &t) in TEMPERATURES.iter().enumerate() {
@@ -280,7 +319,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for w in edges.windows(2) {
                     for (slot, d) in [low, high].into_iter().enumerate() {
                         let panel = gauss_jacobi_quad::clenshaw_curtis_panel(w[0], w[1], d, |e| {
-                            let pe = lookup.get(&e.to_bits()).copied().ok_or("node outside the sampled set")?;
+                            let pe = lookup
+                                .get(&e.to_bits())
+                                .copied()
+                                .ok_or("node outside the sampled set")?;
                             Ok::<_, &str>((pe * (-beta * (e - lo)).exp() * fac, 0.0))
                         })
                         .map_err(|e| format!("Clenshaw-Curtis panel: {e:?}"))?;
@@ -320,12 +362,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let werr = w
                     .iter()
                     .map(|row| {
-                        let num: f64 = row.iter().zip(p.iter().zip(&reference.p)).map(|(a, (x, y))| a * (x - y).abs()).sum();
+                        let num: f64 = row
+                            .iter()
+                            .zip(p.iter().zip(&reference.p))
+                            .map(|(a, (x, y))| a * (x - y).abs())
+                            .sum();
                         let den: f64 = row.iter().zip(&reference.p).map(|(a, y)| a * y).sum();
                         num / den
                     })
                     .fold(0.0, f64::max);
-                let err = r.iter().zip(ref_rates).map(|(a, b)| (a / b - 1.0).abs()).fold(0.0, f64::max);
+                let err = r
+                    .iter()
+                    .zip(ref_rates)
+                    .map(|(a, b)| (a / b - 1.0).abs())
+                    .fold(0.0, f64::max);
                 let row = json!({"m": m, "k": k, "lead": red.lead_dim(), "center": red.center_dim(),
                     "setup": setup, "seconds": sec, "total": setup + sec, "rates": r,
                     "max_relative": err, "max_weighted_spectrum_error": werr,
@@ -416,8 +466,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         nf += fd[(a, b)].powi(2);
                     }
                 }
-                rows.push(json!({"energy": e, "direct_seconds": direct, "qr_seconds": qr,
-                    "selfenergy_rel": (ds / ns).sqrt(), "flux_rel": (df / nf).sqrt(), "ports": n}));
+                rows.push(
+                    json!({"energy": e, "direct_seconds": direct, "qr_seconds": qr,
+                    "selfenergy_rel": (ds / ns).sqrt(), "flux_rel": (df / nf).sqrt(), "ports": n}),
+                );
                 eprintln!("{}", rows.last().unwrap());
             }
             write(&cli.out, "optical-wing.json", &json!(rows))?;
@@ -431,13 +483,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .into_par_iter()
                     .flat_map(|i| {
                         (0..9)
-                            .map(|q| local_closed_check(&domain, i, m, k, lo, lo + (hi - lo) * q as f64 / 8.0))
+                            .map(|q| {
+                                local_closed_check(
+                                    &domain,
+                                    i,
+                                    m,
+                                    k,
+                                    lo,
+                                    lo + (hi - lo) * q as f64 / 8.0,
+                                )
+                            })
                             .collect::<Vec<_>>()
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let checks: Vec<_> = checks.into_iter().flatten().collect();
-                let rel = |f: &dyn Fn(&spectral_instanton::coherent_certificate::ClosedSchurCheck) -> f64| {
-                    checks.iter().map(|c| f(c) / c.sigma_norm.max(1e-300)).fold(0.0, f64::max)
+                let rel = |f: &dyn Fn(
+                    &spectral_instanton::coherent_certificate::ClosedSchurCheck,
+                ) -> f64| {
+                    checks
+                        .iter()
+                        .map(|c| f(c) / c.sigma_norm.max(1e-300))
+                        .fold(0.0, f64::max)
                 };
                 let row = json!({"k": k, "max_local_rel_error": rel(&|c| c.error),
                     "max_local_rel_bound": rel(&|c| c.bound),
@@ -458,11 +524,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let basis = ChannelBasis::build(&domain, m, k, es[0])?;
             let hy = Hybrid::new(&domain, &basis, cut)?;
             eprintln!("hybrid p {} q {} ports {}", hy.p, hy.q, hy.bp.len());
-            let idx: Vec<usize> = if all { (0..es.len()).collect() } else { SAMPLE.to_vec() };
+            let idx: Vec<usize> = if all {
+                (0..es.len()).collect()
+            } else {
+                SAMPLE.to_vec()
+            };
             let s = Instant::now();
             let rows: Vec<_> = idx
                 .par_iter()
-                .map(|&j| hy.solve(es[j], target).map(|r| (j, r)).map_err(|e| e.to_string()))
+                .map(|&j| {
+                    hy.solve(es[j], target)
+                        .map(|r| (j, r))
+                        .map_err(|e| e.to_string())
+                })
                 .collect::<Result<_, _>>()?;
             let wall = s.elapsed().as_secs_f64();
             let out: Vec<_> = rows
@@ -475,7 +549,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "corrected_error": (r.enclosure.center - truth).abs() / truth})
                 })
                 .collect();
-            let enclosed = out.iter().filter(|r| r["enclosed"].as_bool() == Some(true)).count();
+            let enclosed = out
+                .iter()
+                .filter(|r| r["enclosed"].as_bool() == Some(true))
+                .count();
             write(
                 &cli.out,
                 &format!("hybrid-{k}-{cut}{}.json", if all { "-all" } else { "" }),
@@ -515,19 +592,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cert_seconds = s.elapsed().as_secs_f64();
             let lower: Vec<f64> = cert.iter().map(|r| r.enclosure.lower).collect();
             let upper: Vec<f64> = cert.iter().map(|r| r.enclosure.upper).collect();
-            let enclosed = (0..x.len()).filter(|&i| lower[i] <= truth[i] && truth[i] <= upper[i]).count();
+            let enclosed = (0..x.len())
+                .filter(|&i| lower[i] <= truth[i] && truth[i] <= upper[i])
+                .count();
             let max_rel_radius = (0..x.len())
                 .map(|i| (upper[i] - lower[i]) / (2.0 * truth[i]))
                 .fold(0.0, f64::max);
             let model = thermal(&reference);
             let certified = rule_rates(&model, &TEMPERATURES, &x, &w, &p0, &lower, &upper)?;
             let exact = rule_rates(&model, &TEMPERATURES, &x, &w, &truth, &truth, &truth)?;
-            let at: std::collections::HashMap<u64, f64> = x.iter().zip(&truth).map(|(e, v)| (e.to_bits(), *v)).collect();
+            let at: std::collections::HashMap<u64, f64> = x
+                .iter()
+                .zip(&truth)
+                .map(|(e, v)| (e.to_bits(), *v))
+                .collect();
             let truth_h: Vec<f64> = xh
                 .iter()
-                .map(|e| at.get(&e.to_bits()).copied().ok_or("half-degree node not among the nodes"))
+                .map(|e| {
+                    at.get(&e.to_bits())
+                        .copied()
+                        .ok_or("half-degree node not among the nodes")
+                })
                 .collect::<Result<_, _>>()?;
-            let half = rule_rates(&model, &TEMPERATURES, &xh, &wh, &truth_h, &truth_h, &truth_h)?;
+            let half = rule_rates(
+                &model,
+                &TEMPERATURES,
+                &xh,
+                &wh,
+                &truth_h,
+                &truth_h,
+                &truth_h,
+            )?;
             let simpson = rates(&reference, &reference.p)?;
             let rows: Vec<_> = (0..TEMPERATURES.len())
                 .map(|t| {
@@ -576,7 +671,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|(r, x)| json!({"row": r, "reference": x, "reference_in_interval": r.lower <= *x && *x <= r.upper,
                     "true_relative_error": (r.original - x).abs() / x}))
                 .collect();
-            write(&cli.out, "thermal-enclosure.json", &json!({"original_seconds": fast, "rows": rows}))?;
+            write(
+                &cli.out,
+                "thermal-enclosure.json",
+                &json!({"original_seconds": fast, "rows": rows}),
+            )?;
         }
     }
     Ok(())

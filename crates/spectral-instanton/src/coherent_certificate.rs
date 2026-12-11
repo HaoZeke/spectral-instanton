@@ -192,7 +192,9 @@ pub fn envelope_ldl(a: &EnvelopeMatrix, shift: f64) -> Result<EnvelopeLdl, SiErr
             diag -= w[k] * f.vals[si + k - fi];
         }
         if !diag.is_finite() || diag == 0.0 {
-            return Err(SiError::runtime(format!("envelope LDL pivot {i} is {diag}")));
+            return Err(SiError::runtime(format!(
+                "envelope LDL pivot {i} is {diag}"
+            )));
         }
         d[i] = diag;
         f.vals[si + i - fi] = diag;
@@ -413,7 +415,13 @@ pub struct TraceEnclosure {
 
 /// `‖T − (T₀ + C)‖_F ≤ ρ = tail + ‖e_R‖_F ‖e_L‖_F / γ`, then the interval of
 /// `‖T‖_F²` from `‖T₀ + C‖_F`.
-pub fn bilinear_enclosure(center_fro: f64, e_r_fro: f64, e_l_fro: f64, gamma: f64, tail: f64) -> TraceEnclosure {
+pub fn bilinear_enclosure(
+    center_fro: f64,
+    e_r_fro: f64,
+    e_l_fro: f64,
+    gamma: f64,
+    tail: f64,
+) -> TraceEnclosure {
     let rho = tail + e_r_fro * e_l_fro / gamma;
     let c = center_fro * center_fro;
     let rad = 2.0 * center_fro * rho + rho * rho;
@@ -465,7 +473,12 @@ pub struct OpticalWing {
 /// # Errors
 ///
 /// Mismatched shapes.
-pub fn optical_wing(h: &[Mat<f64>], w: &[Vec<f64>], c: &[Mat<f64>], energy: f64) -> Result<OpticalWing, SiError> {
+pub fn optical_wing(
+    h: &[Mat<f64>],
+    w: &[Vec<f64>],
+    c: &[Mat<f64>],
+    energy: f64,
+) -> Result<OpticalWing, SiError> {
     if h.len() != w.len() || h.len() != c.len() || h.is_empty() {
         return Err(SiError::value("optical_wing block counts differ"));
     }
@@ -482,13 +495,16 @@ pub fn optical_wing(h: &[Mat<f64>], w: &[Vec<f64>], c: &[Mat<f64>], energy: f64)
         }
         if let Some(s) = &sigma {
             if s.nrows() != n {
-                return Err(SiError::value("optical_wing coupling does not match next block"));
+                return Err(SiError::value(
+                    "optical_wing coupling does not match next block",
+                ));
             }
             a -= s;
         }
         let cc = Mat::<c64>::from_fn(n, c[k].ncols(), |i, j| c64::new(c[k][(i, j)], 0.0));
         let mut z = cc.clone();
-        a.partial_piv_lu().solve_in_place_with_conj(Conj::No, z.as_mut());
+        a.partial_piv_lu()
+            .solve_in_place_with_conj(Conj::No, z.as_mut());
         let s_next = cc.transpose() * &z;
         let m = c[k].ncols();
         let prev = y.as_ref().map_or(0, |y| y.nrows());
@@ -526,7 +542,13 @@ pub fn optical_wing(h: &[Mat<f64>], w: &[Vec<f64>], c: &[Mat<f64>], energy: f64)
 /// SVD failure.
 pub fn real_optical_factor(y: &Mat<c64>) -> Result<(Mat<f64>, Vec<f64>), SiError> {
     let (r, m) = (y.nrows(), y.ncols());
-    let stacked = Mat::<f64>::from_fn(m, 2 * r, |i, j| if j < r { y[(j, i)].re } else { y[(j - r, i)].im });
+    let stacked = Mat::<f64>::from_fn(m, 2 * r, |i, j| {
+        if j < r {
+            y[(j, i)].re
+        } else {
+            y[(j - r, i)].im
+        }
+    });
     let svd = stacked
         .thin_svd()
         .map_err(|e| SiError::runtime(format!("optical factor SVD: {e:?}")))?;
@@ -560,14 +582,20 @@ pub struct ClosedSchurCheck {
 /// # Errors
 ///
 /// Shape mismatch, a non-positive `d`, or a failed factorization.
-pub fn galerkin_closed_schur(d: &[f64], c: &Mat<f64>, v: &Mat<f64>) -> Result<ClosedSchurCheck, SiError> {
+pub fn galerkin_closed_schur(
+    d: &[f64],
+    c: &Mat<f64>,
+    v: &Mat<f64>,
+) -> Result<ClosedSchurCheck, SiError> {
     let n = d.len();
     if c.nrows() != n || v.nrows() != n {
         return Err(SiError::value("galerkin_closed_schur shapes"));
     }
     let dmin = d.iter().copied().fold(f64::INFINITY, f64::min);
     if dmin <= 0.0 || !dmin.is_finite() {
-        return Err(SiError::value("galerkin_closed_schur needs a positive diagonal"));
+        return Err(SiError::value(
+            "galerkin_closed_schur needs a positive diagonal",
+        ));
     }
     let m = c.ncols();
     let x = Mat::<f64>::from_fn(n, m, |i, j| c[(i, j)] / d[i]);
@@ -575,11 +603,14 @@ pub fn galerkin_closed_schur(d: &[f64], c: &Mat<f64>, v: &Mat<f64>) -> Result<Cl
     let dv = Mat::<f64>::from_fn(n, v.ncols(), |i, j| d[i] * v[(i, j)]);
     let vdv = v.transpose() * &dv;
     let mut y = v.transpose() * c;
-    vdv.partial_piv_lu().solve_in_place_with_conj(Conj::No, y.as_mut());
+    vdv.partial_piv_lu()
+        .solve_in_place_with_conj(Conj::No, y.as_mut());
     let z = v * &y;
     let r = Mat::<f64>::from_fn(n, m, |i, j| c[(i, j)] - d[i] * z[(i, j)]);
     let sr = c.transpose() * &z;
-    let diff = Mat::<f64>::from_fn(m, m, |i, j| 0.5 * ((sigma[(i, j)] - sr[(i, j)]) + (sigma[(j, i)] - sr[(j, i)])));
+    let diff = Mat::<f64>::from_fn(m, m, |i, j| {
+        0.5 * ((sigma[(i, j)] - sr[(i, j)]) + (sigma[(j, i)] - sr[(j, i)]))
+    });
     let rdr = {
         let rd = Mat::<f64>::from_fn(n, m, |i, j| r[(i, j)] / d[i]);
         r.transpose() * &rd
@@ -612,7 +643,9 @@ pub fn galerkin_closed_schur(d: &[f64], c: &Mat<f64>, v: &Mat<f64>) -> Result<Cl
 /// An even count or fewer than three points.
 pub fn simpson_weights(n: usize, a: f64, b: f64) -> Result<Vec<f64>, SiError> {
     if n < 3 || n % 2 == 0 {
-        return Err(SiError::value("composite Simpson needs an odd count of at least three"));
+        return Err(SiError::value(
+            "composite Simpson needs an odd count of at least three",
+        ));
     }
     let h = (b - a) / (n - 1) as f64;
     let mut w = vec![0.0; n];
@@ -690,7 +723,9 @@ impl ThermalModel {
             .iter()
             .map(|&t| {
                 let (beta, fac) = self.boltzmann(t);
-                (0..n).map(|i| w[i] * (-beta * (e[i] - e[0])).exp() * fac).collect()
+                (0..n)
+                    .map(|i| w[i] * (-beta * (e[i] - e[0])).exp() * fac)
+                    .collect()
             })
             .collect())
     }
@@ -706,9 +741,16 @@ impl ThermalModel {
 ///
 /// An empty or reversed interval, zero panels, a degree below 2, or a
 /// non-positive weight (the enclosures need positive weights).
-pub fn clenshaw_curtis_rule(lo: f64, hi: f64, panels: usize, degree: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+pub fn clenshaw_curtis_rule(
+    lo: f64,
+    hi: f64,
+    panels: usize,
+    degree: usize,
+) -> Result<(Vec<f64>, Vec<f64>), SiError> {
     if !(hi > lo) || panels == 0 || degree < 2 {
-        return Err(SiError::value("clenshaw_curtis_rule needs lo < hi, panels > 0, degree >= 2"));
+        return Err(SiError::value(
+            "clenshaw_curtis_rule needs lo < hi, panels > 0, degree >= 2",
+        ));
     }
     let mut rule: BTreeMap<u64, (f64, f64)> = BTreeMap::new();
     for q in 0..panels {
@@ -734,7 +776,9 @@ pub fn clenshaw_curtis_rule(lo: f64, hi: f64, panels: usize, degree: usize) -> R
     let mut out: Vec<(f64, f64)> = rule.into_values().collect();
     out.sort_by(|x, y| x.0.total_cmp(&y.0));
     if out.iter().any(|&(_, w)| !(w > 0.0)) {
-        return Err(SiError::value("clenshaw_curtis_rule produced a non-positive weight"));
+        return Err(SiError::value(
+            "clenshaw_curtis_rule produced a non-positive weight",
+        ));
     }
     Ok(out.into_iter().unzip())
 }
@@ -781,7 +825,11 @@ pub fn rule_rates(
         .iter()
         .map(|&t| {
             let (beta, fac) = model.boltzmann(t);
-            let dot = |v: &[f64]| fac * (0..n).map(|i| weights[i] * (-beta * (energies[i] - e0)).exp() * v[i]).sum::<f64>();
+            let dot = |v: &[f64]| {
+                fac * (0..n)
+                    .map(|i| weights[i] * (-beta * (energies[i] - e0)).exp() * v[i])
+                    .sum::<f64>()
+            };
             let (o, lo, hi) = (dot(original), dot(lower).max(0.0), dot(upper));
             RuleRate {
                 temperature: t,
@@ -902,7 +950,10 @@ mod tests {
 
     #[test]
     fn panel_cover_refines_until_the_test_passes() {
-        let cover = panel_cover(0.0, 1.0, 1000, |_, half| Ok((half <= 0.1).then_some((1.0, 0.0)))).unwrap();
+        let cover = panel_cover(0.0, 1.0, 1000, |_, half| {
+            Ok((half <= 0.1).then_some((1.0, 0.0)))
+        })
+        .unwrap();
         assert!(cover.failed.is_empty());
         let covered: f64 = cover.panels.iter().map(|p| p.hi - p.lo).sum();
         assert!((covered - 1.0).abs() < 1e-15);
@@ -927,7 +978,10 @@ mod tests {
         let raw = Mat::<f64>::from_fn(n, 2, |i, j| ((i + 2 * j) % 5) as f64 + 0.1 * j as f64);
         let v = raw.qr().compute_thin_Q();
         let chk = galerkin_closed_schur(&d, &c, &v).unwrap();
-        assert!(chk.identity_defect < 1e-14 * chk.sigma_norm.max(1.0), "{chk:?}");
+        assert!(
+            chk.identity_defect < 1e-14 * chk.sigma_norm.max(1.0),
+            "{chk:?}"
+        );
         assert!(chk.error <= chk.bound * (1.0 + 1e-12));
         assert!(chk.loewner_violation < 1e-13);
     }
@@ -950,7 +1004,11 @@ mod tests {
             })
             .collect();
         let w: Vec<Vec<f64>> = (0..blocks)
-            .map(|b| (0..n).map(|i| 0.02 * (blocks - b) as f64 + 0.001 * i as f64).collect())
+            .map(|b| {
+                (0..n)
+                    .map(|i| 0.02 * (blocks - b) as f64 + 0.001 * i as f64)
+                    .collect()
+            })
             .collect();
         let c: Vec<Mat<f64>> = (0..blocks)
             .map(|b| {

@@ -33,8 +33,8 @@ use faer::{c64, Conj, Mat, Side};
 use ndarray::{Array1, ArrayView1};
 
 use crate::coherent_certificate::{
-    bilinear_enclosure, envelope_ldl, optical_wing, real_optical_factor, residual_rank, EnvelopeMatrix,
-    PivotCount, TraceEnclosure,
+    bilinear_enclosure, envelope_ldl, optical_wing, real_optical_factor, residual_rank,
+    EnvelopeMatrix, PivotCount, TraceEnclosure,
 };
 use crate::error::SiError;
 
@@ -201,7 +201,9 @@ impl SlabDomain {
                 }
             }
             if idx.is_empty() {
-                return Err(SiError::value(format!("slice {k} keeps no point below v_cut")));
+                return Err(SiError::value(format!(
+                    "slice {k} keeps no point below v_cut"
+                )));
             }
             let s = ((x - params.cap_start) / (params.length - params.cap_start)).max(0.0);
             slices.push(Slice {
@@ -232,7 +234,13 @@ impl SlabDomain {
     pub fn transverse(&self, i: isize, diag_t: f64) -> Mat<f64> {
         let s = self.slice(i);
         let n = s.idx.len();
-        let mut a = Mat::<f64>::from_fn(n, n, |r, c| if r == c { s.v[r] + diag_t * self.t } else { 0.0 });
+        let mut a = Mat::<f64>::from_fn(n, n, |r, c| {
+            if r == c {
+                s.v[r] + diag_t * self.t
+            } else {
+                0.0
+            }
+        });
         for (q, val) in [(1usize, -4.0 * self.t / 3.0), (2, self.t / 12.0)] {
             for (u, v) in matches(&s.idx, &s.idx, q) {
                 a[(u, v)] = val;
@@ -333,7 +341,10 @@ impl GroupedSlab {
         let c_center = calc(groups.last().expect("nx ≥ 2"), &center_g);
         let n1 = dim(1);
         let n0 = dim(0);
-        let perm = (n1 + n0..2 * n1 + n0).chain(n1..n1 + n0).chain(0..n1).collect();
+        let perm = (n1 + n0..2 * n1 + n0)
+            .chain(n1..n1 + n0)
+            .chain(0..n1)
+            .collect();
         Self {
             rows,
             couplings,
@@ -370,7 +381,8 @@ impl GroupedSlab {
             } else {
                 self.couplings[k].clone()
             };
-            a.partial_piv_lu().solve_in_place_with_conj(Conj::No, z.as_mut());
+            a.partial_piv_lu()
+                .solve_in_place_with_conj(Conj::No, z.as_mut());
             prev = Some(z);
         }
         self.c_center.transpose() * prev.expect("non-empty")
@@ -394,7 +406,8 @@ impl GroupedSlab {
                 c64::new(2.0 * r[(i, j - n)].im, 0.0)
             }
         });
-        z.partial_piv_lu().solve_in_place_with_conj(Conj::No, g.as_mut());
+        z.partial_piv_lu()
+            .solve_in_place_with_conj(Conj::No, g.as_mut());
         let mut p = 0.0;
         for i in 0..n {
             for j in 0..n {
@@ -463,7 +476,11 @@ impl FullSparse {
                 for r in 0..b.nrows() {
                     for c in 0..b.ncols() {
                         if b[(r, c)] != 0.0 || (i == j && r == c) {
-                            trip.push(Triplet::new(off[&i] + r, off[&j] + c, c64::new(b[(r, c)], 0.0)));
+                            trip.push(Triplet::new(
+                                off[&i] + r,
+                                off[&j] + c,
+                                c64::new(b[(r, c)], 0.0),
+                            ));
                         }
                     }
                 }
@@ -484,8 +501,8 @@ impl FullSparse {
         let base = SparseColMat::try_new_from_triplets(n, n, &trip)
             .map_err(|e| SiError::runtime(format!("full grid assembly: {e:?}")))?;
         let diag = (0..n).map(|j| value_index(&base, j, j)).collect();
-        let symbolic =
-            SymbolicLu::try_new(base.symbolic()).map_err(|e| SiError::runtime(format!("full grid symbolic: {e:?}")))?;
+        let symbolic = SymbolicLu::try_new(base.symbolic())
+            .map_err(|e| SiError::runtime(format!("full grid symbolic: {e:?}")))?;
         Ok(Self {
             base,
             diag,
@@ -587,8 +604,9 @@ impl ChannelBasis {
     /// Eigen or SVD failure.
     pub fn build(domain: &SlabDomain, m: usize, k: usize, e_ref: f64) -> Result<Self, SiError> {
         let nx = domain.nx() as isize;
-        let base: Vec<(Vec<f64>, Mat<f64>)> =
-            (0..=nx).map(|i| sorted_eigh(&domain.transverse(i, 5.0))).collect::<Result<_, _>>()?;
+        let base: Vec<(Vec<f64>, Mat<f64>)> = (0..=nx)
+            .map(|i| sorted_eigh(&domain.transverse(i, 5.0)))
+            .collect::<Result<_, _>>()?;
         let mut p = Vec::new();
         let mut o = Vec::new();
         let mut response = Vec::new();
@@ -634,7 +652,11 @@ impl ChannelBasis {
             let (pi, oi, s) = if n == m0 {
                 (low, Mat::<f64>::zeros(n, 0), Vec::new())
             } else if total == 0 {
-                (hcat(&low, &cols(&high, 0..k0 - m0)), cols(&high, k0 - m0..n - m0), Vec::new())
+                (
+                    hcat(&low, &cols(&high, 0..k0 - m0)),
+                    cols(&high, k0 - m0..n - m0),
+                    Vec::new(),
+                )
             } else {
                 let mut r = Mat::<f64>::zeros(n - m0, total);
                 let mut off = 0;
@@ -646,11 +668,15 @@ impl ChannelBasis {
                     }
                     off += b.ncols();
                 }
-                let svd = r.svd().map_err(|e| SiError::runtime(format!("response SVD: {e:?}")))?;
+                let svd = r
+                    .svd()
+                    .map_err(|e| SiError::runtime(format!("response SVD: {e:?}")))?;
                 let sv = svd.S().column_vector();
                 let s: Vec<f64> = (0..sv.nrows()).map(|i| sv[i]).collect();
                 if s.windows(2).any(|w| w[0] < w[1]) {
-                    return Err(SiError::runtime("response singular values are not descending"));
+                    return Err(SiError::runtime(
+                        "response singular values are not descending",
+                    ));
                 }
                 let wfull = svd.U().to_owned();
                 let lead = cols(&wfull, 0..k0 - m0);
@@ -718,7 +744,13 @@ impl SliceBlocks {
 /// Assemble `J = [[A − G, W], [W, −A]]`, interleaved per slice as
 /// `[Re_s, Im_s]`, into an envelope. `slice_reach` is the largest `s − s'`
 /// of any stored block.
-fn assemble_j(dims: &[usize], a: &SliceBlocks, w: &SliceBlocks, g: &SliceBlocks, slice_reach: usize) -> EnvelopeMatrix {
+fn assemble_j(
+    dims: &[usize],
+    a: &SliceBlocks,
+    w: &SliceBlocks,
+    g: &SliceBlocks,
+    slice_reach: usize,
+) -> EnvelopeMatrix {
     let mut base = vec![0usize; dims.len() + 1];
     for s in 0..dims.len() {
         base[s + 1] = base[s] + 2 * dims[s];
@@ -826,7 +858,11 @@ pub struct WeightedModel {
 
 /// Rotate the complement of slice `i` into the eigenbasis of its transverse
 /// metric `Qᵀ (h − 2.5 t) Q`.
-fn metric_complement(domain: &SlabDomain, basis: &ChannelBasis, i: isize) -> Result<(Vec<f64>, Mat<f64>), SiError> {
+fn metric_complement(
+    domain: &SlabDomain,
+    basis: &ChannelBasis,
+    i: isize,
+) -> Result<(Vec<f64>, Mat<f64>), SiError> {
     let o = &basis.o[i.unsigned_abs()];
     if o.ncols() == 0 {
         return Ok((Vec::new(), o.clone()));
@@ -889,7 +925,11 @@ impl WeightedModel {
         }
         let mut w = SliceBlocks::default();
         for (s, &d) in self.dims.iter().enumerate() {
-            w.add(s, s, Mat::<f64>::from_fn(d, d, |r, q| if r == q { -self.w[s] } else { 0.0 }));
+            w.add(
+                s,
+                s,
+                Mat::<f64>::from_fn(d, d, |r, q| if r == q { -self.w[s] } else { 0.0 }),
+            );
         }
         let g = gram(&self.c, &self.ev, e + gamma);
         assemble_j(&self.dims, &a, &w, &g, 4)
@@ -901,7 +941,12 @@ impl WeightedModel {
     /// # Errors
     ///
     /// A zero or non-finite pivot.
-    pub fn panel_test(&self, center: f64, half: f64, gamma: f64) -> Result<Option<(f64, f64)>, SiError> {
+    pub fn panel_test(
+        &self,
+        center: f64,
+        half: f64,
+        gamma: f64,
+    ) -> Result<Option<(f64, f64)>, SiError> {
         let j = self.j(center, gamma + half);
         let a = match envelope_ldl(&j, -half) {
             Ok(f) => f.count,
@@ -1039,7 +1084,9 @@ impl Hybrid {
     pub fn new(domain: &SlabDomain, basis: &ChannelBasis, cut: usize) -> Result<Self, SiError> {
         let nx = domain.nx();
         if cut < 3 || cut + 2 > nx {
-            return Err(SiError::value("hybrid cut must leave two interior and two wing slices"));
+            return Err(SiError::value(
+                "hybrid cut must leave two interior and two wing slices",
+            ));
         }
         let c = cut as isize;
         let ns = 2 * cut + 1;
@@ -1107,7 +1154,10 @@ impl Hybrid {
                 }
             }
         }
-        let bp: Vec<usize> = ib.iter().map(|&(i, l)| poff[(i + c) as usize] + l).collect();
+        let bp: Vec<usize> = ib
+            .iter()
+            .map(|&(i, l)| poff[(i + c) as usize] + l)
+            .collect();
         let groups = outer_groups(nx, cut + 1);
         let mut wing_h = Vec::new();
         let mut wing_w = Vec::new();
@@ -1205,13 +1255,17 @@ impl Hybrid {
         let m = hy.bp.len();
         let pattern = hy.s_matrix(0.0, &Mat::<c64>::from_fn(m, m, |_, _| c64::new(1.0, 1.0)))?;
         hy.s_symbolic = Some(
-            SymbolicLu::try_new(pattern.symbolic()).map_err(|e| SiError::runtime(format!("S symbolic: {e:?}")))?,
+            SymbolicLu::try_new(pattern.symbolic())
+                .map_err(|e| SiError::runtime(format!("S symbolic: {e:?}")))?,
         );
         let d = hy.d_matrix(0.0)?;
         hy.d_diag = (0..hy.q)
             .map(|j| {
                 let rows = d.symbolic().row_idx_of_col_raw(j);
-                let at = rows.iter().position(|&i| i == j).expect("explicit diagonal");
+                let at = rows
+                    .iter()
+                    .position(|&i| i == j)
+                    .expect("explicit diagonal");
                 d.symbolic().col_ptr()[j] + at
             })
             .collect();
@@ -1229,7 +1283,11 @@ impl Hybrid {
             for a in 0..m.nrows() {
                 for b in 0..m.ncols() {
                     if m[(a, b)] != 0.0 {
-                        trip.push(Triplet::new(self.qoff[*s] + a, self.qoff[*t] + b, m[(a, b)]));
+                        trip.push(Triplet::new(
+                            self.qoff[*s] + a,
+                            self.qoff[*t] + b,
+                            m[(a, b)],
+                        ));
                     }
                 }
             }
@@ -1237,7 +1295,8 @@ impl Hybrid {
         for i in 0..self.q {
             trip.push(Triplet::new(i, i, -e));
         }
-        SparseColMat::try_new_from_triplets(self.q, self.q, &trip).map_err(|e| SiError::runtime(format!("D assembly: {e:?}")))
+        SparseColMat::try_new_from_triplets(self.q, self.q, &trip)
+            .map_err(|e| SiError::runtime(format!("D assembly: {e:?}")))
     }
 
     /// Split slice.
@@ -1262,7 +1321,11 @@ impl Hybrid {
             for r in 0..m.nrows() {
                 for c in 0..m.ncols() {
                     if m[(r, c)] != 0.0 {
-                        trip.push(Triplet::new(self.poff[*s] + r, self.poff[*t] + c, c64::new(m[(r, c)], 0.0)));
+                        trip.push(Triplet::new(
+                            self.poff[*s] + r,
+                            self.poff[*t] + c,
+                            c64::new(m[(r, c)], 0.0),
+                        ));
                     }
                 }
             }
@@ -1277,7 +1340,8 @@ impl Hybrid {
                 trip.push(Triplet::new(self.rflip[ra], self.rflip[rb], v));
             }
         }
-        SparseColMat::try_new_from_triplets(self.p, self.p, &trip).map_err(|e| SiError::runtime(format!("S assembly: {e:?}")))
+        SparseColMat::try_new_from_triplets(self.p, self.p, &trip)
+            .map_err(|e| SiError::runtime(format!("S assembly: {e:?}")))
     }
 
     /// `J(E, γ)` of the hybrid, interface self-energies included.
@@ -1289,7 +1353,11 @@ impl Hybrid {
             }
         }
         for (s, &d) in self.dims.iter().enumerate() {
-            a.add(s, s, Mat::<f64>::from_fn(d, d, |r, q| if r == q { -e } else { 0.0 }));
+            a.add(
+                s,
+                s,
+                Mat::<f64>::from_fn(d, d, |r, q| if r == q { -e } else { 0.0 }),
+            );
         }
         // Re S and Im S pick up −Σ at the two interfaces.
         let slice_of = |g: usize| -> (usize, usize) {
@@ -1307,7 +1375,10 @@ impl Hybrid {
                         continue;
                     }
                     let (re, im) = pending.entry((s, t)).or_insert_with(|| {
-                        (Mat::<f64>::zeros(self.dims[s], self.dims[t]), Mat::<f64>::zeros(self.dims[s], self.dims[t]))
+                        (
+                            Mat::<f64>::zeros(self.dims[s], self.dims[t]),
+                            Mat::<f64>::zeros(self.dims[s], self.dims[t]),
+                        )
                     });
                     re[(r, q)] -= sigma[(x, y)].re;
                     im[(r, q)] -= sigma[(x, y)].im;
@@ -1319,8 +1390,11 @@ impl Hybrid {
             a.add(s, t, re);
             w.add(s, t, im);
         }
-        let cmap: BTreeMap<(usize, usize), Mat<f64>> =
-            self.b.iter().map(|(s, t, m)| ((*s, *t), m.clone())).collect();
+        let cmap: BTreeMap<(usize, usize), Mat<f64>> = self
+            .b
+            .iter()
+            .map(|(s, t, m)| ((*s, *t), m.clone()))
+            .collect();
         let g = gram(&cmap, &self.ev, e + gamma);
         assemble_j(&self.dims, &a, &w, &g, 4)
     }
@@ -1383,8 +1457,12 @@ impl Hybrid {
         let mark = std::time::Instant::now();
         let r = fr.ncols();
         let s = self.s_matrix(e, &sigma)?;
-        let symbolic = self.s_symbolic.clone().ok_or_else(|| SiError::runtime("S symbolic missing"))?;
-        let s_lu = Lu::try_new_with_symbolic(symbolic, s.as_ref()).map_err(|e| SiError::runtime(format!("S LU: {e:?}")))?;
+        let symbolic = self
+            .s_symbolic
+            .clone()
+            .ok_or_else(|| SiError::runtime("S symbolic missing"))?;
+        let s_lu = Lu::try_new_with_symbolic(symbolic, s.as_ref())
+            .map_err(|e| SiError::runtime(format!("S LU: {e:?}")))?;
         let mut fl = Mat::<c64>::zeros(self.p, r);
         for (a, &row) in self.bp.iter().enumerate() {
             for j in 0..r {
@@ -1426,7 +1504,11 @@ impl Hybrid {
             let proj = &rfull * &vk * vk.adjoint();
             let mut tail = rfull.clone();
             tail -= &proj;
-            trunc = if rank == r { 0.0 } else { 2.0 * s1 * fro(&tail) / g };
+            trunc = if rank == r {
+                0.0
+            } else {
+                2.0 * s1 * fro(&tail) / g
+            };
             if trunc <= goal / 2.0 || rank == r {
                 break;
             }
@@ -1438,20 +1520,30 @@ impl Hybrid {
         let vh = vk.adjoint().to_owned();
         // D − E ⪰ A(E) − E ≻ γ I on a certified energy, so the exact
         // preconditioner is a sparse Cholesky factor; failure is a refusal.
-        let mut d_mat = self.d_base.clone().ok_or_else(|| SiError::runtime("D base missing"))?;
+        let mut d_mat = self
+            .d_base
+            .clone()
+            .ok_or_else(|| SiError::runtime("D base missing"))?;
         {
             let vals = d_mat.val_mut();
             for &k in &self.d_diag {
                 vals[k] -= e;
             }
         }
-        let d_symbolic = self.d_symbolic.clone().ok_or_else(|| SiError::runtime("D symbolic missing"))?;
+        let d_symbolic = self
+            .d_symbolic
+            .clone()
+            .ok_or_else(|| SiError::runtime("D symbolic missing"))?;
         let d_lu = Llt::try_new_with_symbolic(d_symbolic, d_mat.as_ref(), Side::Lower)
             .map_err(|e| SiError::runtime(format!("D − E is not positive definite: {e:?}")))?;
         let setup_seconds = mark.elapsed().as_secs_f64();
         let mark = std::time::Instant::now();
         let q = self.q;
-        let unpack = |x: ArrayView1<f64>| Mat::<c64>::from_fn(q, rank, |i, j| c64::new(x[2 * q * j + i], x[2 * q * j + q + i]));
+        let unpack = |x: ArrayView1<f64>| {
+            Mat::<c64>::from_fn(q, rank, |i, j| {
+                c64::new(x[2 * q * j + i], x[2 * q * j + q + i])
+            })
+        };
         let pack = |m: &Mat<c64>| {
             let mut out = Array1::<f64>::zeros(2 * q * rank);
             for j in 0..rank {
@@ -1500,7 +1592,8 @@ impl Hybrid {
         let ku = k_apply(&um);
         let mut res = rr.clone();
         res -= &ku;
-        let flip_rows = |m: &Mat<c64>| Mat::<c64>::from_fn(q, m.ncols(), |i, j| m[(self.qflip[i], j)]);
+        let flip_rows =
+            |m: &Mat<c64>| Mat::<c64>::from_fn(q, m.ncols(), |i, j| m[(self.qflip[i], j)]);
         let rr_r = flip_rows(&rr);
         let um_r = flip_rows(&um);
         let mut corr = rr_r.transpose() * &um;
@@ -1534,7 +1627,13 @@ impl Hybrid {
 fn to_complex(blocks: &[(usize, usize, Mat<f64>)]) -> Vec<(usize, usize, Mat<c64>)> {
     blocks
         .iter()
-        .map(|(s, t, m)| (*s, *t, Mat::<c64>::from_fn(m.nrows(), m.ncols(), |i, j| c64::new(m[(i, j)], 0.0))))
+        .map(|(s, t, m)| {
+            (
+                *s,
+                *t,
+                Mat::<c64>::from_fn(m.nrows(), m.ncols(), |i, j| c64::new(m[(i, j)], 0.0)),
+            )
+        })
         .collect()
 }
 
@@ -1594,7 +1693,8 @@ pub fn wing_direct(h: &Hybrid, e: f64) -> Result<(Mat<c64>, Mat<f64>), SiError> 
         }
     }
     let mut z = cfull.clone();
-    a.partial_piv_lu().solve_in_place_with_conj(Conj::No, z.as_mut());
+    a.partial_piv_lu()
+        .solve_in_place_with_conj(Conj::No, z.as_mut());
     let sigma = cfull.transpose() * &z;
     let x = Mat::<c64>::from_fn(n, m, |i, j| z[(i, j)] * (2.0 * w[i]).sqrt());
     let f = x.adjoint() * &x;
@@ -1656,7 +1756,9 @@ pub fn local_closed_check(
         off += b.ncols();
     }
     let probe = Mat::<f64>::from_fn(n - lo, total, |r, q| c[(r, q)] / (eig[r] - e_ref));
-    let svd = probe.svd().map_err(|e| SiError::runtime(format!("local SVD: {e:?}")))?;
+    let svd = probe
+        .svd()
+        .map_err(|e| SiError::runtime(format!("local SVD: {e:?}")))?;
     let keep = (k.saturating_sub(m)).min(n - lo);
     let v = cols(&svd.U().to_owned(), 0..keep);
     let d: Vec<f64> = eig.iter().map(|x| x - e).collect();
@@ -1676,7 +1778,8 @@ pub mod cci_potlibc {
 
     type Create = unsafe extern "C" fn(*const c_char, *mut *mut std::ffi::c_void) -> c_int;
     type Destroy = unsafe extern "C" fn(*mut std::ffi::c_void);
-    type Evaluate = unsafe extern "C" fn(*mut std::ffi::c_void, usize, *const f64, *mut f64, *mut f64) -> c_int;
+    type Evaluate =
+        unsafe extern "C" fn(*mut std::ffi::c_void, usize, *const f64, *mut f64, *mut f64) -> c_int;
 
     /// One potlibc handle on a surface.
     pub struct Potlibc {
@@ -1708,7 +1811,9 @@ pub mod cci_potlibc {
             let mut handle = std::ptr::null_mut();
             let status = unsafe { create(id.as_ptr(), &mut handle) };
             if status != 0 || handle.is_null() {
-                return Err(SiError::runtime(format!("potlibc_create({surface}) status {status}")));
+                return Err(SiError::runtime(format!(
+                    "potlibc_create({surface}) status {status}"
+                )));
             }
             Ok(Self {
                 _lib: lib,
@@ -1729,9 +1834,19 @@ pub mod cci_potlibc {
             if count == 0 {
                 return Ok(e);
             }
-            let status = unsafe { (self.evaluate)(self.handle, count, x.as_ptr(), e.as_mut_ptr(), std::ptr::null_mut()) };
+            let status = unsafe {
+                (self.evaluate)(
+                    self.handle,
+                    count,
+                    x.as_ptr(),
+                    e.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
             if status != 0 {
-                return Err(SiError::runtime(format!("potlibc_evaluate status {status}")));
+                return Err(SiError::runtime(format!(
+                    "potlibc_evaluate status {status}"
+                )));
             }
             Ok(e)
         }
@@ -1799,10 +1914,15 @@ pub mod cci_potlibc {
                 surface_id: id,
             };
             let bytes = unsafe {
-                std::slice::from_raw_parts((&config as *const PotlConfig).cast::<u8>(), std::mem::size_of::<PotlConfig>())
+                std::slice::from_raw_parts(
+                    (&config as *const PotlConfig).cast::<u8>(),
+                    std::mem::size_of::<PotlConfig>(),
+                )
             };
             let engine = unsafe { rgpot_core::engine::EnginePotential::load(library, bytes) }
-                .map_err(|e| SiError::runtime(format!("load rgpot engine {}: {e}", library.display())))?;
+                .map_err(|e| {
+                    SiError::runtime(format!("load rgpot engine {}: {e}", library.display()))
+                })?;
             Ok(Self { engine })
         }
 
@@ -1812,7 +1932,10 @@ pub mod cci_potlibc {
         ///
         /// An engine evaluation failure.
         pub fn skewed(&mut self, xs: &[f64], ys: &[f64]) -> Result<Vec<f64>, SiError> {
-            let cart: Vec<f64> = collinear_bohr(xs, ys).iter().map(|v| v * BOHR_TO_ANGSTROM).collect();
+            let cart: Vec<f64> = collinear_bohr(xs, ys)
+                .iter()
+                .map(|v| v * BOHR_TO_ANGSTROM)
+                .collect();
             let z = [1i32, 1, 1];
             let cell = [100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 100.0];
             let n = xs.len();
@@ -1913,9 +2036,18 @@ mod tests {
         let full = full_slab(&d);
         let e = 0.15;
         let p = full.eval(e);
-        let plain = ChannelBasis::build(&d, 4, 4, 0.05).unwrap().reduced(&d).eval(e);
-        let enriched = ChannelBasis::build(&d, 2, 4, 0.05).unwrap().reduced(&d).eval(e);
-        assert!((enriched - p).abs() < (plain - p).abs(), "{p} {plain} {enriched}");
+        let plain = ChannelBasis::build(&d, 4, 4, 0.05)
+            .unwrap()
+            .reduced(&d)
+            .eval(e);
+        let enriched = ChannelBasis::build(&d, 2, 4, 0.05)
+            .unwrap()
+            .reduced(&d)
+            .eval(e);
+        assert!(
+            (enriched - p).abs() < (plain - p).abs(),
+            "{p} {plain} {enriched}"
+        );
     }
 
     #[test]
@@ -1977,9 +2109,12 @@ mod tests {
         let b = qm.transpose() * &h * &pm;
         let dd = qm.transpose() * &h * &qm;
         let mut sib = b.transpose().to_owned();
-        s.partial_piv_lu().solve_in_place_with_conj(Conj::No, sib.as_mut());
+        s.partial_piv_lu()
+            .solve_in_place_with_conj(Conj::No, sib.as_mut());
         let k = &dd - &b * &sib;
-        let herm = Mat::<f64>::from_fn(k.nrows(), k.ncols(), |i, j| 0.5 * (k[(i, j)].re + k[(j, i)].re));
+        let herm = Mat::<f64>::from_fn(k.nrows(), k.ncols(), |i, j| {
+            0.5 * (k[(i, j)].re + k[(j, i)].re)
+        });
         let ev = herm.self_adjoint_eigenvalues(Side::Lower).unwrap();
         let min = ev.iter().copied().fold(f64::INFINITY, f64::min);
         assert!(min >= row.gamma * (1.0 - 1e-9), "{min} < {}", row.gamma);
@@ -1996,7 +2131,10 @@ mod tests {
             let truth = full.eval(e);
             let row = hy.solve(e, 1e-6).unwrap();
             let enc = row.enclosure;
-            assert!(enc.lower <= truth && truth <= enc.upper, "{e}: {truth} not in {enc:?}");
+            assert!(
+                enc.lower <= truth && truth <= enc.upper,
+                "{e}: {truth} not in {enc:?}"
+            );
             assert!((enc.upper - enc.center) <= 1e-5 * truth, "{enc:?}");
             let (sd, _) = wing_direct(&hy, e).unwrap();
             let (sq, _) = hy.wing(e).unwrap();

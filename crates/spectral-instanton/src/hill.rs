@@ -1248,6 +1248,7 @@ fn third_order_cached(
     (2.0 * acc) / 3.0
 }
 
+#[cfg(test)]
 fn diagram_matsubara_bound(
     hat: &[Complex<f64>],
     nq: usize,
