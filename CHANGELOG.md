@@ -4,6 +4,19 @@ The notes are built from `newsfragments/` with towncrier.
 
 <!-- towncrier release notes start -->
 
+## spectral-instanton 0.10.0 (2026-12-11)
+
+### Features
+
+- Add response-enriched passive channels for finite-difference complex absorbing potential scattering (`cci_channels`) and a global coherent-channel error enclosure (`coherent_certificate`). Weighted Haynsworth inertia and dyadic energy panels certify the omitted resolvent. Directed-rounding intervals verify the inertia of the represented matrix. Exact optical QR elimination removes the wings, and a primal-dual bound carries the transmission error through Simpson weights to thermal rate intervals. `si-cci-certificate` reproduces the CCI H3 evidence on the potlibc `cci` surface, directly or through rgpot's potlibc engine. A whole-grid sparse direct flux (`FullSparse`) serves as a same-problem baseline. A composite Clenshaw–Curtis rule from gauss-jacobi-quad (`clenshaw_curtis_rule`, `rule_rates`) carries the certificate onto a rule whose energy-quadrature error is below the certified bounds.
+- Add `cci_optical_bounds` with model-free certified bounds for coherent-channel scattering: positive optical trace tail bounds and gap-weighted Combes–Thomas FD4 locality slopes (`schur_resolvent_bound`, `positive_optical_tail_bound`, `combes_thomas_fd4_slope`, `combes_thomas_fd4_gamma`), matrix-free Chebyshev minimax high-complement inversion (`ChebMinimaxInverse`), graph-block two-block M-matrix majorants and telescoping energy-jet response vectors (`TwoBlockMajorant`, `nested_optical_trace_enclosure`, `energy_jet_coefficients`), `O(n log n)` exact nearest-pole lower-envelope Voronoi meshes and composite Gauss–Legendre quadrature (`nearest_pole_cells`, `pole_metric_mesh`, `pole_metric_quadrature`), variable-shift Cayley–Stein absorption enclosures (`cayley_absorption_bracket`), and adaptive Cauchy-disk upper-contour quadrature with signed separator-flux dual ADI brackets (`validated_window_contour`, `signed_hermitian_split`, `separator_flux_bracket`).
+- Add LAPACK thin QR (`linalg::qr_thin`) and optimize `linalg::singular_vector_residual` to a single BLAS GEMM; accelerate `tensor_prefix` via thin-QR left-orthogonalization, BLAS GEMM contractions, and direct `O(m d²)` CP vector transport; accelerate `hill` via split real/imaginary BLAS harmonic rotations cached across mode trials, symmetric BLAS third-order diagram contraction, and hoisted `O(modes · nmax · d²)` Matsubara bound evaluation.
+
+### Fixes
+
+- Re-export `INTERMEDIATE_RUNG_FACTOR`, `intermediate_rung_factor`, `set_intermediate_rung_factor`, and `set_intermediate_rungs` at the crate root, gate optional `sha2` behind the `capnp-wire` feature, and resolve formatting, dead-code, and clippy warnings across `spectral-instanton` and `generic-pes-rate`.
+
+
 ## spectral-instanton 0.9.0 (2026-12-11)
 
 ### Features
