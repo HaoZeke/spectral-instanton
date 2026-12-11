@@ -6,15 +6,17 @@
 //!      nonperturbative relaxed reduced-action crossover (Berglund–Gentz / Schomerus–Sieber).
 
 use serde_json::{json, Value};
-use spectral_instanton::feshbach::eliminate_hill_samples;
+use spectral_instanton::certified_orbit::{certify_radii_polynomial, dwr_output_correction};
+use spectral_instanton::feshbach::{eliminate_hill_samples, signed_factor_coupling};
 use spectral_instanton::log_jet::{
-    eliminate_chain_sequential, eliminate_chain_tree, naive_block_diagonal_nlo, ChainNloProblem,
-    LogJet,
+    chaos_norm_sq, eliminate_chain_sequential, eliminate_chain_tree, naive_block_diagonal_nlo,
+    nelson_intermediate_q_bound, on_shell_temporal_nlo, ChainNloProblem, LogJet, TelescopingLedger,
 };
 use spectral_instanton::soft_mode::{
     lyapunov_schmidt_quartic, lyapunov_schmidt_via_log_jet, CoupledSaddleSoftMode,
     EckartSoftModeModel,
 };
+use spectral_instanton::{dense_solve, eigvalsh_values, InvertedBarrier};
 use std::f64::consts::PI;
 
 struct Lcg(u64);
@@ -70,6 +72,18 @@ fn random_jet(rng: &mut Lcg, n: usize) -> LogJet {
         jet.q[k] = sym;
     }
     jet
+}
+
+fn random_precision(rng: &mut Lcg, n: usize) -> Vec<f64> {
+    let b: Vec<f64> = (0..n * n).map(|_| rng.next()).collect();
+    let mut h = vec![0.0; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            h[i * n + j] = (0..n).map(|k| b[i * n + k] * b[j * n + k]).sum::<f64>() * 0.5;
+        }
+        h[i * n + i] += 1.5;
+    }
+    h
 }
 
 fn random_pd(rng: &mut Lcg, d: usize, shift: f64) -> Vec<f64> {
@@ -346,12 +360,220 @@ fn run_soft_mode_record() -> Value {
     })
 }
 
+fn run_telescoping_compression_record() -> Value {
+    let mut rng = Lcg(77);
+    let n = 4usize;
+    let h0 = random_precision(&mut rng, n);
+    let exact0 = random_jet(&mut rng, n);
+    let gamma_exact = exact0.nlo(&h0).expect("exact nlo");
+
+    let mut ledger = TelescopingLedger::new();
+    let mut comp0 = exact0.clone();
+    for x in comp0.p[3].iter_mut().chain(comp0.q[4].iter_mut()) {
+        if x.abs() < 0.08 {
+            *x = 0.0;
+        }
+    }
+    let cb1 = ledger
+        .record("stage1_4var", &exact0, &comp0, &h0)
+        .expect("stage1");
+    let e1_exact = exact0.eliminate(&h0, &[0, 1, 2]).expect("e1 exact");
+    let e1_comp = comp0.eliminate(&h0, &[0, 1, 2]).expect("e1 comp");
+
+    let q_diff: Vec<Vec<f64>> = e1_exact
+        .jet
+        .q
+        .iter()
+        .zip(&e1_comp.jet.q)
+        .map(|(a, b)| a.iter().zip(b).map(|(x, y)| x - y).collect())
+        .collect();
+    let actual_q_l2 = chaos_norm_sq(&q_diff, 3, &e1_exact.schur)
+        .expect("q diff norm")
+        .sqrt();
+    let nelson_bound = nelson_intermediate_q_bound(&cb1);
+
+    let mut comp1 = e1_comp.jet.clone();
+    for x in comp1.p[3].iter_mut().chain(comp1.q[4].iter_mut()) {
+        if x.abs() < 0.06 {
+            *x = 0.0;
+        }
+    }
+    let cb2 = ledger
+        .record("stage2_3var", &e1_comp.jet, &comp1, &e1_comp.schur)
+        .expect("stage2");
+    let gamma_comp = comp1.nlo(&e1_comp.schur).expect("comp nlo");
+
+    json!({
+        "gamma_exact": gamma_exact,
+        "gamma_compressed": gamma_comp,
+        "actual_gamma_error": (gamma_exact - gamma_comp).abs(),
+        "telescoping_bound": ledger.total_bound(),
+        "stage1_bound": cb1.bound,
+        "stage2_bound": cb2.bound,
+        "stage1_actual_q_l2": actual_q_l2,
+        "stage1_nelson_q_bound": nelson_bound,
+    })
+}
+
+fn run_signed_factor_and_dwr_record() -> Value {
+    // 1. Eigenvector-free signed-factor coupling on an indefinite near-degenerate Schur block.
+    let r = 3usize;
+    let s_tilde = vec![-0.8, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 + 1e-6];
+    let delta_s = vec![
+        0.004, -0.007, 0.003, -0.007, 0.005, 0.009, 0.003, 0.009, -0.006,
+    ];
+    let delta_evals = eigvalsh_values(&delta_s, r).expect("delta evals");
+    let delta_norm = delta_evals.iter().fold(0.0_f64, |acc, x| acc.max(x.abs()));
+    let cpl = signed_factor_coupling(&s_tilde, r, delta_norm).expect("signed factor");
+
+    // 2. Radii-polynomial validated orbit + DWR output-specific correction on a 2D saddle.
+    let action_2d = |x: [f64; 2]| -> (f64, [f64; 2], [f64; 4], f64, [f64; 2]) {
+        let (x0, x1) = (x[0], x[1]);
+        let s = -0.6 * x0 * x0 + 1.4 * x1 * x1 + 0.15 * x0.powi(3) + 0.25 * x0 * x1 * x1
+            - 0.12 * x0
+            + 0.18 * x1;
+        let g = [
+            -1.2 * x0 + 0.45 * x0 * x0 + 0.25 * x1 * x1 - 0.12,
+            2.8 * x1 + 0.5 * x0 * x1 + 0.18,
+        ];
+        let h00 = -1.2 + 0.9 * x0;
+        let h01 = 0.5 * x1;
+        let h11 = 2.8 + 0.5 * x0;
+        let h = [h00, h01, h01, h11];
+        let det = h00 * h11 - h01 * h01;
+        let a = -0.5 * det.abs().ln();
+        let ddet_0 = 0.9 * h11 + 0.5 * h00;
+        let ddet_1 = -h01;
+        let grad_a = [-0.5 * ddet_0 / det, -0.5 * ddet_1 / det];
+        (s, g, h, a, grad_a)
+    };
+    let mut x_star = [0.0, 0.0];
+    for _ in 0..30 {
+        let (_, g, h, _, _) = action_2d(x_star);
+        let step = dense_solve(&h, 2, &g).expect("newton");
+        x_star[0] -= step[0];
+        x_star[1] -= step[1];
+    }
+    let (s_star, _, _, a_star, _) = action_2d(x_star);
+    let x = [x_star[0] + 0.008, x_star[1] - 0.006];
+    let true_dist = ((x[0] - x_star[0]).powi(2) + (x[1] - x_star[1]).powi(2)).sqrt();
+    let (s0, res, h, a0, grad_a) = action_2d(x);
+    let h_inv_r = dense_solve(&h, 2, &res).expect("h_inv_r");
+    let y_bound = (h_inv_r[0] * h_inv_r[0] + h_inv_r[1] * h_inv_r[1]).sqrt();
+    let hess_lip_m = 1.1;
+    let evals = eigvalsh_values(&h, 2).expect("h evals");
+    let inv_h_norm = 1.0 / evals.iter().fold(f64::INFINITY, |acc, v| acc.min(v.abs()));
+    let cert = certify_radii_polynomial(y_bound, 0.0, inv_h_norm * hess_lip_m).expect("radii cert");
+    let dwr = dwr_output_correction(s0, a0, &res, &h, &grad_a, hess_lip_m, 1.0, cert.rho_min)
+        .expect("dwr");
+
+    json!({
+        "signed_factor": {
+            "delta_norm": delta_norm,
+            "f_norm_bound": cpl.f_norm_bound,
+            "t_norm": cpl.t_norm,
+            "factor_error_bound": cpl.factor_error_bound,
+            "near_degeneracy_gap": 1e-6,
+        },
+        "radii_and_dwr": {
+            "true_orbit_dist": true_dist,
+            "rho_min": cert.rho_min,
+            "rho_max": cert.rho_max,
+            "contraction": cert.contraction,
+            "raw_action_error": (s_star - s0).abs(),
+            "dwr_action_error": (s_star - dwr.s_corr).abs(),
+            "dwr_action_bound": dwr.s_error_bound,
+            "raw_logamp_error": (a_star - a0).abs(),
+            "dwr_logamp_error": (a_star - dwr.a_corr).abs(),
+            "dwr_logamp_bound": dwr.a_error_bound,
+        }
+    })
+}
+
+fn run_temporal_inversion_record() -> Value {
+    let mut rng = Lcg(131);
+    let n = 4usize;
+    let mut h = random_precision(&mut rng, n);
+    h[(n - 1) * n + (n - 1)] = -2.4;
+    let mut jet = random_jet(&mut rng, n);
+    jet.p[0].fill(0.0);
+    jet.p[2].fill(0.0);
+    jet.q[1].fill(0.0);
+    jet.q[3].fill(0.0);
+    let joint_gamma = jet.nlo(&h).expect("joint nlo");
+    let two_solve = on_shell_temporal_nlo(&jet, &h).expect("two-solve temporal");
+    json!({
+        "spatial_dim": n - 1,
+        "f2": two_solve.f2,
+        "f3": two_solve.f3,
+        "f4": two_solve.f4,
+        "gamma_canonical": two_solve.gamma_canonical,
+        "gamma_time": two_solve.gamma_time,
+        "gamma_two_solve": two_solve.gamma_total,
+        "gamma_joint": joint_gamma,
+        "abs_diff": (two_solve.gamma_total - joint_gamma).abs(),
+    })
+}
+
+fn run_moment_tomography_record() -> Value {
+    // Asymmetric barrier x_±(t) = ±t + c t², c = 0.3, V‡ = 2.0.
+    // Computed via 64-node midpoint-sin quadrature (identical to family_inversion tests).
+    let c = 0.3_f64;
+    let barrier = 2.0_f64;
+    let xp = |t: f64| (t + c * t * t, 1.0 + 2.0 * c * t, 2.0 * c);
+    let xm = |t: f64| (-t + c * t * t, -1.0 + 2.0 * c * t, 2.0 * c);
+    let n_ang = 256usize;
+    let mut orbits = Vec::new();
+    for k in 0..=24 {
+        let big_t = (std::f64::consts::FRAC_PI_2 * k as f64 / 24.0).sin();
+        let (mut tau, mut j1, mut h) = (0.0, 0.0, 0.0);
+        let dphi = std::f64::consts::FRAC_PI_2 / n_ang as f64;
+        for m in 0..n_ang {
+            let ang = (m as f64 + 0.5) * dphi;
+            let tt = big_t * ang.sin();
+            let (p, p1, p2) = xp(tt);
+            let (mm, m1, m2) = xm(tt);
+            tau += dphi * (p1 - m1);
+            j1 += dphi * (p * p1 - mm * m1);
+            let st = 2.0 / p1 - 2.0 * tt * p2 / (p1 * p1) - 2.0 / m1 + 2.0 * tt * m2 / (m1 * m1);
+            h -= dphi * st;
+        }
+        let r2 = std::f64::consts::SQRT_2;
+        orbits.push((-big_t * big_t, r2 * tau, r2 * h, r2 * j1));
+    }
+    let inv = InvertedBarrier::from_orbit_moments(&orbits, Some((barrier, 0.0)))
+        .expect("moment inversion");
+    let truth = |x: f64| {
+        let t = if x >= 0.0 {
+            (-1.0 + (1.0 + 4.0 * c * x).sqrt()) / (2.0 * c)
+        } else {
+            (1.0 - (1.0 + 4.0 * c * x).sqrt()) / (2.0 * c)
+        };
+        barrier - t * t
+    };
+    let probes = [-0.6, -0.3, -0.1, 0.05, 0.4, 0.9, 1.2];
+    let max_potential_err = probes
+        .iter()
+        .map(|&x| (inv.potential(x) - truth(x)).abs())
+        .fold(0.0_f64, f64::max);
+    json!({
+        "orbits": orbits.len(),
+        "asymmetry": inv.asymmetry,
+        "curvature_residual": inv.curvature_residual,
+        "max_potential_error": max_potential_err,
+    })
+}
+
 fn main() {
     let record = json!({
-        "schema": "spectral-instanton.disciplinary-transfers.v1",
+        "schema": "spectral-instanton.disciplinary-transfers.v2",
         "feshbach_schur": run_feshbach_record(),
         "wiener_chaos_elimination": run_wiener_chaos_record(),
         "soft_mode_crossover": run_soft_mode_record(),
+        "telescoping_compression": run_telescoping_compression_record(),
+        "signed_factor_and_dwr": run_signed_factor_and_dwr_record(),
+        "temporal_inversion_nlo": run_temporal_inversion_record(),
+        "moment_abel_tomography": run_moment_tomography_record(),
     });
     println!(
         "{}",

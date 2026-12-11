@@ -109,6 +109,7 @@ pub mod tensor_prefix;
 pub mod log_jet;
 pub mod feshbach;
 pub mod soft_mode;
+pub mod certified_orbit;
 pub mod symbol_tail;
 mod matched_molecule;
 mod matched_thermal;

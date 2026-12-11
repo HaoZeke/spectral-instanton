@@ -365,6 +365,76 @@ fn transpose(a: &[f64], m: usize, n: usize) -> Vec<f64> {
     out
 }
 
+/// Eigenvector-free signed covariance-factor coupling on a perturbed signed
+/// Schur complement `S = S̃ + ΔS` with `‖ΔS‖₂ ≤ δ_S < g = σ_min(S̃)`.
+///
+/// Factoring `S̃⁻¹ = L J Lᵀ` (`J = diag(±1)`) and setting `T = L J^{1/2}`
+/// (real columns for `J_a = +1`, purely imaginary columns for `J_a = −1`),
+/// `Tᵀ S T = I + F` with `F = Tᵀ ΔS T` satisfies `‖F‖₂ ≤ δ_S / g < 1`, so
+/// the exact formal covariance factor `T (I + F)^{-1/2}` is analytic without
+/// differentiating eigenvectors across near-degeneracies and obeys
+/// `‖T (I + F)^{-1/2} − T‖₂ ≤ ‖T‖₂ [(1 − δ_S / g)^{-1/2} − 1]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SignedFactorCoupling {
+    /// Dimension `r` of the retained Schur block.
+    pub r: usize,
+    /// Signs `J_a ∈ {−1, +1}` of the eigenvalues of `S̃`.
+    pub signs: Vec<i8>,
+    /// Real magnitude factor `L` (`r × r`, row-major) with `S̃⁻¹ = L J Lᵀ`.
+    pub factor_l: Vec<f64>,
+    /// Spectral norm `‖T‖₂ = ‖L‖₂ = g^{-1/2}`.
+    pub t_norm: f64,
+    /// Dimensionless coupling ratio `ρ = δ_S / g < 1` bounding `‖F‖₂`.
+    pub f_norm_bound: f64,
+    /// Certified factor-difference bound `‖T (I + F)^{-1/2} − T‖₂ ≤ ‖T‖₂ [(1 − ρ)^{-1/2} − 1]`.
+    pub factor_error_bound: f64,
+}
+
+/// Construct the signed covariance factor `T = L J^{1/2}` of `S̃` and certify
+/// its perturbation bound against any symmetric `S` with `‖S − S̃‖₂ ≤ schur_error`.
+pub fn signed_factor_coupling(
+    s_tilde: &[f64],
+    r: usize,
+    schur_error: f64,
+) -> Result<SignedFactorCoupling, SiError> {
+    if r == 0
+        || s_tilde.len() != r * r
+        || !schur_error.is_finite()
+        || schur_error < 0.0
+        || s_tilde.iter().any(|x| !x.is_finite())
+    {
+        return Err(SiError::value("invalid signed_factor_coupling input"));
+    }
+    let (evals, evecs) = linalg::eigh(s_tilde, r)?;
+    let gap = evals.iter().fold(f64::INFINITY, |g, x| g.min(x.abs()));
+    if !gap.is_finite() || gap <= schur_error || gap == 0.0 {
+        return Err(SiError::runtime(
+            "signed_factor_coupling requires gap > schur_error",
+        ));
+    }
+    let mut signs = Vec::with_capacity(r);
+    let mut factor_l = vec![0.0; r * r];
+    for a in 0..r {
+        let lam = evals[a];
+        signs.push(if lam < 0.0 { -1 } else { 1 });
+        let inv_sqrt = 1.0 / lam.abs().sqrt();
+        for i in 0..r {
+            factor_l[i * r + a] = evecs[i * r + a] * inv_sqrt;
+        }
+    }
+    let t_norm = 1.0 / gap.sqrt();
+    let f_norm_bound = schur_error / gap;
+    let factor_error_bound = t_norm * ((1.0 - f_norm_bound).powf(-0.5) - 1.0);
+    Ok(SignedFactorCoupling {
+        r,
+        signs,
+        factor_l,
+        t_norm,
+        f_norm_bound,
+        factor_error_bound,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,5 +636,120 @@ mod tests {
             // High-low coupling shifts ln|det S| relative to bare retained block A.
             assert!(hf.schur_coupling_log_det_shift.abs() > 1e-6);
         }
+    }
+
+    #[test]
+    fn signed_factor_coupling_bounds_indefinite_near_degenerate_schur_without_eigenvector_tracking()
+    {
+        // Indefinite 3x3 Schur block with near-degenerate positive eigenvalues (1.0, 1.0 + 1e-6)
+        // and one negative saddle mode (-0.8): eigenvector derivatives blow up as 1e6, yet
+        // the complex-symmetric factor T (I + F)^{-1/2} stays smooth and obeys its bound.
+        let r = 3;
+        let s_tilde = vec![-0.8, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 + 1e-6];
+        let delta_s = vec![
+            0.004, -0.007, 0.003, -0.007, 0.005, 0.009, 0.003, 0.009, -0.006,
+        ];
+        let delta_norm = sym_norm2(&delta_s, r).unwrap();
+        let cpl = signed_factor_coupling(&s_tilde, r, delta_norm).unwrap();
+        assert_eq!(cpl.signs, vec![-1, 1, 1]);
+        assert!(cpl.f_norm_bound < 0.05);
+
+        // Compute complex matrix F = T^T ΔS T directly (T_a = L_a for J=+1, i L_a for J=-1)
+        // and evaluate exact binomial series (I + F)^{-1/2} - I to 30 terms.
+        let mut f_re = vec![0.0; r * r];
+        let mut f_im = vec![0.0; r * r];
+        for a in 0..r {
+            for b in 0..r {
+                let mut s = 0.0;
+                for i in 0..r {
+                    for j in 0..r {
+                        s += cpl.factor_l[i * r + a] * delta_s[i * r + j] * cpl.factor_l[j * r + b];
+                    }
+                }
+                match (cpl.signs[a], cpl.signs[b]) {
+                    (1, 1) => f_re[a * r + b] = s,
+                    (-1, -1) => f_re[a * r + b] = -s,
+                    _ => f_im[a * r + b] = s,
+                }
+            }
+        }
+        // Series sum_{k>=1} binom(-1/2, k) F^k; compute Frobenius norm of T * diff (>= spectral norm).
+        let mut pow_re = f_re.clone();
+        let mut pow_im = f_im.clone();
+        let mut acc_re = vec![0.0; r * r];
+        let mut acc_im = vec![0.0; r * r];
+        let mut coeff = -0.5;
+        for k in 1..=30 {
+            for idx in 0..r * r {
+                acc_re[idx] += coeff * pow_re[idx];
+                acc_im[idx] += coeff * pow_im[idx];
+            }
+            let mut next_re = vec![0.0; r * r];
+            let mut next_im = vec![0.0; r * r];
+            for i in 0..r {
+                for j in 0..r {
+                    for l in 0..r {
+                        next_re[i * r + j] += pow_re[i * r + l] * f_re[l * r + j]
+                            - pow_im[i * r + l] * f_im[l * r + j];
+                        next_im[i * r + j] += pow_re[i * r + l] * f_im[l * r + j]
+                            + pow_im[i * r + l] * f_re[l * r + j];
+                    }
+                }
+            }
+            pow_re = next_re;
+            pow_im = next_im;
+            coeff *= (-0.5 - k as f64) / ((k + 1) as f64);
+        }
+        // Multiply by T = L J^{1/2} on the left and verify ‖T ((I+F)^{-1/2} - I)‖_2 <= bound.
+        let mut td_re = vec![0.0; r * r];
+        let mut td_im = vec![0.0; r * r];
+        for i in 0..r {
+            for j in 0..r {
+                for a in 0..r {
+                    let l_ia = cpl.factor_l[i * r + a];
+                    if cpl.signs[a] == 1 {
+                        td_re[i * r + j] += l_ia * acc_re[a * r + j];
+                        td_im[i * r + j] += l_ia * acc_im[a * r + j];
+                    } else {
+                        td_re[i * r + j] -= l_ia * acc_im[a * r + j];
+                        td_im[i * r + j] += l_ia * acc_re[a * r + j];
+                    }
+                }
+            }
+        }
+        // Exact spectral norm via largest singular value of Hermitian (T Δ)† (T Δ) -> upper-bounded
+        // by Frobenius norm, and even better compute exact Hermitian gram matrix norm via 2r×2r real eigh.
+        let mut g_re = vec![0.0; r * r];
+        let mut g_im = vec![0.0; r * r];
+        for i in 0..r {
+            for j in 0..r {
+                for k in 0..r {
+                    g_re[i * r + j] +=
+                        td_re[k * r + i] * td_re[k * r + j] + td_im[k * r + i] * td_im[k * r + j];
+                    g_im[i * r + j] +=
+                        td_re[k * r + i] * td_im[k * r + j] - td_im[k * r + i] * td_re[k * r + j];
+                }
+            }
+        }
+        let mut real_gram = vec![0.0; 4 * r * r];
+        for i in 0..r {
+            for j in 0..r {
+                real_gram[i * (2 * r) + j] = g_re[i * r + j];
+                real_gram[i * (2 * r) + (r + j)] = -g_im[i * r + j];
+                real_gram[(r + i) * (2 * r) + j] = g_im[i * r + j];
+                real_gram[(r + i) * (2 * r) + (r + j)] = g_re[i * r + j];
+            }
+        }
+        let evals = linalg::eigvalsh(&real_gram, 2 * r).unwrap();
+        let actual_norm2 = evals
+            .iter()
+            .fold(0.0_f64, |acc, x| acc.max(x.max(0.0)))
+            .sqrt();
+        assert!(
+            actual_norm2 <= cpl.factor_error_bound * (1.0 + 1e-12),
+            "actual={actual_norm2} > bound={}",
+            cpl.factor_error_bound
+        );
+        assert!(actual_norm2 > 0.1 * cpl.factor_error_bound);
     }
 }

@@ -515,6 +515,299 @@ pub fn compression_bound(
     })
 }
 
+/// Nelson (1973) Gaussian hypercontractivity intermediate `L²` bound on the
+/// retained quartic polynomial `Q'` after conditional elimination when `P` has
+/// degree `≤ 3` (`‖p‖₄ ≤ 3^{3/2} ‖p‖₂`, giving the exact theorem constant `3³ = 27`):
+///
+/// ```text
+/// ‖Q' − Q̃'‖₂ ≤ e₂ + 27 e₁ (‖P‖₂ + ‖P̃‖₂).
+/// ```
+pub fn nelson_intermediate_q_bound(cb: &CompressionBound) -> f64 {
+    cb.e2 + 27.0 * cb.e1 * (cb.norm_p + cb.norm_p_tilde)
+}
+
+/// One compression stage inside a multi-step elimination tree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TelescopingStage {
+    /// Human-readable label for the truncation site.
+    pub stage: String,
+    /// Local chaos-norm compression bound in the retained Gaussian at this stage.
+    pub compression: CompressionBound,
+    /// Nelson intermediate `L²` bound `e₂ + 27 e₁ (‖P‖₂ + ‖P̃‖₂)`.
+    pub nelson_q_bound: f64,
+}
+
+/// Dimension-free telescoping compression ledger across an arbitrary sequence
+/// of exact conditional Gaussian eliminations interspersed with polynomial
+/// truncations.
+///
+/// Because exact elimination leaves `J(P, Q) = E Q + ½ Var P` strictly
+/// invariant, the global error in the final NLO coefficient is bounded by the
+/// plain sum of the per-truncation bounds with no depth-dependent amplification:
+///
+/// ```text
+/// |Γ_exact − Γ_compressed| ≤ Σ_i [e_{2,i} + ½ e_{1,i} (M_i + M̃_i)].
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TelescopingLedger {
+    pub stages: Vec<TelescopingStage>,
+}
+
+impl TelescopingLedger {
+    pub fn new() -> Self {
+        Self { stages: Vec::new() }
+    }
+
+    /// Record a truncation from `exact` to `compressed` in retained precision `h`.
+    pub fn record(
+        &mut self,
+        stage: impl Into<String>,
+        exact: &LogJet,
+        compressed: &LogJet,
+        h: &[f64],
+    ) -> Result<CompressionBound, SiError> {
+        let cb = compression_bound(exact, compressed, h)?;
+        let nelson_q_bound = nelson_intermediate_q_bound(&cb);
+        self.stages.push(TelescopingStage {
+            stage: stage.into(),
+            compression: cb.clone(),
+            nelson_q_bound,
+        });
+        Ok(cb)
+    }
+
+    /// Global depth-free telescoping upper bound on `|Γ_exact − Γ_compressed|`.
+    pub fn total_bound(&self) -> f64 {
+        self.stages.iter().map(|s| s.compression.bound).sum()
+    }
+}
+
+/// Result of the two-solve on-shell temporal reduction for a joint space–time
+/// action `S(q, τ)` (`q ∈ ℝ^m`, scalar `τ`), computing `F''`, `F'''`, `F''''`,
+/// log-determinant derivatives `(b₁, b₂)`, canonical `Γ_c`, and temporal `Γ_time`
+/// without any finite difference in period `τ`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnShellTemporalNlo {
+    /// On-shell tangent `z = dq_*/dτ = −G b`.
+    pub z_tangent: Vec<f64>,
+    /// Second on-shell derivative `y = d²q_*/dτ² = −G w`.
+    pub y_accel: Vec<f64>,
+    /// On-shell Schur second derivative `F'' = c − bᵀ G b`.
+    pub f2: f64,
+    /// On-shell third derivative `F'''`.
+    pub f3: f64,
+    /// On-shell fourth derivative `F'''' = S^{(4)}[u⁴] − 3 wᵀ G w`.
+    pub f4: f64,
+    /// First derivative of the leading spatial log-amplitude `b₁ = (ln B)' = −½ tr(G Ḣ)`.
+    pub b1: f64,
+    /// Second derivative of the leading spatial log-amplitude `b₂ = (ln B)'' = −½ [tr(G Ḧ) − tr(G Ḣ G Ḣ)]`.
+    pub b2: f64,
+    /// Canonical spatial NLO `Γ_c` at fixed `τ`.
+    pub gamma_canonical: f64,
+    /// Scalar temporal NLO `Γ_time = scalar_nlo(F'', F''', F'''', b₁, b₂)`.
+    pub gamma_time: f64,
+    /// Total joint NLO `Γ_c + Γ_time`.
+    pub gamma_total: f64,
+}
+
+/// Evaluate the two-solve on-shell temporal inversion of a joint `(q, τ)` action
+/// where `q` occupies indices `0..m` and `τ` occupies index `m` in the
+/// `(m + 1)`-variable joint Hessian `h_joint` and `LogJet` `jet_joint`
+/// (with constant bare amplitude, `p[1] = 0`, `q[2] = 0`).
+///
+/// Uses only two `m × m` solves `z = −G b` and `y = −G w` to construct
+/// `(F'', F''', F'''', b₁, b₂)` and `Γ_time`, matching joint `(q, τ)` Gaussian
+/// elimination exactly without finite differences in `τ`.
+pub fn on_shell_temporal_nlo(
+    jet_joint: &LogJet,
+    h_joint: &[f64],
+) -> Result<OnShellTemporalNlo, SiError> {
+    jet_joint.check()?;
+    let n = jet_joint.n;
+    if n < 2 || h_joint.len() != n * n {
+        return Err(SiError::value(
+            "on_shell_temporal_nlo requires n = m + 1 >= 2 and n x n Hessian",
+        ));
+    }
+    if jet_joint.p[0].iter().any(|&v| v != 0.0)
+        || jet_joint.p[2].iter().any(|&v| v != 0.0)
+        || jet_joint.q[1].iter().any(|&v| v != 0.0)
+        || jet_joint.q[3].iter().any(|&v| v != 0.0)
+    {
+        return Err(SiError::value(
+            "on_shell_temporal_nlo requires physical parity (odd P, even Q)",
+        ));
+    }
+    let m = n - 1;
+    let mut h_qq = vec![0.0; m * m];
+    let mut b = vec![0.0; m];
+    for i in 0..m {
+        for j in 0..m {
+            h_qq[i * m + j] = h_joint[i * n + j];
+        }
+        b[i] = h_joint[i * n + m];
+    }
+    let c = h_joint[m * n + m];
+
+    // Solve 1: z = −G b (so u = [z; 1] is the on-shell tangent).
+    let g_b = linalg::solve(&h_qq, m, &b)?;
+    let z_tangent: Vec<f64> = g_b.iter().map(|&v| -v).collect();
+    let f2 = c + b
+        .iter()
+        .zip(&z_tangent)
+        .map(|(bi, zi)| bi * zi)
+        .sum::<f64>();
+    if !f2.is_finite() || f2.abs() < 1e-14 {
+        return Err(SiError::runtime("singular on-shell temporal curvature F''"));
+    }
+
+    let mut u = Vec::with_capacity(n);
+    u.extend_from_slice(&z_tangent);
+    u.push(1.0);
+
+    // Note: LogJet stores P_3 = −S^{(3)} and Q_4 = −S^{(4)}.
+    let p3 = &jet_joint.p[3];
+    let q4 = &jet_joint.q[4];
+
+    // F''' = S^{(3)}[u, u, u] = −P_3[u, u, u].
+    let mut f3 = 0.0;
+    for i in 0..n {
+        for j in 0..n {
+            for k in 0..n {
+                f3 -= p3[(i * n + j) * n + k] * u[i] * u[j] * u[k];
+            }
+        }
+    }
+
+    // w_i = S^{(3)}[e_i, u, u] = S_{qττ} + 2 S_{qqτ} z + S_{qqq}[z, z].
+    let mut w = vec![0.0; m];
+    for i in 0..m {
+        let mut s = 0.0;
+        for j in 0..n {
+            for k in 0..n {
+                s -= p3[(i * n + j) * n + k] * u[j] * u[k];
+            }
+        }
+        w[i] = s;
+    }
+
+    // Solve 2: y = −G w.
+    let g_w = linalg::solve(&h_qq, m, &w)?;
+    let y_accel: Vec<f64> = g_w.iter().map(|&v| -v).collect();
+    let w_g_w: f64 = w.iter().zip(&g_w).map(|(wi, gwi)| wi * gwi).sum();
+
+    // S^{(4)}[u, u, u, u] = −Q_4[u, u, u, u].
+    let mut s4_uuuu = 0.0;
+    for i in 0..n {
+        for j in 0..n {
+            for k in 0..n {
+                for l in 0..n {
+                    s4_uuuu -= q4[((i * n + j) * n + k) * n + l] * u[i] * u[j] * u[k] * u[l];
+                }
+            }
+        }
+    }
+    let f4 = s4_uuuu - 3.0 * w_g_w;
+
+    // Spatial covariance G = H_qq^{-1} for Ḣ = S^{(3)}_{qq}[u] and Ḧ = S^{(4)}_{qq}[u, u] + S^{(3)}_{qq}[y].
+    let g_mat = linalg::solve_columns(&h_qq, m, &linalg::eye(m), m)?;
+    let mut h_dot = vec![0.0; m * m];
+    let mut h_ddot = vec![0.0; m * m];
+    for i in 0..m {
+        for j in 0..m {
+            let mut hd = 0.0;
+            for k in 0..n {
+                hd -= p3[(i * n + j) * n + k] * u[k];
+            }
+            h_dot[i * m + j] = hd;
+
+            let mut hdd = 0.0;
+            for k in 0..n {
+                for l in 0..n {
+                    hdd -= q4[((i * n + j) * n + k) * n + l] * u[k] * u[l];
+                }
+            }
+            for k in 0..m {
+                hdd -= p3[(i * n + j) * n + k] * y_accel[k];
+            }
+            h_ddot[i * m + j] = hdd;
+        }
+    }
+
+    // b1 = −½ tr(G Ḣ), b2 = −½ [tr(G Ḧ) − tr(G Ḣ G Ḣ)].
+    let mut tr_g_hdot = 0.0;
+    let mut tr_g_hddot = 0.0;
+    for i in 0..m {
+        for j in 0..m {
+            tr_g_hdot += g_mat[i * m + j] * h_dot[j * m + i];
+            tr_g_hddot += g_mat[i * m + j] * h_ddot[j * m + i];
+        }
+    }
+    let mut g_hdot = vec![0.0; m * m];
+    for i in 0..m {
+        for j in 0..m {
+            let mut s = 0.0;
+            for k in 0..m {
+                s += g_mat[i * m + k] * h_dot[k * m + j];
+            }
+            g_hdot[i * m + j] = s;
+        }
+    }
+    let mut tr_gh_sq = 0.0;
+    for i in 0..m {
+        for j in 0..m {
+            tr_gh_sq += g_hdot[i * m + j] * g_hdot[j * m + i];
+        }
+    }
+    // Include any bare linear/quadratic amplitude derivatives along u = (z, 1) and y = (y_accel, 0).
+    let mut bare_b1 = 0.0;
+    for i in 0..n {
+        bare_b1 += jet_joint.p[1][i] * u[i];
+    }
+    let mut bare_b2 = 0.0;
+    for i in 0..m {
+        bare_b2 += jet_joint.p[1][i] * y_accel[i];
+    }
+    for i in 0..n {
+        for j in 0..n {
+            bare_b2 += jet_joint.q[2][i * n + j] * u[i] * u[j];
+        }
+    }
+    let b1 = bare_b1 - 0.5 * tr_g_hdot;
+    let b2 = bare_b2 - 0.5 * (tr_g_hddot - tr_gh_sq);
+
+    // Canonical spatial NLO at fixed τ (restrict jet_joint to 0..m).
+    let mut jet_q = LogJet::zeros(m);
+    jet_q.q[0][0] = jet_joint.q[0][0];
+    for i in 0..m {
+        jet_q.p[1][i] = jet_joint.p[1][i];
+        for j in 0..m {
+            jet_q.q[2][i * m + j] = jet_joint.q[2][i * n + j];
+            for k in 0..m {
+                jet_q.p[3][(i * m + j) * m + k] = p3[(i * n + j) * n + k];
+                for l in 0..m {
+                    jet_q.q[4][((i * m + j) * m + k) * m + l] = q4[((i * n + j) * n + k) * n + l];
+                }
+            }
+        }
+    }
+    let gamma_canonical = jet_q.nlo(&h_qq)?;
+    let gamma_time = scalar_nlo(f2, f3, f4, b1, b2);
+
+    Ok(OnShellTemporalNlo {
+        z_tangent,
+        y_accel,
+        f2,
+        f3,
+        f4,
+        b1,
+        b2,
+        gamma_canonical,
+        gamma_time,
+        gamma_total: gamma_canonical + gamma_time,
+    })
+}
+
 /// Contract the first two indices of an order-`k` tensor.
 fn partial_trace(t: &[f64], n: usize, k: usize) -> Vec<f64> {
     let rest = tensor_len(n, k - 2);
@@ -1406,5 +1699,91 @@ mod tests {
         );
         assert!((seq.log_abs_det - tree.log_abs_det).abs() <= 1e-10);
         assert_eq!(seq.negative, tree.negative);
+    }
+
+    #[test]
+    fn telescoping_ledger_and_nelson_bound_certify_multi_stage_compressions() {
+        let mut rng = Lcg(77);
+        let n = 4;
+        let h0 = random_precision(&mut rng, n);
+        let exact0 = random_jet(&mut rng, n);
+        let gamma_exact = exact0.nlo(&h0).unwrap();
+
+        let mut ledger = TelescopingLedger::new();
+
+        // Stage 1: compress jet in 4 variables by zeroing small mixed entries.
+        let mut comp0 = exact0.clone();
+        for x in comp0.p[3].iter_mut().chain(comp0.q[4].iter_mut()) {
+            if x.abs() < 0.08 {
+                *x = 0.0;
+            }
+        }
+        let cb1 = ledger.record("stage1_4var", &exact0, &comp0, &h0).unwrap();
+
+        // Eliminate variable 3 exactly on both exact and compressed streams.
+        let e1_exact = exact0.eliminate(&h0, &[0, 1, 2]).unwrap();
+        let e1_comp = comp0.eliminate(&h0, &[0, 1, 2]).unwrap();
+
+        // Check Nelson hypercontractivity intermediate L² bound on retained Q' after stage 1:
+        let q_diff: Vec<Vec<f64>> = e1_exact
+            .jet
+            .q
+            .iter()
+            .zip(&e1_comp.jet.q)
+            .map(|(a, b)| a.iter().zip(b).map(|(x, y)| x - y).collect())
+            .collect();
+        let actual_q_l2 = chaos_norm_sq(&q_diff, 3, &e1_exact.schur).unwrap().sqrt();
+        let nelson_bound = nelson_intermediate_q_bound(&cb1);
+        assert!(
+            actual_q_l2 <= nelson_bound * (1.0 + 1e-12),
+            "Nelson bound failed: {actual_q_l2} > {nelson_bound}"
+        );
+
+        // Stage 2: compress the 3-variable retained jet after exact elimination.
+        let mut comp1 = e1_comp.jet.clone();
+        for x in comp1.p[3].iter_mut().chain(comp1.q[4].iter_mut()) {
+            if x.abs() < 0.06 {
+                *x = 0.0;
+            }
+        }
+        ledger
+            .record("stage2_3var", &e1_comp.jet, &comp1, &e1_comp.schur)
+            .unwrap();
+
+        // Finish exact elimination of variables 0..3.
+        let gamma_comp = comp1.nlo(&e1_comp.schur).unwrap();
+        let actual_err = (gamma_exact - gamma_comp).abs();
+        let bound = ledger.total_bound();
+        assert!(
+            actual_err <= bound * (1.0 + 1e-12),
+            "telescoping bound failed: actual={actual_err} > bound={bound}"
+        );
+        assert!(actual_err > 1e-5);
+    }
+
+    #[test]
+    fn on_shell_two_solve_temporal_nlo_matches_joint_space_time_elimination() {
+        let mut rng = Lcg(131);
+        // m = 3 spatial coordinates + 1 signed temporal coordinate τ (negative on-shell curvature).
+        let n = 4;
+        let mut h = random_precision(&mut rng, n);
+        // Make the temporal diagonal negative so F'' < 0 (inverse Laplace saddle).
+        h[(n - 1) * n + (n - 1)] = -2.4;
+        // Physical stationary action jet: odd P = (p1, p3) and even Q = (q0, q2, q4).
+        let mut jet = random_jet(&mut rng, n);
+        jet.p[0].fill(0.0);
+        jet.p[2].fill(0.0);
+        jet.q[1].fill(0.0);
+        jet.q[3].fill(0.0);
+
+        let joint_gamma = jet.nlo(&h).unwrap();
+        let two_solve = on_shell_temporal_nlo(&jet, &h).unwrap();
+        assert!(two_solve.f2 < 0.0);
+        assert!(
+            (two_solve.gamma_total - joint_gamma).abs() <= 1e-12 * joint_gamma.abs().max(1.0),
+            "two-solve {} vs joint {}",
+            two_solve.gamma_total,
+            joint_gamma
+        );
     }
 }

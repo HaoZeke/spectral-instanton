@@ -1425,8 +1425,6 @@ mod tests {
         assert!(effective_quartic(q, &c, &[1.0, 0.0, 0.0, -1.0]).is_err());
     }
 
-    use super::*;
-
     #[test]
     fn erfcx_matches_quadrature_and_asymptotics() {
         // Check erfcx(x) = (2/sqrt(pi)) ∫_0^∞ exp(-t^2 - 2 x t) dt via Gauss-Legendre
