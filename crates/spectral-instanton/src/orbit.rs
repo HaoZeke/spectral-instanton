@@ -354,6 +354,49 @@ fn two_grid_action_change<P: Pes>(
     Ok(Some((change, lifted, wide)))
 }
 
+/// Fraction of the action's residual target an accepted orbit is taken to
+/// before its fluctuation determinant is read.
+///
+/// The residual stop bounds the action at second order, but the determinant
+/// is read on the same orbit and moves at first order in the orbit error. A
+/// chord Newton that reuses one factor per cosine level contracts linearly
+/// and can stop just inside the target.
+pub(crate) const DETERMINANT_POLISH: f64 = 1e-2;
+
+/// The returned orbit, taken by Newton to [`DETERMINANT_POLISH`] times `tol`,
+/// or to the residual floor of the surface below `tol`.
+///
+/// Only an orbit whose determinant is read is polished: continuation rungs
+/// and seeds are not, and the last rung is polished after its tail is
+/// trimmed.
+#[allow(clippy::too_many_arguments)]
+fn polish_instanton<P: Pes>(
+    mut instanton: Instanton,
+    beta: f64,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+) -> Result<Instanton, SiError> {
+    let k = instanton.k_count;
+    let polished = galerkin::newton_cc_floor(
+        &instanton.coeff,
+        k,
+        beta,
+        masses,
+        motion,
+        pes,
+        counter,
+        DETERMINANT_POLISH * tol,
+        dealias_m(k),
+        Some(tol),
+    )?;
+    instanton.coeff = polished.coeff;
+    instanton.newton.extend(polished.iterates);
+    Ok(instanton)
+}
+
 fn converge_cosines<P: Pes>(
     coeff_in: &[f64],
     k_in: usize,
@@ -848,15 +891,23 @@ fn orbit_from_saddle<P: Pes>(
             .map_err(|_| SiError::runtime("the saddle orbit index is negative"))?;
         return Err(SiError::index(1, found));
     }
-    Ok(Instanton {
-        coeff,
-        tangent,
-        k_count: k,
-        n_dof: masses.len(),
-        index,
-        from_saddle: true,
-        newton,
-    })
+    polish_instanton(
+        Instanton {
+            coeff,
+            tangent,
+            k_count: k,
+            n_dof: masses.len(),
+            index,
+            from_saddle: true,
+            newton,
+        },
+        beta,
+        masses,
+        motion,
+        pes,
+        counter,
+        tol,
+    )
 }
 
 /// Coefficient of `s⁴` in the saddle jet, `D⁴V(mode⁴) / 4!`.
@@ -1465,15 +1516,23 @@ pub(crate) fn solve_orbit_any_index<P: Pes>(
                     index,
                     tangent,
                     newton,
-                }) => Ok(Instanton {
-                    coeff,
-                    tangent,
-                    k_count: k,
-                    n_dof: d,
-                    index,
-                    from_saddle: true,
-                    newton,
-                }),
+                }) => polish_instanton(
+                    Instanton {
+                        coeff,
+                        tangent,
+                        k_count: k,
+                        n_dof: d,
+                        index,
+                        from_saddle: true,
+                        newton,
+                    },
+                    beta,
+                    masses,
+                    motion,
+                    pes,
+                    counter,
+                    tol,
+                ),
                 Err(SiError::Runtime(e)) => {
                     eprintln!("direct solve failed ({e}); continuing in beta from half beta");
                     find_instanton_any_index(
@@ -1500,15 +1559,23 @@ pub(crate) fn solve_orbit_any_index<P: Pes>(
                 converge_cosines(coeff, k, beta, masses, motion, pes, counter, e_ts, tol)?;
             let (index, tangent) =
                 index_and_tangent(&corrected, kc, beta, masses, motion, pes, counter)?;
-            Ok(Instanton {
-                coeff: corrected,
-                tangent,
-                k_count: kc,
-                n_dof: d,
-                index,
-                from_saddle: false,
-                newton,
-            })
+            polish_instanton(
+                Instanton {
+                    coeff: corrected,
+                    tangent,
+                    k_count: kc,
+                    n_dof: d,
+                    index,
+                    from_saddle: false,
+                    newton,
+                },
+                beta,
+                masses,
+                motion,
+                pes,
+                counter,
+                tol,
+            )
         }
         OrbitSeed::OrbitAt {
             coeff,
@@ -1869,15 +1936,23 @@ pub fn find_instanton_continue<P: Pes>(
         },
     )?;
     newton.extend(continued);
-    Ok(Instanton {
-        coeff,
-        tangent,
-        k_count: k,
-        n_dof: d,
-        index,
-        from_saddle: false,
-        newton,
-    })
+    polish_instanton(
+        Instanton {
+            coeff,
+            tangent,
+            k_count: k,
+            n_dof: d,
+            index,
+            from_saddle: false,
+            newton,
+        },
+        beta_to,
+        masses,
+        motion,
+        pes,
+        counter,
+        tol,
+    )
 }
 
 /// Index-one cosine orbit at `beta` started from a stored coefficient vector
@@ -1908,15 +1983,23 @@ pub fn find_instanton_from<P: Pes>(
             .map_err(|_| SiError::runtime("the continued orbit index is negative"))?;
         return Err(SiError::index(1, found));
     }
-    Ok(Instanton {
-        coeff: corrected,
-        tangent,
-        k_count: kc,
-        n_dof: d,
-        index,
-        from_saddle: false,
-        newton,
-    })
+    polish_instanton(
+        Instanton {
+            coeff: corrected,
+            tangent,
+            k_count: kc,
+            n_dof: d,
+            index,
+            from_saddle: false,
+            newton,
+        },
+        beta,
+        masses,
+        motion,
+        pes,
+        counter,
+        tol,
+    )
 }
 
 /// Smallest power of two not below `4 * dealias_M(k)`.
