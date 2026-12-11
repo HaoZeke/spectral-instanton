@@ -1581,6 +1581,7 @@ dependencies = [
  "csv",
  "dlpk",
  "eindir-core",
+ "faer",
  "gauss-jacobi-quad",
  "lapack",
  "libc",
