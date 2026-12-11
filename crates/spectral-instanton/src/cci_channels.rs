@@ -27,6 +27,7 @@
 use std::collections::BTreeMap;
 
 use faer::linalg::solvers::SolveCore;
+use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
 use faer::sparse::{SparseColMat, Triplet};
 use faer::{c64, Conj, Mat, Side};
 use ndarray::{Array1, ArrayView1};
@@ -846,6 +847,10 @@ pub struct Hybrid {
     wing_h: Vec<Mat<f64>>,
     wing_w: Vec<Vec<f64>>,
     wing_c: Vec<Mat<f64>>,
+    // The patterns of S(E) and D − E do not depend on E: one symbolic
+    // analysis each, reused by every energy's numeric factorization.
+    s_symbolic: Option<SymbolicLu<usize>>,
+    d_symbolic: Option<SymbolicLlt<usize>>,
 }
 
 /// One energy of [`Hybrid::solve`].
@@ -1023,7 +1028,7 @@ impl Hybrid {
             wing_c.push(cc);
         }
         let ev_min = ev.iter().flatten().copied().fold(f64::INFINITY, f64::min);
-        Ok(Self {
+        let mut hy = Self {
             cut,
             p: poff[ns],
             q: qoff[ns],
@@ -1042,7 +1047,37 @@ impl Hybrid {
             wing_h,
             wing_w,
             wing_c,
-        })
+            s_symbolic: None,
+            d_symbolic: None,
+        };
+        let m = hy.bp.len();
+        let pattern = hy.s_matrix(0.0, &Mat::<c64>::from_fn(m, m, |_, _| c64::new(1.0, 1.0)))?;
+        hy.s_symbolic = Some(
+            SymbolicLu::try_new(pattern.symbolic()).map_err(|e| SiError::runtime(format!("S symbolic: {e:?}")))?,
+        );
+        let d = hy.d_matrix(0.0)?;
+        hy.d_symbolic = Some(
+            SymbolicLlt::try_new(d.symbolic(), Side::Lower)
+                .map_err(|e| SiError::runtime(format!("D symbolic: {e:?}")))?,
+        );
+        Ok(hy)
+    }
+
+    fn d_matrix(&self, e: f64) -> Result<SparseColMat<usize, f64>, SiError> {
+        let mut trip = Vec::new();
+        for (s, t, m) in &self.d {
+            for a in 0..m.nrows() {
+                for b in 0..m.ncols() {
+                    if m[(a, b)] != 0.0 {
+                        trip.push(Triplet::new(self.qoff[*s] + a, self.qoff[*t] + b, m[(a, b)]));
+                    }
+                }
+            }
+        }
+        for i in 0..self.q {
+            trip.push(Triplet::new(i, i, -e));
+        }
+        SparseColMat::try_new_from_triplets(self.q, self.q, &trip).map_err(|e| SiError::runtime(format!("D assembly: {e:?}")))
     }
 
     /// Split slice.
@@ -1211,7 +1246,8 @@ impl Hybrid {
         let inertia_seconds = start.elapsed().as_secs_f64() - wing_seconds;
         let r = fr.ncols();
         let s = self.s_matrix(e, &sigma)?;
-        let s_lu = s.sp_lu().map_err(|e| SiError::runtime(format!("S LU: {e:?}")))?;
+        let symbolic = self.s_symbolic.clone().ok_or_else(|| SiError::runtime("S symbolic missing"))?;
+        let s_lu = Lu::try_new_with_symbolic(symbolic, s.as_ref()).map_err(|e| SiError::runtime(format!("S LU: {e:?}")))?;
         let mut fl = Mat::<c64>::zeros(self.p, r);
         for (a, &row) in self.bp.iter().enumerate() {
             for j in 0..r {
@@ -1241,27 +1277,11 @@ impl Hybrid {
             let z = v[(j, i)];
             c64::new(z.re, -z.im)
         });
-        let d_mat = {
-            let mut trip = Vec::new();
-            for (s, t, m) in &self.d {
-                for a in 0..m.nrows() {
-                    for b in 0..m.ncols() {
-                        if m[(a, b)] != 0.0 {
-                            trip.push(Triplet::new(self.qoff[*s] + a, self.qoff[*t] + b, m[(a, b)]));
-                        }
-                    }
-                }
-            }
-            for i in 0..self.q {
-                trip.push(Triplet::new(i, i, -e));
-            }
-            SparseColMat::<usize, f64>::try_new_from_triplets(self.q, self.q, &trip)
-                .map_err(|e| SiError::runtime(format!("D assembly: {e:?}")))?
-        };
         // D − E ⪰ A(E) − E ≻ γ I on a certified energy, so the exact
         // preconditioner is a sparse Cholesky factor; failure is a refusal.
-        let d_lu = d_mat
-            .sp_cholesky(Side::Lower)
+        let d_mat = self.d_matrix(e)?;
+        let d_symbolic = self.d_symbolic.clone().ok_or_else(|| SiError::runtime("D symbolic missing"))?;
+        let d_lu = Llt::try_new_with_symbolic(d_symbolic, d_mat.as_ref(), Side::Lower)
             .map_err(|e| SiError::runtime(format!("D − E is not positive definite: {e:?}")))?;
         let q = self.q;
         let unpack = |x: ArrayView1<f64>| Mat::<c64>::from_fn(q, rank, |i, j| c64::new(x[2 * q * j + i], x[2 * q * j + q + i]));
