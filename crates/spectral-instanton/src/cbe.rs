@@ -2977,6 +2977,21 @@ mod tests {
                 let start = std::time::Instant::now();
                 let got = cbe_ln_kappa(&mut pes, &saddle, energy, t * kb_ratio);
                 let wall = start.elapsed().as_secs_f64();
+                if let Ok(r) = &got {
+                    if std::env::var("SI_PROFILE_NEWTON").is_ok() {
+                        for it in &r.newton {
+                            eprintln!(
+                                "NEWTON it={} res={:.3e} step={:.3e} krylov={} ls={:?} acc={}",
+                                it.iteration,
+                                it.residual_norm,
+                                it.step_norm,
+                                it.krylov_iterations,
+                                it.line_search,
+                                it.accepted
+                            );
+                        }
+                    }
+                }
                 match got {
                     Ok(r) => eprintln!(
                         "PROFILE rung={rung} two_grid={two_grid} interp={interp} T={t} k={} nq={} ln_kappa={:.12} gap={:+.3e} bar={:.2e} forces={} hvps={} orbit_forces={} orbit_hvps={} saddle_hvps={} hill_hvps={} newton_steps={} equiv={} wall={wall:.3}",
