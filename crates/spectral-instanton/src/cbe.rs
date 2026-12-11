@@ -2987,6 +2987,9 @@ mod tests {
             })
             .unwrap_or_else(|| vec![(300.0, 2.2734060879806015), (150.0, 11.450226201786528)]);
         let (mut pes, saddle, energy) = physical_cbe();
+        if std::env::var("SI_PROFILE_SECANT").is_ok() {
+            crate::orbit::set_amplitude_root(crate::orbit::AmplitudeRoot::Secant);
+        }
         let factors: Vec<f64> = std::env::var("SI_PROFILE_RUNG_FACTORS")
             .ok()
             .map(|v| v.split(',').map(|f| f.parse().expect("factor")).collect())
@@ -3063,6 +3066,7 @@ mod tests {
                 }
             }
         }
+        crate::orbit::set_amplitude_root(crate::orbit::AmplitudeRoot::Bisection);
         crate::orbit::set_intermediate_rung_factor(crate::orbit::INTERMEDIATE_RUNG_FACTOR);
         crate::orbit::set_intermediate_rungs(2, false);
         set_uniform_two_grid(true);
