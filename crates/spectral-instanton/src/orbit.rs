@@ -391,7 +391,6 @@ fn polish_instanton<P: Pes>(
         DETERMINANT_POLISH * tol,
         dealias_m(k),
         Some(tol),
-        None,
     )?;
     instanton.coeff = polished.coeff;
     instanton.newton.extend(polished.iterates);
