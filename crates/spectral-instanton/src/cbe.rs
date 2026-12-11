@@ -2987,6 +2987,9 @@ mod tests {
             })
             .unwrap_or_else(|| vec![(300.0, 2.2734060879806015), (150.0, 11.450226201786528)]);
         let (mut pes, saddle, energy) = physical_cbe();
+        if std::env::var("SI_PROFILE_SECANT_JACOBIAN").is_ok() {
+            crate::galerkin::set_orbit_secant_jacobian(true);
+        }
         if std::env::var("SI_PROFILE_SECANT").is_ok() {
             crate::orbit::set_amplitude_root(crate::orbit::AmplitudeRoot::Secant);
         }
@@ -3072,6 +3075,7 @@ mod tests {
                 }
             }
         }
+        crate::galerkin::set_orbit_secant_jacobian(false);
         crate::orbit::set_amplitude_root(crate::orbit::AmplitudeRoot::Bisection);
         crate::orbit::set_intermediate_rung_factor(crate::orbit::INTERMEDIATE_RUNG_FACTOR);
         crate::orbit::set_intermediate_rungs(2, false);
