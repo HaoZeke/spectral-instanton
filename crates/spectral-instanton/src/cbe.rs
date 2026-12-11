@@ -2962,10 +2962,14 @@ mod tests {
             .ok()
             .map(|v| v.split(',').map(|f| f.parse().expect("factor")).collect())
             .unwrap_or_else(|| vec![1.0]);
-        for (rung, two_grid, interp) in factors
-            .iter()
-            .flat_map(|&f| [(f, false, false), (f, true, true)])
-        {
+        for (rung, two_grid, interp) in factors.iter().flat_map(|&f| {
+            [
+                (f, false, false),
+                (f, true, false),
+                (f, false, true),
+                (f, true, true),
+            ]
+        }) {
             crate::orbit::set_intermediate_rung_factor(rung);
             set_uniform_two_grid(two_grid);
             set_hill_interpolation(interp);
