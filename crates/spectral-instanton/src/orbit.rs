@@ -393,6 +393,12 @@ fn converge_for_determinant<P: Pes>(
         Some(tol),
     )?;
     instanton.coeff = converged.coeff;
+    eprintln!(
+        "determinant convergence at {k} cosines: {} steps [calls g={} h={}]",
+        converged.iterates.len(),
+        counter.gradient,
+        counter.hessian
+    );
     instanton.newton.extend(converged.iterates);
     Ok(instanton)
 }
@@ -423,9 +429,12 @@ fn converge_cosines<P: Pes>(
         let action =
             galerkin::potential_integral(&coeff, k, beta, pes, counter, e_ts, m)? + kinetic;
         eprintln!(
-            "cosines {k}: action/hbar {action:.8e}{}",
+            "cosines {k}: action/hbar {action:.8e}{} [calls g={} h={} steps={}]",
             prev.map(|p| format!(", change {:.2e} against {tol:.1e}", (action - p).abs()))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            counter.gradient,
+            counter.hessian,
+            newton.len()
         );
         if let Some(p) = prev {
             if (action - p).abs() <= tol {
@@ -693,7 +702,10 @@ fn continue_in_beta<P: Pes>(
         for i in 0..kk * d {
             predicted[i] += db * tangent[i];
         }
-        eprintln!("continuation: beta {beta:.5e} -> {target:.5e} with {k} cosines");
+        eprintln!(
+            "continuation: beta {beta:.5e} -> {target:.5e} with {k} cosines [calls g={} h={}]",
+            counter.gradient, counter.hessian
+        );
         match converge_then_index(
             &predicted,
             k,
