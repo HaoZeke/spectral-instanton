@@ -6366,6 +6366,14 @@ fn correct_seeded_orbit<P: Pes>(
 /// while `ln κ` still sat outside the bar `finish` charges.
 const TANGENT_GATE_DOUBLINGS_BEFORE_ANOTHER_LIFT: usize = 2;
 
+/// Fraction of the action's residual target a carried orbit is converged to
+/// before its determinant is read.
+///
+/// The determinant moves at first order in the orbit error. On the
+/// pre-CODATA 50 K proton a carried orbit at residual 8e-7, inside the
+/// action target, put `ln det` 1.6e-4 from the strict orbit.
+const CARRIED_DETERMINANT_RESIDUAL_FRACTION: f64 = 1e-2;
+
 /// Largest β ratio for which a reprojected asymptotic stage may shorten an
 /// overshooting Newton step. The linear model still predicts a decrease.
 /// A larger jump is the rejected corrector, with no second attempt.
@@ -9022,6 +9030,55 @@ fn cold_orbit_with_linear<'s, P: Pes>(
             Ok(marched) => marched,
             Err(error) => return Err(refuse(error, machine.linear)),
         };
+        let mut marched = marched;
+        // The residual stop bounds the action at second order, but the
+        // fluctuation determinant is read on the same orbit and moves at
+        // first order in the orbit error. Carried curvature lets the march
+        // stop just inside the action's target, where the determinant can
+        // still miss the bar; surface Newton from there converges
+        // quadratically, so a few steps take the residual well below it.
+        if machine.carry && !options.certify.strict {
+            let tol = cold_budget_half();
+            let target = CARRIED_DETERMINANT_RESIDUAL_FRACTION * tol
+                / (marched.point.coeff.len() as f64).sqrt();
+            if marched.residual_norm > target {
+                let (gradient, hessian, steps) = (
+                    machine.counter.gradient,
+                    machine.counter.hessian,
+                    machine.newton_steps,
+                );
+                let mut radius = RtrRadius::new(lam_target - lam_c);
+                let converged = match seeded_correct(
+                    &mut machine,
+                    &marched.point,
+                    target,
+                    &mut radius,
+                    lam_target - lam_c,
+                    false,
+                    "carried determinant convergence",
+                    1,
+                ) {
+                    Ok(converged) => converged,
+                    Err(error) => return Err(refuse(error, machine.linear)),
+                };
+                let Some(diagnostic) = converged.contraction_diagnostic else {
+                    return Err(refuse(
+                        SiError::runtime(
+                            "the carried determinant convergence ended without a contraction diagnostic",
+                        ),
+                        machine.linear,
+                    ));
+                };
+                marched.forces += machine.counter.gradient - gradient;
+                marched.hvps += machine.counter.hessian - hessian;
+                marched.newton_steps += machine.newton_steps - steps;
+                marched.newton = machine.newton.clone();
+                marched.point = converged.point;
+                marched.local = converged.local;
+                marched.residual_norm = converged.residual_norm;
+                marched.contraction_diagnostic = diagnostic;
+            }
+        }
         (
             marched.point,
             marched.local,
@@ -33991,10 +34048,14 @@ mod tests {
             Some(fallback) => {
                 assert_same_rate(&surface, &carried);
                 assert!(fallback.forces > 0, "{fallback:?}");
+                // Either the march or the determinant convergence meets the
+                // branch point, where surface Newton rejects its step.
                 assert!(
                     fallback.reason.contains(
                         "branch point whose surface Newton step is rejected from a converged \
                          predictor",
+                    ) || fallback.reason.contains(
+                        "the carried determinant convergence corrector rejected its step"
                     ),
                     "{fallback:?}"
                 );

@@ -2185,8 +2185,13 @@ mod tests {
             .forces
             .checked_add(2)
             .expect("150 K rate force count");
+        eprintln!(
+            "cbe 150 K ln_kappa {:.15} pin {pin_150} gap {gap_150:.3e} bar {:.3e} forces {rate_forces_150}",
+            at_150.log_kappa, at_150.bar
+        );
         assert!(
-            rate_forces_150 <= 20_426,
+            // 20,426 before the determinant convergence, plus its one residual sweep.
+            rate_forces_150 <= 20_459,
             "150 K rate used {rate_forces_150} forces"
         );
         let history = at_150.newton_history();

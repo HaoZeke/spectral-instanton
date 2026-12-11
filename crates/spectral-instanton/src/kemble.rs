@@ -743,11 +743,13 @@ fn radicand_at(model: &Model, energy: Interval) -> Interval {
     Interval::from(1.0) + (Interval::from(4.0) * model.x_ff * delta) / weight
 }
 
-/// Scalar radicand at a corner of the curvature box.
+/// Negative corner of the curvature box.
 ///
-/// Outward interval rounding can put a negative lower bound on a radicand
-/// that is zero at every finite corner. The sign used for classification is
-/// the ordinary evaluation at those corners.
+/// A corner counts when the round-to-nearest radicand
+/// `1 + 4 x_FF (V - E) / (hbar Omega)^2` is negative, or when the outward
+/// quotient `(hbar Omega)^2 + 4 x_FF (V - E)` over `(hbar Omega)^2` has
+/// `sup < 0`. `mul_add` keeps that sum as one outward interval. An exact
+/// zero, whose upper bound is zero, stays off this path.
 fn corner_radicand_is_negative(model: &Model, energy: f64) -> bool {
     let xs = [model.x_ff.inf(), model.x_ff.sup()];
     let barriers = [model.barrier.inf(), model.barrier.sup()];
@@ -755,15 +757,29 @@ fn corner_radicand_is_negative(model: &Model, energy: f64) -> bool {
     let omegas = [model.omega.inf(), model.omega.sup()];
     for &x_ff in &xs {
         for &barrier in &barriers {
-            let delta = barrier - energy;
+            let delta_rn = barrier - energy;
+            let delta = Interval::from(barrier) - Interval::from(energy);
             for &hbar in &hbars {
                 for &omega in &omegas {
-                    let weight = (hbar * omega) * (hbar * omega);
-                    if !weight.is_finite() || !greater(weight, 0.0) {
+                    let weight_rn = (hbar * omega) * (hbar * omega);
+                    if weight_rn.is_finite() && greater(weight_rn, 0.0) {
+                        let radicand_rn = 1.0 + 4.0 * x_ff * delta_rn / weight_rn;
+                        if radicand_rn.is_finite() && less(radicand_rn, 0.0) {
+                            return true;
+                        }
+                    }
+                    let factor = Interval::from(hbar) * Interval::from(omega);
+                    let weight = factor.sqr();
+                    if !weight.is_bounded() || !greater(weight.inf(), 0.0) {
                         continue;
                     }
-                    let radicand = 1.0 + 4.0 * x_ff * delta / weight;
-                    if radicand.is_finite() && less(radicand, 0.0) {
+                    let scaled = Interval::from(4.0) * Interval::from(x_ff) * delta;
+                    let numer = factor.mul_add(factor, scaled);
+                    if !numer.is_bounded() {
+                        continue;
+                    }
+                    let outward = numer / weight;
+                    if outward.is_bounded() && outward.sup() < 0.0 {
                         return true;
                     }
                 }

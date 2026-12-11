@@ -4,6 +4,22 @@ The notes are built from `newsfragments/` with towncrier.
 
 <!-- towncrier release notes start -->
 
+## spectral-instanton 0.8.0 (2026-12-11)
+
+### Features
+
+- Add positive spectral isotope equal-action ray and harmonic-whitened transport (`isotope_transport`), optical Schur CAP coherent channel-operator scattering with observable-specific PSD tail compression and uniform isotope scaling (`channel_operator`), and observable-directed on-shell GP rate acquisition with signed indefinite log-determinant remainder bounds and on-orbit transverse-curvature identifiability witnesses (`goal_acquisition`), wired into `si_transfers` schema `v4`.
+- Add OH-TST finite-temperature geometric relaxation response (`ohtst_response`), noncommutative Kubo–Mori Goswami-factor composition and fourth-order positive Gauss–Lobatto spectrum compression (`kubo_mori`), variational closed-sector Schur complement with Hutch++ positive trace (`variational_schur`), exact-bound positive rational Ohmic bath approximant and continuum dissipative Hill Fredholm determinant (`dissipative_hill`), monotone forbidden-region Volterra transmission enclosures and Boonserm–Visser / amplitude-tilt bounds (`transmission_enclosure`), and two-pass selected-covariance scalar-terminal chain elimination (`log_jet::eliminate_chain_scalar_terminal`), wired into `si_transfers` schema `v3`.
+- Add compositional logarithmic Gaussian jet calculus extensions: multi-stage depth-free `TelescopingLedger`, Nelson hypercontractivity intermediate bound (`nelson_intermediate_q_bound`), eigenvector-free `signed_factor_coupling`, validated radii-polynomial orbit certification and DWR output corrections (`certified_orbit`), and two-solve on-shell temporal elimination (`on_shell_temporal_nlo`).
+- Add periodic Hill Feshbach–Schur elimination (`eliminate_hill_samples`), associative Wiener-chaos binary elimination trees (`ChainEdgeFactor`, `eliminate_chain_tree`), nonperturbative Lyapunov–Schmidt relaxed reduced-action crossover quadrature (`relaxed_reduced_action_integral`, `EckartSoftModeModel`, `CoupledSaddleSoftMode`), and the reproducible `si_transfers` verification driver.
+- `log_jet::chaos_norm_sq` gives the Gaussian second moment of a Taylor-form polynomial from its Wiener–Hermite chaos kernels, and `log_jet::compression_bound` certifies how far a compressed jet can move the NLO coefficient, `e2 + ½ e1 (‖P‖ + ‖P̃‖)`, a bound that adds over the truncations of an elimination tree.
+
+### Fixes
+
+- The Hill route takes an accepted cosine orbit on to a hundredth of the action's residual target, or to the residual floor of the surface, before it reads the fluctuation determinant. The residual stop bounds the action at second order, but the determinant moves at first order in the orbit error, and the chord Newton that reuses one factor per cosine level contracts linearly, so it can stop just inside the target. Only the returned orbit is converged this far, after its tail trim; on H + CH4 this costs one residual sweep, 33 forces, at 300 K and 150 K.
+- The carried-curvature cold route takes its orbit a hundredth below the action's residual target, by surface Newton, before reading the fluctuation determinant. The determinant moves at first order in the orbit error, and a carried orbit that stopped just inside the action target could miss its reported bar: on the pre-CODATA 50 K proton, `ln κ` was off by 1.6e-4 against a bar of 5.6e-5. When that extra Newton step is rejected, the route falls back to the surface route as it does at other branch points.
+
+
 ## spectral-instanton 0.7.0 (2026-12-10)
 
 ### Features

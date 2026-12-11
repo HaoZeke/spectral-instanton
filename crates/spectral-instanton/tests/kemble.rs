@@ -1,8 +1,9 @@
 //! Kemble uniform rate.
 
 use spectral_instanton::{
-    exact_eckart_rate, kemble_barrier_ln_kappa, kemble_ln_kappa, semiclassical_eckart_rate, Eckart,
-    KembleCurvature, KembleQuery, KembleRefusal, Pes, PesDeriv, SiError, KB_DEFAULT,
+    exact_eckart_rate, kemble_barrier_ln_kappa, kemble_ln_kappa, semiclassical_eckart_rate,
+    AsymmetricEckart, DoubleWell, Eckart, KembleCurvature, KembleQuery, KembleRefusal, Pes,
+    PesDeriv, SiError, KB_DEFAULT,
 };
 
 fn curvature(x_ff: f64, beta: f64, reactant: f64) -> KembleCurvature {
@@ -255,12 +256,14 @@ fn crossover_kelvin() -> f64 {
 }
 
 fn branch_curvature(omega: f64, beta: f64) -> KembleCurvature {
+    // `-Omega^2/4` is a negative exact radicand at the reactant. The next
+    // value has a positive outward radicand, so the comparison can publish.
     KembleCurvature {
         barrier: 1.0,
         barrier_radius: 0.0,
         omega,
         omega_radius: 0.0,
-        x_ff: -omega * omega / 4.0,
+        x_ff: (-omega * omega / 4.0).next_up(),
         x_ff_radius: 0.0,
         hbar: 1.0,
         beta,
@@ -363,7 +366,8 @@ fn eckart_kemble_beats_the_harmonic_bell_through_crossover() {
 #[test]
 fn ln_kappa_is_continuous_through_crossover() {
     let omega = 2.0 * std::f64::consts::PI / 64.0;
-    let x_ff = -omega * omega / 4.0;
+    // The rounded branch value is refused. Continuity uses the next value.
+    let x_ff = (-omega * omega / 4.0).next_up();
     let beta_c = 64.0;
     let step = 2.0_f64.powi(-20);
     let mut rates = [0.0; 2];
@@ -554,4 +558,226 @@ fn a_subnormal_mass_is_refused() {
         }
         .to_string()
     );
+}
+
+#[test]
+fn a_rounded_eckart_branch_corner_is_negative() {
+    // Omega = 2 pi / 64, x_FF = -Omega^2/4, barrier 1, hbar 1, reactant 0.
+    // The exact radicand is about -1.448e-17. Round-to-nearest f64 is 0.
+    // The outward quotient has a negative upper bound, so the call refuses.
+    let omega = 2.0 * std::f64::consts::PI / 64.0;
+    let err = kemble_barrier_ln_kappa(KembleCurvature {
+        barrier: 1.0,
+        barrier_radius: 0.0,
+        omega,
+        omega_radius: 0.0,
+        x_ff: -omega * omega / 4.0,
+        x_ff_radius: 0.0,
+        hbar: 1.0,
+        beta: 64.0,
+        reactant_energy: 0.0,
+    })
+    .expect_err("rounded branch");
+    assert_eq!(err.to_string(), "kemble_refusal:radicand:0");
+}
+
+fn interior_query<'a>(
+    coordinate: &'a [f64],
+    masses: &'a [f64],
+    temperature: f64,
+    boltzmann: f64,
+    reactant: f64,
+) -> KembleQuery<'a> {
+    KembleQuery {
+        coordinate,
+        masses,
+        temperature,
+        boltzmann,
+        hbar: 1.0,
+        reactant_energy: reactant,
+    }
+}
+
+fn contains_reference(rate: &spectral_instanton::KembleRate, reference: f64) {
+    assert!(rate.bar <= 1.0e-6, "bar {}", rate.bar);
+    assert!(
+        rate.lo <= reference && reference <= rate.hi,
+        "mpmath {reference} outside [{}, {}]",
+        rate.lo,
+        rate.hi
+    );
+}
+
+#[test]
+fn a_double_well_surface_contains_the_mpmath_value() {
+    // V = (u^2 - 1)^2, u = x/5, top at the origin, mass 1.
+    // Omega = 2/5, x_FF = -3/200, beta = 2 pi / Omega, reactant 0.
+    // Independent 50-digit quadrature of that curvature:
+    // 2.304163248241420485545765377188225600302
+    let temperature = 0.4 / (2.0 * std::f64::consts::PI);
+    let rate = kemble_ln_kappa(
+        DoubleWell {
+            v0: 1.0,
+            k_trans: 1.0,
+        },
+        interior_query(&[0.0, 0.0, 0.0], &[1.0, 1.0, 1.0], temperature, 1.0, 0.0),
+    )
+    .expect("double well");
+    // f64 of 2.304163248241420485545765377188225600302
+    contains_reference(&rate, 2.304_163_248_241_420_3);
+}
+
+#[test]
+fn an_asymmetric_eckart_surface_contains_the_mpmath_value() {
+    // V0 = 1, V_infinity = 1/2, width 1, mass 1, reactant energy 1/2.
+    // The top is above that energy and the radicand there is positive.
+    // beta = 2 pi / Omega. Independent 50-digit quadrature:
+    // 0.9847681957250161904949782714259830712525
+    let pes = AsymmetricEckart {
+        barrier: 1.0,
+        asymptote: 0.5,
+        width: 1.0,
+        mass: 1.0,
+    };
+    let (coordinate, _) = pes.top().expect("top");
+    // f64 of 1.392116475461015438664162
+    let omega = 1.392_116_475_461_015_4_f64;
+    let temperature = omega / (2.0 * std::f64::consts::PI);
+    let rate = kemble_ln_kappa(
+        pes,
+        interior_query(&[coordinate], &[1.0], temperature, 1.0, 0.5),
+    )
+    .expect("asymmetric eckart");
+    // f64 of 0.9847681957250161904949782714259830712525
+    contains_reference(&rate, 0.984_768_195_725_016_2);
+}
+
+#[test]
+fn an_eckart_above_the_branch_contains_the_mpmath_value() {
+    // Symmetric Eckart, opacity 64, at the crossover temperature, with
+    // reactant energy 1e-10. Converged prefix of that integral:
+    // 2.57962183523770011593932265314696662
+    let barrier = eckart_opacity_64();
+    let rate = kemble_ln_kappa(
+        barrier.clone(),
+        interior_query(
+            &[0.0],
+            &[barrier.mass],
+            crossover_kelvin(),
+            KB_DEFAULT,
+            1.0e-10,
+        ),
+    )
+    .expect("eckart interior");
+    // f64 of 2.57962183523770011593932265314696662
+    contains_reference(&rate, 2.579_621_835_237_700_3);
+}
+
+fn round_nearest_radicand(
+    barrier: f64,
+    x_ff: f64,
+    hbar: f64,
+    omega: f64,
+    energy: f64,
+) -> Option<f64> {
+    let delta = barrier - energy;
+    let weight = (hbar * omega) * (hbar * omega);
+    if !weight.is_finite() || weight <= 0.0 {
+        return None;
+    }
+    let radicand = 1.0 + 4.0 * x_ff * delta / weight;
+    if radicand.is_finite() {
+        Some(radicand)
+    } else {
+        None
+    }
+}
+
+fn xorshift64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+fn unit_interval(state: &mut u64) -> f64 {
+    let mantissa = xorshift64(state) >> 11;
+    (mantissa as f64) / ((1_u64 << 53) as f64)
+}
+
+#[test]
+fn a_two_ulp_corner_below_the_branch_stays_refused() {
+    // omega = 1e-4, x_FF two ulps below -omega^2/4, barrier 1e-6, hbar 1e-3,
+    // beta 1, reactant 0. The round-to-nearest radicand is negative.
+    let omega: f64 = 1.0e-4;
+    let x_ff = (-omega * omega / 4.0).next_down().next_down();
+    assert_eq!(x_ff.to_bits(), 0xbe25798ee2308c3c);
+    let curvature = KembleCurvature {
+        barrier: 1.0e-6,
+        barrier_radius: 0.0,
+        omega,
+        omega_radius: 0.0,
+        x_ff,
+        x_ff_radius: 0.0,
+        hbar: 1.0e-3,
+        beta: 1.0,
+        reactant_energy: 0.0,
+    };
+    let err = kemble_barrier_ln_kappa(curvature).expect_err("two ulps under the branch");
+    assert_eq!(err.to_string(), "kemble_refusal:radicand:0");
+}
+
+#[test]
+fn a_seeded_sweep_keeps_base_radicand_refusals() {
+    // Seed 0x6b656d626c65. Each draw is a few ulps under a cancelling branch.
+    // A negative round-to-nearest radicand at the reactant stays an error.
+    let mut state = 0x6b656d626c65_u64;
+    let mut checked = 0_u32;
+    for _ in 0..128 {
+        let omega = 10.0_f64.powf(-2.0 - 4.0 * unit_interval(&mut state));
+        let hbar = 10.0_f64.powf(-1.0 - 3.0 * unit_interval(&mut state));
+        let barrier = hbar * hbar;
+        let weight = (hbar * omega) * (hbar * omega);
+        let steps = 1 + (xorshift64(&mut state) % 8);
+        let mut x_ff = -weight / (4.0 * barrier);
+        for _ in 0..steps {
+            x_ff = x_ff.next_down();
+        }
+        if !barrier.is_finite() || !omega.is_finite() || !hbar.is_finite() || !x_ff.is_finite() {
+            continue;
+        }
+        let Some(radicand) = round_nearest_radicand(barrier, x_ff, hbar, omega, 0.0) else {
+            continue;
+        };
+        if radicand >= 0.0 {
+            continue;
+        }
+        let result = kemble_barrier_ln_kappa(KembleCurvature {
+            barrier,
+            barrier_radius: 0.0,
+            omega,
+            omega_radius: 0.0,
+            x_ff,
+            x_ff_radius: 0.0,
+            hbar,
+            beta: 1.0,
+            reactant_energy: 0.0,
+        });
+        let err = match result {
+            Err(err) => err,
+            Ok(rate) => panic!(
+                "base refusal accepted: omega {omega} hbar {hbar} x_ff {x_ff} ln {}",
+                rate.ln_kappa
+            ),
+        };
+        assert_eq!(
+            err.to_string(),
+            "kemble_refusal:radicand:0",
+            "omega {omega} hbar {hbar} x_ff {x_ff}"
+        );
+        checked += 1;
+    }
+    assert!(checked >= 16, "checked {checked} base refusals");
 }

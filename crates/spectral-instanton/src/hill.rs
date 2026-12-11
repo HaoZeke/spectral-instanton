@@ -870,6 +870,46 @@ fn real_hill_matrix(
     a
 }
 
+/// Build the real Fourier Hill matrix up to positive frequency `modes` in the
+/// eigenbasis of the mean Hessian `W_0`, returning `(matrix, mean_eigenvalues)`.
+pub(crate) fn real_hill_matrix_in_mean_basis(
+    w_samples: &[f64],
+    nq: usize,
+    d: usize,
+    beta: f64,
+    modes: usize,
+) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    if nq < 4 || d == 0 || !beta.is_finite() || beta <= 0.0 || w_samples.len() != nq * d * d {
+        return Err(SiError::value(
+            "invalid Hill sample dimensions or inverse temperature",
+        ));
+    }
+    if w_samples.iter().any(|x| !x.is_finite()) {
+        return Err(SiError::value("Hill samples must be finite"));
+    }
+    let hat = fft_axis0(w_samples, nq, d)?;
+    let mut w0 = vec![0.0; d * d];
+    for i in 0..d {
+        for j in 0..d {
+            w0[i * d + j] = 0.5 * (hat[i * d + j].re + hat[j * d + i].re);
+        }
+    }
+    let (mean_evals, rot) = linalg::eigh(&w0, d)?;
+    let mut re = vec![0.0; nq * d * d];
+    let mut im = vec![0.0; nq * d * d];
+    for n in 0..nq {
+        let rotated = rotate(blk_c(&hat, n, d), &rot, d);
+        let base = n * d * d;
+        for idx in 0..d * d {
+            re[base + idx] = rotated[idx].re;
+            im[base + idx] = rotated[idx].im;
+        }
+    }
+    let band = nq / 2;
+    let matrix = real_hill_matrix(&re, &im, nq, d, beta, modes, band);
+    Ok((matrix, mean_evals))
+}
+
 fn vertex_shell(hat: &[Complex<f64>], nq: usize, d: usize) -> (Vec<f64>, usize, f64) {
     let n_avail = nq / 2 - 1;
     let mut norms = vec![0.0; n_avail];
@@ -1968,7 +2008,7 @@ pub fn hill_log_ratio_harmonic_tail(
     modes: usize,
 ) -> Result<HarmonicTailHillRatio, SiError> {
     let d = orbit.masses.len();
-    if nq < 4 || nq % 2 != 0 || d == 0 || w_samples.len() != nq * d * d {
+    if nq < 4 || !nq.is_multiple_of(2) || d == 0 || w_samples.len() != nq * d * d {
         return Err(prefactor_invalid(
             "harmonic-tail Hill requires even nq >= 4 and matching sample buffer",
         ));
