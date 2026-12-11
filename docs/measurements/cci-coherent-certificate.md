@@ -119,6 +119,9 @@ si wing 6 12 30; si verify 6 12 30; si local 5
 si hybrid 6 12 30 --all; si thermal 6 12 30
 si direct
 si quadrature --panels 60 --low 64 --high 128
+si thermal-rule 6 12 30
+RAYON_NUM_THREADS=1 si direct --export --stride 10
+python ../../docs/measurements/cci-coherent-certificate/baseline/superlu_flux.py out "$REF" 10   # scipy 1.16, numpy 2.3
 ```
 
 The recorded runs used the European Environment for Scientific Software
@@ -156,9 +159,24 @@ direct` runs it on the same 11,692 points without the slice grouping:
 | grouped Caroli trace (`full`) | 4.36 s | 1.34e-10 |
 
 The test `sparse_direct_flux_matches_the_grouped_caroli_trace` checks the two
-evaluations against each other to `1e-9` on a model slab. The grouped trace
-is 41 times faster at equal accuracy, and the response-enriched 6:12 model
-(0.27 s, one thread) is faster again at `5.0e-6` thermal error.
+evaluations against each other to `1e-9` on a model slab.
+
+The same direct formula also ran in an external sparse solver: SciPy 1.16.3
+`splu` (SuperLU), from
+[`baseline/superlu_flux.py`](cci-coherent-certificate/baseline/superlu_flux.py).
+It reads the exact operator written by `si-cci-certificate direct --export`.
+Every tenth energy (49 energies) ran on one thread, through the rgpot route:
+
+| one thread, per energy | seconds | max relative P error vs archive |
+|---|---:|---:|
+| SciPy SuperLU, whole grid | 2.55 | 2.5e-10 |
+| faer sparse LU, whole grid (`direct --stride 10`) | 0.876 | 2.5e-10 |
+| grouped Caroli trace (`full`, 481 energies, direct route) | 0.0201 | 2.0e-10 |
+| response-enriched 6:12 (`enriched`, direct route) | 0.00056 | 5.0e-6 thermal |
+
+The grouped trace is 127 times faster than SuperLU and 44 times faster than
+faer on the same matrix, at equal accuracy. The response-enriched 6:12 model
+is faster again, at `5.0e-6` thermal error.
 
 ### Response-enriched ladder (single thread)
 
@@ -293,13 +311,39 @@ larger than the certified `5.05e-6` and `4.46e-6` bounds between the fast
 model and the discrete reference. These are estimates from two rules, not
 enclosures.
 
+### Certified rates on the Clenshaw–Curtis rule
+
+The 481-point Simpson rule is too coarse for these bounds at low
+temperature, so `si-cci-certificate thermal-rule` moves the certificate onto
+the finer rule: the composite Clenshaw–Curtis rule with 60 panels
+at degree 128 from gauss-jacobi-quad. Its weights are read from
+`clenshaw_curtis_panel` itself and are all positive. The hybrid certificate
+runs at all 7,690 nodes, and the positive weights carry the pointwise
+intervals into rate intervals. All 7,690 full-grid transmissions lie inside
+their intervals (largest relative radius `9.99e-8`). The degree-64 rule on
+the same nodes estimates the rule's own error.
+
+| T (K) | certified rate interval | relative radius | full-grid rule rate inside | bound on fast model | fast model true error | rule error estimate |
+|---:|---|---:|:---:|---:|---:|---:|
+| 172 | [0.0144666207198, 0.0144666210711] | 1.21e-8 | yes | 5.053e-6 | 5.041e-6 | 1.1e-6 |
+| 180 | [0.0248287485366, 0.0248287490923] | 1.12e-8 | yes | 4.463e-6 | 4.452e-6 | 6.5e-7 |
+| 200 | [0.0857309838323, 0.0857309853716] | 8.98e-9 | yes | 3.457e-6 | 3.448e-6 | 1.8e-7 |
+| 250 | [1.01225387071, 1.01225388182] | 5.49e-9 | yes | 2.280e-6 | 2.275e-6 | 1.4e-8 |
+| 300 | [6.06041350985, 6.06041355760] | 3.94e-9 | yes | 1.737e-6 | 1.733e-6 | 2.1e-9 |
+| 340 | [18.1981559274, 18.1981560484] | 3.33e-9 | yes | 1.461e-6 | 1.458e-6 | 6.4e-10 |
+
+Now every rule error estimate is below the fast-model bound, by a factor of
+4.4 at 172 K and more at higher temperature. The run took 365 s wall on 4
+threads for the certificate and 88 s for the full-grid check.
+
 ## Limits
 
 These are carried from the archive and still hold:
 
 - The thermal intervals enclose the finite-domain discrete model, not the
   continuum. CAP and grid error are separate and unmeasured here. The
-  energy-quadrature error is measured above but not enclosed.
+  energy-quadrature error of each rule is an estimate from a coarser rule,
+  not an enclosure.
 - Only the eight sample energies have a directed-rounding inertia check. The
   17-energy and panel counts are numerical sign counts.
 - The certificate costs more than the full solve at this dimension: 9.8 s
@@ -307,8 +351,8 @@ These are carried from the archive and still hold:
   certificate. It produces a tight observable-directed interval with 1 to 3
   residual columns, independent of the 112 ports. It is no shortcut to the
   answer at 11,692 points.
-- The same-problem baselines are the archived Python and the whole-grid
-  sparse direct flux above. The archive names WISE (Jozwiak, Rahman and
+- The same-problem baselines are the archived Python, SciPy SuperLU, and
+  the faer whole-grid sparse direct flux above. The archive names WISE (Jozwiak, Rahman and
   Tscherbul, 2026) and Prins–Tscherbul basis truncation as the nearest
   published methods. Neither treats a reactive thermal trace, and neither
   has a same-problem timing here.
