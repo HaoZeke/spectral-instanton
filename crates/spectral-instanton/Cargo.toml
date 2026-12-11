@@ -122,6 +122,10 @@ path = "src/bin/si_cpmd_point.rs"
 required-features = ["con"]
 
 [[bin]]
+name = "si-cbe-doublet"
+path = "src/bin/si_cbe_doublet.rs"
+
+[[bin]]
 name = "si-nlo-evidence"
 path = "src/bin/si_nlo_evidence.rs"
 

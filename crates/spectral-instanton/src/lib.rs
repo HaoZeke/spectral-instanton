@@ -124,6 +124,7 @@ pub mod cap_slab_channels;
 pub mod coherent_certificate;
 pub mod optical_bounds;
 pub mod goal_acquisition;
+pub mod soft_doublet;
 mod matched_molecule;
 mod matched_thermal;
 mod qnf;

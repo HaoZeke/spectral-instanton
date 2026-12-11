@@ -268,7 +268,10 @@ impl Sector {
 }
 
 /// Mass-weighted Hessians of `beads` (each `d` long) from jet products.
-fn bead_hessians(
+///
+/// `inv_root` holds `m^{-1/2}` for each coordinate and `products` counts the
+/// Hessian-vector products spent.
+pub fn bead_hessians(
     pes: &CbePes,
     beads: &[Vec<f64>],
     inv_root: &[f64],
