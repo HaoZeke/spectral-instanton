@@ -85,6 +85,8 @@ pub use cold::{
     StepPairRate,
 };
 pub use cold::{cold_ln_kappa_from_uniform_with_seed_beta, UniformSeed};
+mod trace;
+pub use trace::{SolverEvent, SolverTraceSink};
 /// The forcing rule of [`Forcing::EisenstatWalker`].
 pub use rgmin_krylov::EisenstatWalker;
 mod detprime;

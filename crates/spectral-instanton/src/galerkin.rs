@@ -8,6 +8,8 @@ use crate::linalg::{self, orthonormal_span};
 use crate::newton::{LinearResidual, NewtonIterate, StepMetric};
 use crate::pes::Pes;
 use crate::spectral::{self, PI};
+#[cfg(test)]
+use crate::trace::{SolverEvent, SolverTraceSink};
 
 pub const HALVING: f64 = 0.5;
 
@@ -922,6 +924,31 @@ impl KrylovTrace {
 pub(crate) struct MinresRun {
     pub outcome: MinresOutcome,
     pub trace: KrylovTrace,
+}
+
+#[cfg(test)]
+pub(crate) fn gmres_open_traced<F>(
+    matvec: F,
+    rhs: &[f64],
+    tol: f64,
+    newton_step: usize,
+    sink: &mut dyn SolverTraceSink,
+) -> Result<MinresRun, SiError>
+where
+    F: FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
+{
+    let rhs_norm = norm2(rhs);
+    gmres_open(matvec, rhs, tol, |iteration, residual| {
+        if rhs_norm > 0.0 {
+            sink.record(&SolverEvent::GmresSweep {
+                newton_step,
+                sweep: iteration - 1,
+                relative_residual: residual / rhs_norm,
+                absolute_residual: residual,
+                krylov_dimension: iteration,
+            });
+        }
+    })
 }
 
 /// Full GMRES with no restart (Saad and Schultz 1986): Arnoldi by two
@@ -4067,5 +4094,77 @@ mod matvec_tests {
                 assert_eq!(rank, 5, "atoms {atoms} bond {bond:?}");
             }
         }
+    }
+
+    #[test]
+    fn traced_gmres_reports_absolute_and_rhs_relative_residuals() {
+        let diagonal = [1.0, -1.0];
+        let rhs = [1.0, 1.0];
+        let bnorm = norm2(&rhs);
+        let mut events = Vec::new();
+        let mut sink = |event: &crate::SolverEvent| events.push(*event);
+        let run = gmres_open_traced(
+            |v| {
+                Ok(v.iter()
+                    .zip(diagonal)
+                    .map(|(value, scale)| value * scale)
+                    .collect())
+            },
+            &rhs,
+            1.0,
+            rhs.len(),
+            &mut sink,
+        )
+        .expect("diagonal GMRES");
+        assert!(matches!(run.outcome, MinresOutcome::Converged(_)));
+        let mut sweeps = events.iter();
+        match sweeps.next().expect("one indefinite sweep") {
+            crate::SolverEvent::GmresSweep {
+                newton_step,
+                sweep,
+                relative_residual,
+                absolute_residual,
+                krylov_dimension,
+            } => {
+                assert_eq!(*newton_step, rhs.len());
+                assert_eq!(*krylov_dimension, *sweep + 1);
+                assert_eq!(absolute_residual.to_bits(), bnorm.to_bits());
+                assert_eq!(relative_residual.to_bits(), 1.0f64.to_bits());
+            }
+            other => panic!("unexpected GMRES event {other:?}"),
+        }
+        assert!(sweeps.next().is_none());
+
+        let diagonal = [2.0];
+        let rhs = [1.0];
+        let mut events = Vec::new();
+        let mut sink = |event: &crate::SolverEvent| events.push(*event);
+        let run = gmres_open_traced(
+            |v| {
+                Ok(v.iter()
+                    .zip(diagonal)
+                    .map(|(value, scale)| value * scale)
+                    .collect())
+            },
+            &rhs,
+            0.0,
+            rhs.len(),
+            &mut sink,
+        )
+        .expect("scalar diagonal GMRES");
+        assert!(matches!(run.outcome, MinresOutcome::Converged(_)));
+        let mut sweeps = events.iter();
+        match sweeps.next().expect("one scalar sweep") {
+            crate::SolverEvent::GmresSweep {
+                relative_residual,
+                absolute_residual,
+                ..
+            } => {
+                assert_eq!(absolute_residual.to_bits(), 0.0f64.to_bits());
+                assert_eq!(relative_residual.to_bits(), 0.0f64.to_bits());
+            }
+            other => panic!("unexpected GMRES event {other:?}"),
+        }
+        assert!(sweeps.next().is_none());
     }
 }

@@ -196,7 +196,7 @@ fn cold_row<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    options: ColdOptions,
+    options: ColdOptions<'_>,
 ) -> Result<ColdRate, SiError> {
     cold_ln_kappa_with_options(pes, system, beta, options)
 }
