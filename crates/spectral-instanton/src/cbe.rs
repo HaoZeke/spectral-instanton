@@ -2943,4 +2943,50 @@ mod tests {
         assert_eq!(sturm.total, 4);
         assert_eq!(sturm.maslov, 4);
     }
+    /// Call profile of the uniform route on H + CH4 under each cost switch.
+    /// Run with `--ignored --nocapture`; it asserts nothing.
+    #[test]
+    #[ignore = "profile: prints call counts per switch"]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn profile_uniform_route_switches() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        // 16384-bead jet-Hessian references at the i-PI beta, and the
+        // temperature that gives the crate that beta.
+        let kb_ratio = 3.1668152e-06 / KB_DEFAULT;
+        let cases = [(300.0, 2.2734060879806015), (150.0, 11.450226201786528)];
+        let (mut pes, saddle, energy) = physical_cbe();
+        for (two_grid, interp) in [(false, false), (true, false), (false, true), (true, true)] {
+            set_uniform_two_grid(two_grid);
+            set_hill_interpolation(interp);
+            for (t, reference) in cases {
+                let start = std::time::Instant::now();
+                let got = cbe_ln_kappa(&mut pes, &saddle, energy, t * kb_ratio);
+                let wall = start.elapsed().as_secs_f64();
+                match got {
+                    Ok(r) => eprintln!(
+                        "PROFILE two_grid={two_grid} interp={interp} T={t} k={} nq={} ln_kappa={:.12} gap={:+.3e} bar={:.2e} forces={} hvps={} orbit_forces={} orbit_hvps={} saddle_hvps={} hill_hvps={} newton_steps={} equiv={} wall={wall:.3}",
+                        r.k_count,
+                        r.nodes,
+                        r.log_kappa,
+                        r.log_kappa - reference,
+                        r.bar,
+                        r.forces,
+                        r.hvps,
+                        r.orbit_forces,
+                        r.orbit_hvps,
+                        r.saddle_hvps,
+                        r.hill_final_hvps,
+                        r.newton.len(),
+                        r.forces + 2 * r.hvps
+                    ),
+                    Err(e) => eprintln!("PROFILE two_grid={two_grid} interp={interp} T={t} error {e}"),
+                }
+            }
+        }
+        set_uniform_two_grid(false);
+        set_hill_interpolation(false);
+    }
 }
