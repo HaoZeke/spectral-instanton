@@ -361,16 +361,16 @@ fn two_grid_action_change<P: Pes>(
 /// is read on the same orbit and moves at first order in the orbit error. A
 /// chord Newton that reuses one factor per cosine level contracts linearly
 /// and can stop just inside the target.
-pub(crate) const DETERMINANT_POLISH: f64 = 1e-2;
+pub(crate) const DETERMINANT_RESIDUAL_FRACTION: f64 = 1e-2;
 
-/// The returned orbit, taken by Newton to [`DETERMINANT_POLISH`] times `tol`,
+/// The returned orbit, taken by Newton to [`DETERMINANT_RESIDUAL_FRACTION`] times `tol`,
 /// or to the residual floor of the surface below `tol`.
 ///
-/// Only an orbit whose determinant is read is polished: continuation rungs
-/// and seeds are not, and the last rung is polished after its tail is
-/// trimmed.
+/// Only an orbit whose determinant is read is converged this far:
+/// continuation rungs and seeds are not, and the last rung is converged
+/// after its tail is trimmed.
 #[allow(clippy::too_many_arguments)]
-fn polish_instanton<P: Pes>(
+fn converge_for_determinant<P: Pes>(
     mut instanton: Instanton,
     beta: f64,
     masses: &[f64],
@@ -380,7 +380,7 @@ fn polish_instanton<P: Pes>(
     tol: f64,
 ) -> Result<Instanton, SiError> {
     let k = instanton.k_count;
-    let polished = galerkin::newton_cc_floor(
+    let converged = galerkin::newton_cc_floor(
         &instanton.coeff,
         k,
         beta,
@@ -388,12 +388,12 @@ fn polish_instanton<P: Pes>(
         motion,
         pes,
         counter,
-        DETERMINANT_POLISH * tol,
+        DETERMINANT_RESIDUAL_FRACTION * tol,
         dealias_m(k),
         Some(tol),
     )?;
-    instanton.coeff = polished.coeff;
-    instanton.newton.extend(polished.iterates);
+    instanton.coeff = converged.coeff;
+    instanton.newton.extend(converged.iterates);
     Ok(instanton)
 }
 
@@ -891,7 +891,7 @@ fn orbit_from_saddle<P: Pes>(
             .map_err(|_| SiError::runtime("the saddle orbit index is negative"))?;
         return Err(SiError::index(1, found));
     }
-    polish_instanton(
+    converge_for_determinant(
         Instanton {
             coeff,
             tangent,
@@ -1516,7 +1516,7 @@ pub(crate) fn solve_orbit_any_index<P: Pes>(
                     index,
                     tangent,
                     newton,
-                }) => polish_instanton(
+                }) => converge_for_determinant(
                     Instanton {
                         coeff,
                         tangent,
@@ -1559,7 +1559,7 @@ pub(crate) fn solve_orbit_any_index<P: Pes>(
                 converge_cosines(coeff, k, beta, masses, motion, pes, counter, e_ts, tol)?;
             let (index, tangent) =
                 index_and_tangent(&corrected, kc, beta, masses, motion, pes, counter)?;
-            polish_instanton(
+            converge_for_determinant(
                 Instanton {
                     coeff: corrected,
                     tangent,
@@ -1936,7 +1936,7 @@ pub fn find_instanton_continue<P: Pes>(
         },
     )?;
     newton.extend(continued);
-    polish_instanton(
+    converge_for_determinant(
         Instanton {
             coeff,
             tangent,
@@ -1983,7 +1983,7 @@ pub fn find_instanton_from<P: Pes>(
             .map_err(|_| SiError::runtime("the continued orbit index is negative"))?;
         return Err(SiError::index(1, found));
     }
-    polish_instanton(
+    converge_for_determinant(
         Instanton {
             coeff: corrected,
             tangent,
