@@ -10,8 +10,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use spectral_instanton::{
-    cbe_ln_kappa, cbe_masses, cold_ln_kappa, coupled_masses, CbePes, ColdSystem, CoupledWell, Pes,
-    KB_DEFAULT,
+    cbe_ln_kappa, cold_ln_kappa, coupled_masses, CbePes, ColdSystem, CoupledWell, Pes, KB_DEFAULT,
 };
 
 fn main() {

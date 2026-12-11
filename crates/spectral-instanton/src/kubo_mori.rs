@@ -291,7 +291,9 @@ fn gauss_legendre_01(n: usize) -> (Vec<f64>, Vec<f64>) {
 /// attribution.
 pub fn pauli_composition_benchmark() -> PauliCompositionResult {
     let n_e = 2401usize;
-    let e_grid: Vec<f64> = (0..n_e).map(|i| 12.0 * i as f64 / (n_e - 1) as f64).collect();
+    let e_grid: Vec<f64> = (0..n_e)
+        .map(|i| 12.0 * i as f64 / (n_e - 1) as f64)
+        .collect();
     let l0 = pauli_eval_at(&e_grid, 0.0, 0.0).0;
     let la = pauli_eval_at(&e_grid, 1.0, 0.0).0 - l0;
     let lb = pauli_eval_at(&e_grid, 0.0, 1.0).0 - l0;
@@ -413,11 +415,15 @@ impl PositivePanelMoments {
     /// Evaluate guaranteed `[lower, upper]` thermal integral enclosure for
     /// `∫_a^b exp(−β E) dμ(E)` using the precomputed moments (zero oracle calls).
     pub fn thermal_enclosure(&self, beta: f64) -> (f64, f64) {
-        let lower = self.gauss_weights[0] * (-beta * (self.mid + self.rad * self.gauss_nodes[0])).exp()
+        let lower = self.gauss_weights[0]
+            * (-beta * (self.mid + self.rad * self.gauss_nodes[0])).exp()
             + self.gauss_weights[1] * (-beta * (self.mid + self.rad * self.gauss_nodes[1])).exp();
-        let upper = self.lobatto_weights[0] * (-beta * (self.mid + self.rad * self.lobatto_nodes[0])).exp()
-            + self.lobatto_weights[1] * (-beta * (self.mid + self.rad * self.lobatto_nodes[1])).exp()
-            + self.lobatto_weights[2] * (-beta * (self.mid + self.rad * self.lobatto_nodes[2])).exp();
+        let upper = self.lobatto_weights[0]
+            * (-beta * (self.mid + self.rad * self.lobatto_nodes[0])).exp()
+            + self.lobatto_weights[1]
+                * (-beta * (self.mid + self.rad * self.lobatto_nodes[1])).exp()
+            + self.lobatto_weights[2]
+                * (-beta * (self.mid + self.rad * self.lobatto_nodes[2])).exp();
         (lower, upper)
     }
 }
@@ -508,13 +514,67 @@ mod tests {
 
         // Verify gradient & mixed derivative against centered finite differences.
         let h1 = 1e-5;
-        let p0 = eval_kubo_mori_real(&energies, &weights, beta, 2, &k0, &ops, &[lam[0] + h1, lam[1]]).unwrap();
-        let m0 = eval_kubo_mori_real(&energies, &weights, beta, 2, &k0, &ops, &[lam[0] - h1, lam[1]]).unwrap();
+        let p0 = eval_kubo_mori_real(
+            &energies,
+            &weights,
+            beta,
+            2,
+            &k0,
+            &ops,
+            &[lam[0] + h1, lam[1]],
+        )
+        .unwrap();
+        let m0 = eval_kubo_mori_real(
+            &energies,
+            &weights,
+            beta,
+            2,
+            &k0,
+            &ops,
+            &[lam[0] - h1, lam[1]],
+        )
+        .unwrap();
         let h2 = 1e-4;
-        let pp = eval_kubo_mori_real(&energies, &weights, beta, 2, &k0, &ops, &[lam[0] + h2, lam[1] + h2]).unwrap();
-        let pm = eval_kubo_mori_real(&energies, &weights, beta, 2, &k0, &ops, &[lam[0] + h2, lam[1] - h2]).unwrap();
-        let mp = eval_kubo_mori_real(&energies, &weights, beta, 2, &k0, &ops, &[lam[0] - h2, lam[1] + h2]).unwrap();
-        let mm = eval_kubo_mori_real(&energies, &weights, beta, 2, &k0, &ops, &[lam[0] - h2, lam[1] - h2]).unwrap();
+        let pp = eval_kubo_mori_real(
+            &energies,
+            &weights,
+            beta,
+            2,
+            &k0,
+            &ops,
+            &[lam[0] + h2, lam[1] + h2],
+        )
+        .unwrap();
+        let pm = eval_kubo_mori_real(
+            &energies,
+            &weights,
+            beta,
+            2,
+            &k0,
+            &ops,
+            &[lam[0] + h2, lam[1] - h2],
+        )
+        .unwrap();
+        let mp = eval_kubo_mori_real(
+            &energies,
+            &weights,
+            beta,
+            2,
+            &k0,
+            &ops,
+            &[lam[0] - h2, lam[1] + h2],
+        )
+        .unwrap();
+        let mm = eval_kubo_mori_real(
+            &energies,
+            &weights,
+            beta,
+            2,
+            &k0,
+            &ops,
+            &[lam[0] - h2, lam[1] - h2],
+        )
+        .unwrap();
 
         let fd_g0 = (p0.log_z - m0.log_z) / (2.0 * h1);
         let fd_l01 = (pp.log_z - pm.log_z - mp.log_z + mm.log_z) / (4.0 * h2 * h2);
@@ -561,7 +621,10 @@ mod tests {
             }
             if prev_w.is_finite() {
                 // O(n^{-4}) convergence: doubling n shrinks width by ~16x (at least 8x).
-                assert!(prev_w / max_rel > 8.0, "n={n}: prev={prev_w}, cur={max_rel}");
+                assert!(
+                    prev_w / max_rel > 8.0,
+                    "n={n}: prev={prev_w}, cur={max_rel}"
+                );
             }
             prev_w = max_rel;
         }

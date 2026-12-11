@@ -275,8 +275,10 @@ mod tests {
         let x_turn = (1.0_f64 / energy).ln().sqrt();
         let v_fn = |x: f64| (-x * x).exp();
 
-        let enc128 = forbidden_core_enclosure(v_fn, 2.0, -x_turn, x_turn, energy, hbar, 128).unwrap();
-        let enc512 = forbidden_core_enclosure(v_fn, 2.0, -x_turn, x_turn, energy, hbar, 512).unwrap();
+        let enc128 =
+            forbidden_core_enclosure(v_fn, 2.0, -x_turn, x_turn, energy, hbar, 128).unwrap();
+        let enc512 =
+            forbidden_core_enclosure(v_fn, 2.0, -x_turn, x_turn, energy, hbar, 512).unwrap();
         let enc2048 =
             forbidden_core_enclosure(v_fn, 2.0, -x_turn, x_turn, energy, hbar, 2048).unwrap();
 

@@ -375,8 +375,10 @@ mod tests {
         // Smooth even potential shift U(θ) = -3.0 + 1.8 cos(θ) + 0.4 cos(2θ) + 0.08 cos(3θ).
         let u_cos = [-3.0_f64, 0.9, 0.2, 0.04];
         let u_sup = u_cos[0].abs() + 2.0 * u_cos[1..].iter().map(|x| x.abs()).sum::<f64>();
-        let d48 = continuum_dissipative_fredholm_det(&u_cos, 6.0, 0.3, 8.0, 48, 2048, u_sup).unwrap();
-        let d96 = continuum_dissipative_fredholm_det(&u_cos, 6.0, 0.3, 8.0, 96, 4096, u_sup).unwrap();
+        let d48 =
+            continuum_dissipative_fredholm_det(&u_cos, 6.0, 0.3, 8.0, 48, 2048, u_sup).unwrap();
+        let d96 =
+            continuum_dissipative_fredholm_det(&u_cos, 6.0, 0.3, 8.0, 96, 4096, u_sup).unwrap();
         assert!(d96.high_tail_radius < d48.high_tail_radius);
         assert!(
             (d96.total_log_abs_det - d48.total_log_abs_det).abs() < 1e-6,

@@ -54,7 +54,10 @@ impl C64 {
     }
     fn div(self, o: Self) -> Self {
         let d = o.0 * o.0 + o.1 * o.1;
-        Self((self.0 * o.0 + self.1 * o.1) / d, (self.1 * o.0 - self.0 * o.1) / d)
+        Self(
+            (self.0 * o.0 + self.1 * o.1) / d,
+            (self.1 * o.0 - self.0 * o.1) / d,
+        )
     }
     fn norm2(self) -> f64 {
         self.0 * self.0 + self.1 * self.1
@@ -63,7 +66,12 @@ impl C64 {
 
 /// Complex Gaussian elimination with partial pivoting solving `A X = B` where
 /// `A` is `n × n` and `B` is `n × m` (both row-major).
-fn solve_complex_multi(a_in: &[C64], n: usize, b_in: &[C64], m: usize) -> Result<Vec<C64>, SiError> {
+fn solve_complex_multi(
+    a_in: &[C64],
+    n: usize,
+    b_in: &[C64],
+    m: usize,
+) -> Result<Vec<C64>, SiError> {
     let mut a = a_in.to_vec();
     let mut b = b_in.to_vec();
     for k in 0..n {
@@ -77,7 +85,9 @@ fn solve_complex_multi(a_in: &[C64], n: usize, b_in: &[C64], m: usize) -> Result
             }
         }
         if best <= 1e-30 {
-            return Err(SiError::runtime("singular complex system in channel_operator"));
+            return Err(SiError::runtime(
+                "singular complex system in channel_operator",
+            ));
         }
         if piv != k {
             for j in k..n {
@@ -149,7 +159,9 @@ pub fn verify_channel_operator_schur(
     k_retain: usize,
 ) -> Result<ChannelOperatorVerification, SiError> {
     if n_x < 7 || n_x.is_multiple_of(2) || n_y < 2 || k_retain == 0 || k_retain >= n_y {
-        return Err(SiError::value("invalid verify_channel_operator_schur sizes"));
+        return Err(SiError::value(
+            "invalid verify_channel_operator_schur sizes",
+        ));
     }
     let dx = 0.35_f64;
     let t_kin = 0.5 / (dx * dx);
@@ -167,8 +179,16 @@ pub fn verify_channel_operator_schur(
     for ix in 0..n_x {
         let x = (ix as f64 - n_half as f64) * dx;
         let v_bar = 1.0 / x.cosh().powi(2);
-        let cap_l = if x < -x_cap { 0.8 * (-x - x_cap).powi(2) } else { 0.0 };
-        let cap_r = if x > x_cap { 0.8 * (x - x_cap).powi(2) } else { 0.0 };
+        let cap_l = if x < -x_cap {
+            0.8 * (-x - x_cap).powi(2)
+        } else {
+            0.0
+        };
+        let cap_r = if x > x_cap {
+            0.8 * (x - x_cap).powi(2)
+        } else {
+            0.0
+        };
         for iy in 0..n_y {
             let idx = ix * n_y + iy;
             w_l[idx] = cap_l;
@@ -379,7 +399,9 @@ pub fn uniform_isotope_scale_collinear(
         && k0_a > 0.0
         && gamma1_a.is_finite())
     {
-        return Err(SiError::value("invalid uniform_isotope_scale_collinear args"));
+        return Err(SiError::value(
+            "invalid uniform_isotope_scale_collinear args",
+        ));
     }
     let a = mass_ratio_m_b_over_m_a.sqrt();
     let s_b = a * s_a;
@@ -421,8 +443,10 @@ mod tests {
         let k0_h = 0.00794508;
         let g1_h = (0.01219945_f64 / k0_h).ln();
         // D/H mass ratio ≈ 1.998467, T/H ≈ 2.993718.
-        let (_, k0_d, _, k1c_d) = uniform_isotope_scale_collinear(1.998467, s_h, k0_h, g1_h).unwrap();
-        let (_, k0_t, _, k1c_t) = uniform_isotope_scale_collinear(2.993718, s_h, k0_h, g1_h).unwrap();
+        let (_, k0_d, _, k1c_d) =
+            uniform_isotope_scale_collinear(1.998467, s_h, k0_h, g1_h).unwrap();
+        let (_, k0_t, _, k1c_t) =
+            uniform_isotope_scale_collinear(2.993718, s_h, k0_h, g1_h).unwrap();
         assert!((k0_d / 4.06747e-7 - 1.0).abs() < 2e-2);
         assert!((k1c_d / 5.50893e-7 - 1.0).abs() < 2e-2);
         assert!((k0_t / 2.27132e-10 - 1.0).abs() < 3e-2);

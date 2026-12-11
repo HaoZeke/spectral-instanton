@@ -45,7 +45,7 @@ rustfft = "6.2"
 twofloat = "0.8.4"
 clap = { version = "4.6.9", features = ["derive"] }
 capnp = { version = "0.20", optional = true }
-sha2 = "0.10"
+sha2 = { version = "0.10", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 toml = "1.2.1"
@@ -66,7 +66,7 @@ eindir-core = { git = "https://github.com/HaoZeke/eindir.git", rev = "f3c42130bb
 [features]
 default = []
 con = []
-capnp-wire = ["dep:capnp", "dep:capnpc"]
+capnp-wire = ["dep:capnp", "dep:capnpc", "dep:sha2"]
 # MPFR intervals for the CoupledWell Chebyshev HVP. Pulls in LGPL-3.0-or-later
 # rug. Building it needs m4, make, and a C compiler for gmp-mpfr-sys.
 certify-mpfr = ["dep:rug"]

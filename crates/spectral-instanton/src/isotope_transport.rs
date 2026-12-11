@@ -60,7 +60,9 @@ pub fn equal_action_quartic_ray(
         && b_tgt > 0.0
         && d >= 1)
     {
-        return Err(SiError::value("invalid equal_action_quartic_ray parameters"));
+        return Err(SiError::value(
+            "invalid equal_action_quartic_ray parameters",
+        ));
     }
     if u == 0.0 {
         return Ok((0.0, (b_src / b_tgt).powf(0.5 * d as f64)));
@@ -80,7 +82,9 @@ pub fn equal_action_quartic_ray(
 /// `[min(1, √rho_q)^{d/2}, max(1, √rho_q)^{d/2}]`.
 pub fn whitened_ray_weight_bounds(rho_q: f64, d: usize) -> Result<(f64, f64), SiError> {
     if !(rho_q.is_finite() && rho_q > 0.0 && d >= 2) {
-        return Err(SiError::value("whitened_ray_weight_bounds requires rho_q > 0, d >= 2"));
+        return Err(SiError::value(
+            "whitened_ray_weight_bounds requires rho_q > 0, d >= 2",
+        ));
     }
     let s = rho_q.sqrt();
     let exp = 0.5 * d as f64;
@@ -93,7 +97,9 @@ pub fn whitened_ray_weight_bounds(rho_q: f64, d: usize) -> Result<(f64, f64), Si
 /// used for Rao–Blackwell conditional radial elimination.
 pub fn quartic_radial_integral(a: f64, b: f64) -> Result<f64, SiError> {
     if !(a.is_finite() && a > 0.0 && b.is_finite() && b >= 0.0) {
-        return Err(SiError::value("quartic_radial_integral requires a > 0, b >= 0"));
+        return Err(SiError::value(
+            "quartic_radial_integral requires a > 0, b >= 0",
+        ));
     }
     let s = 2.0 * a.sqrt();
     Ok((PI.sqrt() / s) * erfcx(b / s))
@@ -223,7 +229,9 @@ pub fn high_dim_fourier_transport_benchmark(
     seed: u64,
 ) -> Result<HighDimFourierTransport, SiError> {
     if k_pairs == 0 || n_samples < 100 {
-        return Err(SiError::value("invalid high_dim_fourier_transport_benchmark args"));
+        return Err(SiError::value(
+            "invalid high_dim_fourier_transport_benchmark args",
+        ));
     }
     let tau = 8.0_f64;
     let nu = 2.0 * PI / tau;
