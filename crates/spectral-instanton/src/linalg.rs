@@ -434,9 +434,19 @@ pub fn svd_values(a: &[f64], m: usize, n: usize) -> Result<Vec<f64>, SiError> {
 /// Singular values used as a determinant go through [`svd_values`]: the
 /// vector job is not a values algorithm on a graded block monodromy.
 pub fn svd_thin(a: &[f64], m: usize, n: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let (u, s, _) = svd_full_thin(a, m, n)?;
+    Ok((u, s))
+}
+
+/// Thin SVD including the right singular vectors in row-major order.
+pub fn svd_full_thin(
+    a: &[f64],
+    m: usize,
+    n: usize,
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), SiError> {
     let k = svd_extent(a, m, n)?;
     if k == 0 {
-        return Ok((vec![], vec![]));
+        return Ok((vec![], vec![], vec![]));
     }
     let mut acol = to_col(a, m, n);
     let mut s = vec![0.0; k];
@@ -474,7 +484,8 @@ pub fn svd_thin(a: &[f64], m: usize, n: usize) -> Result<(Vec<f64>, Vec<f64>), S
             u_row[i * k + j] = u[j * m + i];
         }
     }
-    Ok((u_row, s))
+    let vt_row = (0..k * n).map(|i| vt[(i % n) * k + i / n]).collect();
+    Ok((u_row, s, vt_row))
 }
 
 /// Orthonormal columns spanning `a` (m, n), at the NumPy `matrix_rank` cutoff.

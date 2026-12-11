@@ -105,6 +105,7 @@ mod next_order;
 mod pinned_flux;
 mod reaction_measure;
 mod green_transfer;
+pub mod tensor_prefix;
 pub mod symbol_tail;
 mod matched_molecule;
 mod matched_thermal;
@@ -130,7 +131,7 @@ pub use scattering_composition::{
     coherent_range, delta_barrier, free_segment, phase_averaged, Complex, ScatteringBlock,
 };
 pub use green_transfer::{
-    forced_orbit_laplacian, ChainNlo, ChainNode, GreenTransfer, RadialPairJet, SignedBorder,
+    forced_orbit_laplacian, ChainNlo, ChainNode, FactoredSite, GreenTransfer, ProjectedHill, RadialPairJet, SignedBorder,
 };
 pub use semiseparable::{ordered_loops, OrderedLoops, Sample};
 mod projected_nlo;

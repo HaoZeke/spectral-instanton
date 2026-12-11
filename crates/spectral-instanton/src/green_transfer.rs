@@ -76,6 +76,73 @@ pub struct SignedBorder {
     pub signs: Vec<f64>,
 }
 
+/// A symmetric cubic action vertex as signed rank-one cubes in physical
+/// mass-weighted local coordinates. The quartic has already been contracted
+/// against the local signed covariance supplied to the site oracle.
+#[derive(Debug, Clone)]
+pub struct FactoredSite {
+    pub quartic_trace: f64,
+    pub cubes: Vec<(f64, Vec<f64>)>,
+}
+
+impl FactoredSite {
+    /// Form an exact cubic carrier and double quartic trace from the first
+    /// and second directional derivatives of the local Hessian. The oracle
+    /// is called once per eigenvector of the current signed covariance.
+    /// It must return symmetric d-by-d matrices D_u H and D_u^2 H.
+    /// Derivative provenance and higher-jet error are not inferred here.
+    ///
+    /// Decompose C[u] into eigenpairs (mu,v). The symmetric cubic
+    /// polynomial contains mu (u·x)(v·x)^2, which is exactly
+    /// mu[(u+v)^3+(u−v)^3−2u^3]/6. Combine the u^3 weights.
+    /// One matrix slice at a time; worst-case dense CP storage is still
+    /// cubic when all slice eigenvalues are nonzero.
+    pub fn from_hessian_jets<F>(d: usize, covariance: &[f64], mut jet: F) -> Result<Self, SiError>
+    where
+        F: FnMut(&[f64]) -> Result<(Vec<f64>, Vec<f64>), SiError>,
+    {
+        if d == 0 || covariance.len() != d * d || covariance.iter().any(|x| !x.is_finite()) {
+            return Err(SiError::value("invalid site covariance"));
+        }
+        let (lambda, u) = crate::linalg::eigh(covariance, d)?;
+        let mut cubes = Vec::new();
+        let mut quartic_trace = 0.;
+        for a in 0..d {
+            let dir: Vec<f64> = (0..d).map(|j| u[j * d + a]).collect();
+            let (first, second) = jet(&dir)?;
+            if first.len() != d * d
+                || second.len() != d * d
+                || first.iter().chain(&second).any(|x| !x.is_finite())
+            {
+                return Err(SiError::value("invalid local directional Hessian jet"));
+            }
+            quartic_trace += lambda[a] * dot(covariance, &second);
+            let (mu, v) = crate::linalg::eigh(&first, d)?;
+            let mut center = 0.;
+            for b in 0..d {
+                if mu[b] == 0. {
+                    continue;
+                }
+                let plus: Vec<f64> = (0..d).map(|j| dir[j] + v[j * d + b]).collect();
+                let minus: Vec<f64> = (0..d).map(|j| dir[j] - v[j * d + b]).collect();
+                cubes.push((mu[b] / 6., plus));
+                cubes.push((mu[b] / 6., minus));
+                center -= mu[b] / 3.;
+            }
+            if center != 0. {
+                cubes.push((center, dir));
+            }
+        }
+        if !quartic_trace.is_finite() {
+            return Err(SiError::value("nonfinite quartic trace"));
+        }
+        Ok(Self {
+            quartic_trace,
+            cubes,
+        })
+    }
+}
+
 /// The contracted terms and the transfer's certificate.
 #[derive(Debug, Clone, Copy)]
 pub struct ChainNlo {
@@ -86,16 +153,28 @@ pub struct ChainNlo {
     pub gamma: f64,
     /// Largest `‖P_i‖₂²` met, at most one up to rounding.
     pub transfer_norm_sq: f64,
-    /// Smallest eigenvalue of the anchor Schur complement over its largest.
+    /// Smallest absolute eigenvalue over largest of the anchor Schur
+    /// complement (equilibrated for constrained factorization).
     pub anchor_conditioning: f64,
+}
+
+/// Diagnostics from the same projected Hill factorization that supplies
+/// the signed covariance. Determinant is in an orthonormal physical
+/// tangent basis, independent of the scaling of gauge columns.
+#[derive(Debug, Clone, Copy)]
+pub struct ProjectedHill {
+    pub logabsdet: f64,
+    pub negative: usize,
+    pub gauge_rank: usize,
+    pub anchor_count: usize,
 }
 
 /// The node factors and transfers of the covariance gauge.
 #[derive(Debug, Clone)]
 pub struct GreenTransfer {
     pub d: usize,
-    /// Columns of each factor: `d` open, `d` anchor border, then the signed
-    /// border.
+    /// Columns: d open, the anchor/gauge Schur columns, then any explicit
+    /// signed border. In the legacy positive cycle there are d anchor columns.
     pub r: usize,
     pub factors: Vec<Vec<f64>>,
     /// `P_i` for `i = 0..N−1`; the anchor's and the last node's are unused
@@ -210,6 +289,41 @@ impl GreenTransfer {
         cyclic: bool,
         border: Option<&SignedBorder>,
     ) -> Result<Self, SiError> {
+        Self::new_impl(d, nodes, cyclic, border, None).map(|x| x.0)
+    }
+
+    /// Project collective gauge columns U directly, with the signed
+    /// bordered inverse of [H,U;U^T,0]. The open complement
+    /// is partitioned at nonpositive pivots; the remaining Schur complement
+    /// may be indefinite. Exactly gauge_rank + expected_negative negative
+    /// eigenvalues are required; an unresolved gap is refused.
+    /// Gauge rows are d-by-rank, row-major, across ALL nodes.
+    pub fn new_constrained(
+        d: usize,
+        nodes: &[ChainNode],
+        gauge: &[Vec<f64>],
+        expected_negative: usize,
+    ) -> Result<Self, SiError> {
+        Self::new_constrained_hill(d, nodes, gauge, expected_negative).map(|x| x.0)
+    }
+
+    /// Return the projected log determinant and inverse from one elimination.
+    pub fn new_constrained_hill(
+        d: usize,
+        nodes: &[ChainNode],
+        gauge: &[Vec<f64>],
+        expected_negative: usize,
+    ) -> Result<(Self, ProjectedHill), SiError> {
+        Self::new_impl(d, nodes, true, None, Some((gauge, expected_negative)))
+    }
+
+    fn new_impl(
+        d: usize,
+        nodes: &[ChainNode],
+        cyclic: bool,
+        border: Option<&SignedBorder>,
+        constrained: Option<(&[Vec<f64>], usize)>,
+    ) -> Result<(Self, ProjectedHill), SiError> {
         let n = nodes.len();
         if d == 0 || n < 3 {
             return Err(SiError::value(
@@ -223,6 +337,58 @@ impl GreenTransfer {
                 )));
             }
         }
+        let (gauge, expected_negative) = if let Some((u, negative)) = constrained {
+            if u.len() != n || u.is_empty() || u[0].len() % d != 0 {
+                return Err(SiError::value("invalid collective gauge shape"));
+            }
+            let rank = u[0].len() / d;
+            if u.iter()
+                .any(|row| row.len() != d * rank || row.iter().any(|x| !x.is_finite()))
+            {
+                return Err(SiError::value("invalid collective gauge rows"));
+            }
+            let norms: Vec<f64> = (0..rank)
+                .map(|c| {
+                    u.iter()
+                        .flat_map(|row| (0..d).map(move |a| row[a * rank + c]))
+                        .fold(0_f64, |acc, x| acc.hypot(x))
+                })
+                .collect();
+            if norms.iter().any(|x| !x.is_finite() || *x == 0.) {
+                return Err(SiError::value("zero or nonfinite collective gauge column"));
+            }
+            let scaled: Vec<Vec<f64>> = u
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .enumerate()
+                        .map(|(j, x)| x / norms[j % rank])
+                        .collect()
+                })
+                .collect();
+            (scaled, negative)
+        } else {
+            (vec![vec![]; n], 0)
+        };
+        let gauge_rank = gauge[0].len() / d;
+        let mut logabsdet = 0.;
+        // Bordered determinant identity subtracts log det(U^T U).
+        // Gauge rows have already been normalized columnwise.
+        if gauge_rank > 0 {
+            let mut gram = vec![0.; gauge_rank * gauge_rank];
+            for u in &gauge {
+                let add = matmul(&transpose(u, d, gauge_rank), u, gauge_rank, d, gauge_rank);
+                for (x, y) in gram.iter_mut().zip(add) {
+                    *x += y;
+                }
+            }
+            let l = cholesky(&gram, gauge_rank, "collective gauge Gram")?;
+            logabsdet -= 2.
+                * (0..gauge_rank)
+                    .map(|i| l[i * gauge_rank + i].ln())
+                    .sum::<f64>();
+        }
+
         let extra = match border {
             Some(b) => {
                 if b.rows.len() != n || b.rows.iter().any(|r| r.len() != d * b.signs.len()) {
@@ -235,32 +401,72 @@ impl GreenTransfer {
             }
             None => 0,
         };
-        // The open chain runs over nodes 1..N when cyclic, 0..N otherwise.
+        // Greedy exact-domain partition: each failed positive Schur
+        // pivot becomes an additional anchor, not a shifted Hessian.
+        // In the constrained case this guarantees a positive complement,
+        // though if too many pivots fail the signed border becomes large.
         let start = usize::from(cyclic);
-        let open: Vec<usize> = (start..n).collect();
-        let m = open.len();
-        // Forward pivots.
-        let mut pivot_chol: Vec<Vec<f64>> = Vec::with_capacity(m);
-        let mut reach: Vec<Vec<f64>> = Vec::with_capacity(m);
-        for (p, &i) in open.iter().enumerate() {
+        let mut anchors: Vec<usize> = if cyclic { vec![0] } else { vec![] };
+        let mut open: Vec<usize> = Vec::new();
+        let mut pivot_chol: Vec<Vec<f64>> = Vec::new();
+        let mut reach: Vec<Vec<f64>> = Vec::new();
+        for i in start..n {
+            let p = open.len();
             let mut dp = nodes[i].diagonal.clone();
-            if p > 0 {
-                // D_p = A_p − K_{p−1}ᵀ D_{p−1}⁻¹ K_{p−1} = A_p + K_{p−1}ᵀ R_{p−1}.
+            if p > 0 && open[p - 1] + 1 == i {
                 let k = &nodes[open[p - 1]].coupling;
                 let corr = matmul(&transpose(k, d, d), &reach[p - 1], d, d, d);
-                for (x, c) in dp.iter_mut().zip(&corr) {
-                    *x += c;
+                for (a, b) in dp.iter_mut().zip(corr) {
+                    *a += b;
                 }
             }
-            let l = cholesky(&dp, d, "a Schur pivot of the open chain")?;
-            if p + 1 < m {
-                let k = &nodes[i].coupling;
-                let r: Vec<f64> = spd_solve(&l, k, d, d).iter().map(|x| -x).collect();
-                reach.push(r);
+            // A square-root roundoff balance for a Schur solve: if the
+            // normalized gap is at most sqrt(d eps), elimination may lose
+            // more than sqrt(d eps) relatively. Retain that block instead.
+            // This is a finite-precision conditioning guard, not a PES fit
+            // or a certified forward-error bound.
+            let weak = if constrained.is_some() {
+                let (lo, hi) = symmetric_eig_extremes(&dp, d)?;
+                !(lo > hi * (d as f64 * f64::EPSILON).sqrt() && hi.is_finite())
             } else {
-                reach.push(vec![0.0; d * d]);
+                false
+            };
+            let l = match if weak {
+                Err(SiError::runtime("weak open Schur pivot"))
+            } else {
+                cholesky(&dp, d, "a Schur pivot of the open chain")
+            } {
+                Ok(l) => l,
+                Err(e) => {
+                    if constrained.is_some() {
+                        anchors.push(i);
+                        if p > 0 && open[p - 1] + 1 == i {
+                            reach[p - 1].fill(0.);
+                        }
+                        continue;
+                    } else {
+                        return Err(e);
+                    }
+                }
+            };
+            if i + 1 < n {
+                let k = &nodes[i].coupling;
+                reach.push(spd_solve(&l, k, d, d).iter().map(|x| -x).collect());
+            } else {
+                reach.push(vec![0.; d * d]);
             }
+            logabsdet += 2. * (0..d).map(|j| l[j * d + j].ln()).sum::<f64>();
             pivot_chol.push(l);
+            open.push(i);
+        }
+        let m = open.len();
+        let mut open_position = vec![None; n];
+        let mut anchor_position = vec![None; n];
+        for (p, &i) in open.iter().enumerate() {
+            open_position[i] = Some(p);
+        }
+        for (p, &i) in anchors.iter().enumerate() {
+            anchor_position[i] = Some(p);
         }
         // Backward covariance g_p and its Cholesky factor.
         let mut g = vec![Vec::new(); m];
@@ -289,69 +495,151 @@ impl GreenTransfer {
             transfer_norm_sq = transfer_norm_sq.max(hi);
             open_transfer[p] = pp;
         }
-        // Anchor border.
-        let mut anchor_conditioning = 1.0;
+        // Anchor/gauge border. Eliminate the positive open chain once.
+        let mut anchor_conditioning = 1.;
         let mut border_rows: Vec<Vec<f64>> = vec![Vec::new(); n];
+        let physical_anchor_cols = anchors.len() * d;
+        let anchor_cols = physical_anchor_cols + gauge_rank;
+        let mut anchor_signs = vec![1.; anchor_cols];
         if cyclic {
-            // B: node 1 row block K_0ᵀ, node N−1 row block K_{N−1}.
-            let mut rhs: Vec<Vec<f64>> = vec![vec![0.0; d * d]; m];
-            rhs[0] = transpose(&nodes[0].coupling, d, d);
-            for (x, y) in rhs[m - 1].iter_mut().zip(&nodes[n - 1].coupling) {
-                *x += y;
+            let w = anchor_cols;
+            let mut rhs = vec![vec![0.; d * w]; m];
+            for (p, &i) in open.iter().enumerate() {
+                let prev = (i + n - 1) % n;
+                let next = (i + 1) % n;
+                for a in 0..d {
+                    if let Some(k) = anchor_position[prev] {
+                        for b in 0..d {
+                            rhs[p][a * w + k * d + b] += nodes[prev].coupling[b * d + a];
+                        }
+                    }
+                    if let Some(k) = anchor_position[next] {
+                        for b in 0..d {
+                            rhs[p][a * w + k * d + b] += nodes[i].coupling[a * d + b];
+                        }
+                    }
+                    for b in 0..gauge_rank {
+                        rhs[p][a * w + physical_anchor_cols + b] = gauge[i][a * gauge_rank + b];
+                    }
+                }
             }
-            // Solve H° X = B by the same elimination: forward then backward.
             let mut y = rhs.clone();
             for p in 1..m {
-                // y_p −= K_{p−1}ᵀ D_{p−1}⁻¹ y_{p−1} = y_p + R_{p−1}ᵀ y_{p−1}.
-                let add = matmul(&transpose(&reach[p - 1], d, d), &y[p - 1], d, d, d);
+                let add = matmul(&transpose(&reach[p - 1], d, d), &y[p - 1], d, d, w);
                 for (a, b) in y[p].iter_mut().zip(&add) {
                     *a += b;
                 }
             }
-            let mut x = vec![vec![0.0; d * d]; m];
+            let mut x = vec![vec![0.; d * w]; m];
             for p in (0..m).rev() {
-                let mut xp = spd_solve(&pivot_chol[p], &y[p], d, d);
+                let mut xp = spd_solve(&pivot_chol[p], &y[p], d, w);
                 if p + 1 < m {
-                    let add = matmul(&reach[p], &x[p + 1], d, d, d);
+                    let add = matmul(&reach[p], &x[p + 1], d, d, w);
                     for (a, b) in xp.iter_mut().zip(&add) {
                         *a += b;
                     }
                 }
                 x[p] = xp;
             }
-            // S = A_0 − Bᵀ X.
-            let mut s = nodes[0].diagonal.clone();
-            let bt_x0 = matmul(&nodes[0].coupling, &x[0], d, d, d);
-            let bt_xl = matmul(&transpose(&nodes[n - 1].coupling, d, d), &x[m - 1], d, d, d);
-            for i in 0..d * d {
-                s[i] -= bt_x0[i] + bt_xl[i];
+            let mut s = vec![0.; w * w];
+            for (k, &i) in anchors.iter().enumerate() {
+                for a in 0..d {
+                    for b in 0..d {
+                        s[(k * d + a) * w + k * d + b] = nodes[i].diagonal[a * d + b];
+                    }
+                    for b in 0..gauge_rank {
+                        let z = gauge[i][a * gauge_rank + b];
+                        s[(k * d + a) * w + physical_anchor_cols + b] = z;
+                        s[(physical_anchor_cols + b) * w + k * d + a] = z;
+                    }
+                    if let Some(j) = anchor_position[(i + 1) % n] {
+                        for b in 0..d {
+                            let z = nodes[i].coupling[a * d + b];
+                            s[(k * d + a) * w + j * d + b] += z;
+                            s[(j * d + b) * w + k * d + a] += z;
+                        }
+                    }
+                }
             }
-            let s = {
-                let st = transpose(&s, d, d);
-                s.iter()
-                    .zip(&st)
-                    .map(|(a, b)| 0.5 * (a + b))
-                    .collect::<Vec<_>>()
-            };
-            let (lo, hi) = symmetric_eig_extremes(&s, d)?;
-            anchor_conditioning = lo / hi;
-            let cs = cholesky(&s, d, "the anchor Schur complement")?;
-            // W S^{−1/2}: anchor row C⁻ᵀ, open rows −X C⁻ᵀ.
-            let inv_t = transpose(&lower_solve(&cs, &crate::linalg::eye(d), d, d), d, d);
-            border_rows[0] = inv_t.clone();
+            // Each open row only touches its adjacent anchor(s) and
+            // gauge columns. Skip zero RHS columns without changing algebra.
             for p in 0..m {
-                border_rows[open[p]] = matmul(&x[p], &inv_t, d, d, d).iter().map(|v| -v).collect();
+                for a in 0..w {
+                    for k in 0..d {
+                        let z = rhs[p][k * w + a];
+                        if z == 0. {
+                            continue;
+                        }
+                        for b in 0..w {
+                            s[a * w + b] -= z * x[p][k * w + b];
+                        }
+                    }
+                }
+            }
+            let st = transpose(&s, w, w);
+            for (a, b) in s.iter_mut().zip(st) {
+                *a = 0.5 * (*a + b);
+            }
+            let f = if constrained.is_some() {
+                // Symmetric equilibration is a congruence, preserving
+                // inertia and allowing the physical inverse to be unscaled.
+                let scales: Vec<f64> = (0..w)
+                    .map(|i| {
+                        s[i * w..(i + 1) * w]
+                            .iter()
+                            .map(|x| x.abs())
+                            .fold(0., f64::max)
+                            .sqrt()
+                            .recip()
+                    })
+                    .collect();
+                if scales.iter().any(|x| !x.is_finite()) {
+                    return Err(SiError::runtime("zero or nonfinite Schur row"));
+                }
+                let scaled: Vec<f64> = (0..w * w)
+                    .map(|i| s[i] * scales[i / w] * scales[i % w])
+                    .collect();
+                let (ev, v) = crate::linalg::eigh(&scaled, w)?;
+                let hi = ev.iter().map(|x| x.abs()).fold(0., f64::max);
+                let lo = ev.iter().map(|x| x.abs()).fold(f64::INFINITY, f64::min);
+                if lo <= w as f64 * f64::EPSILON * hi || !lo.is_finite() || !hi.is_finite() {
+                    return Err(SiError::runtime("unresolved constrained Schur gap"));
+                }
+                let negative = ev.iter().filter(|x| **x < 0.).count();
+                if negative != gauge_rank + expected_negative {
+                    return Err(SiError::runtime(format!(
+                        "constrained Schur index {negative}, expected {}",
+                        gauge_rank + expected_negative
+                    )));
+                }
+                anchor_conditioning = lo / hi;
+                logabsdet += ev.iter().map(|x| x.abs().ln()).sum::<f64>()
+                    - 2. * scales.iter().map(|x| x.ln()).sum::<f64>();
+                anchor_signs = ev.iter().map(|x| x.signum()).collect();
+                (0..w * w)
+                    .map(|i| scales[i / w] * v[i] / ev[i % w].abs().sqrt())
+                    .collect::<Vec<_>>()
+            } else {
+                let (lo, hi) = symmetric_eig_extremes(&s, w)?;
+                anchor_conditioning = lo / hi;
+                let cs = cholesky(&s, w, "the anchor Schur complement")?;
+                logabsdet += 2. * (0..w).map(|i| cs[i * w + i].ln()).sum::<f64>();
+                transpose(&lower_solve(&cs, &crate::linalg::eye(w), w, w), w, w)
+            };
+            // Only physical anchor rows: gauge multipliers are not integrated.
+            for (k, &i) in anchors.iter().enumerate() {
+                border_rows[i] = f[k * d * w..(k + 1) * d * w].to_vec();
+            }
+            for p in 0..m {
+                border_rows[open[p]] = matmul(&x[p], &f, d, w, w).iter().map(|v| -v).collect();
             }
         }
-        let anchor_cols = if cyclic { d } else { 0 };
         let r = d + anchor_cols + extra;
         let mut factors = vec![vec![0.0; d * r]; n];
         let mut transfers = vec![vec![0.0; r * r]; n];
         for i in 0..n {
             let f = &mut factors[i];
-            // The open chain is the contiguous range start..n.
-            if i >= start {
-                let p = i - start;
+            if let Some(p) = open_position[i] {
                 for a in 0..d {
                     for b in 0..d {
                         f[a * r + b] = g_chol[p][a * d + b];
@@ -368,8 +656,8 @@ impl GreenTransfer {
             }
             if cyclic {
                 for a in 0..d {
-                    for b in 0..d {
-                        f[a * r + d + b] = border_rows[i][a * d + b];
+                    for b in 0..anchor_cols {
+                        f[a * r + d + b] = border_rows[i][a * anchor_cols + b];
                     }
                 }
             }
@@ -381,21 +669,30 @@ impl GreenTransfer {
                 }
             }
         }
-        // The anchor sits before node 1 in the chronological order; its
-        // open block is zero, so its transfer is irrelevant on that block.
+        // Open factor and transfer vanish at each anchor, resetting its
+        // segment. The signed Schur columns pass through every anchor.
         let mut signs = vec![1.0; r];
+        signs[d..d + anchor_cols].copy_from_slice(&anchor_signs);
         if let Some(bd) = border {
             signs[d + anchor_cols..].copy_from_slice(&bd.signs);
         }
-        Ok(Self {
-            d,
-            r,
-            factors,
-            transfers,
-            signs,
-            transfer_norm_sq,
-            anchor_conditioning,
-        })
+        Ok((
+            Self {
+                d,
+                r,
+                factors,
+                transfers,
+                signs,
+                transfer_norm_sq,
+                anchor_conditioning,
+            },
+            ProjectedHill {
+                logabsdet,
+                negative: expected_negative,
+                gauge_rank,
+                anchor_count: anchors.len(),
+            },
+        ))
     }
 
     /// `G_ij` from the factors, for checks.
@@ -713,6 +1010,13 @@ impl GreenTransfer {
         nodes: &[Vec<RadialPairJet>],
         chunks: usize,
     ) -> Result<ChainNlo, SiError> {
+        self.validate_radial_pairs(nodes)?;
+        Ok(self.contract_features(nodes.len(), chunks, &|i| {
+            self.radial_features(i, &nodes[i], true)
+        }))
+    }
+
+    fn validate_radial_pairs(&self, nodes: &[Vec<RadialPairJet>]) -> Result<(), SiError> {
         if self.d % 3 != 0 {
             return Err(SiError::value(
                 "radial pairs need three Cartesian coordinates per atom",
@@ -743,16 +1047,150 @@ impl GreenTransfer {
                 }
             }
         }
-        Ok(self.contract_features(nodes.len(), chunks, &|i| self.radial_features(i, &nodes[i])))
+        Ok(())
     }
 
-    fn radial_features(&self, node: usize, pairs: &[RadialPairJet]) -> NodeFeatures<'static> {
+    /// Tensor-train radial sunset with an absolute truncation-only budget.
+    /// Quartic/tadpole are still exact contractions. Returns the component
+    /// bound so callers can account for it as bound/12 in Gamma.
+    pub fn contract_radial_pairs_tt(
+        &self,
+        nodes: &[Vec<RadialPairJet>],
+        budget: f64,
+    ) -> Result<(ChainNlo, crate::tensor_prefix::SunsetBound), SiError> {
+        self.validate_radial_pairs(nodes)?;
+        let f: Vec<_> = (0..nodes.len())
+            .map(|i| self.radial_features(i, &nodes[i], false))
+            .collect();
+        self.contract_factored_features(f, budget)
+    }
+
+    /// General factored cubic carrier, independent of the PES representation.
+    /// The local oracle sees the CURRENT signed covariance block and returns
+    /// its double quartic trace and a sum of symmetric cubes in physical
+    /// coordinates. No array of d^3 or d^4 entries is required. For example,
+    /// a Hessian directional derivative D_u H can be diagonalized into
+    /// terms (u dot x)(v dot x)^2, each exactly three cubes by polarization.
+    /// Derivative and quadrature provenance remain the caller's contract;
+    /// the returned bound accounts only for tensor-train truncation.
+    pub fn contract_factored_sites_tt<F>(
+        &self,
+        mut site: F,
+        budget: f64,
+    ) -> Result<(ChainNlo, crate::tensor_prefix::SunsetBound), SiError>
+    where
+        F: FnMut(usize, &[f64]) -> Result<FactoredSite, SiError>,
+    {
+        let (d, r) = (self.d, self.r);
+        let mut features = Vec::with_capacity(self.factors.len());
+        for i in 0..self.factors.len() {
+            let g = self.block(i, i);
+            let f = &self.factors[i];
+            let FactoredSite {
+                quartic_trace,
+                cubes,
+            } = site(i, &g)?;
+            if !quartic_trace.is_finite() {
+                return Err(SiError::value("nonfinite factored quartic trace"));
+            }
+            let mut z1 = vec![0.; r];
+            let mut terms = Vec::with_capacity(cubes.len());
+            for (w, v) in cubes {
+                if v.len() != d || !w.is_finite() || v.iter().any(|x| !x.is_finite()) {
+                    return Err(SiError::value("invalid factored cubic"));
+                }
+                let vv: f64 = (0..d)
+                    .map(|a| v[a] * (0..d).map(|b| g[a * d + b] * v[b]).sum::<f64>())
+                    .sum();
+                let z: Vec<f64> = (0..r)
+                    .map(|j| (0..d).map(|a| f[a * r + j] * v[a]).sum())
+                    .collect();
+                for (a, b) in z1.iter_mut().zip(&z) {
+                    *a += w * vv * b;
+                }
+                terms.push((w, z));
+            }
+            features.push(NodeFeatures {
+                quartic: quartic_trace,
+                z1,
+                z3: vec![],
+                form: CubeForm::RankOne(terms),
+            });
+        }
+        self.contract_factored_features(features, budget)
+    }
+
+    fn contract_factored_features(
+        &self,
+        f: Vec<NodeFeatures<'_>>,
+        budget: f64,
+    ) -> Result<(ChainNlo, crate::tensor_prefix::SunsetBound), SiError> {
+        let n = f.len();
+        let r = self.r;
+        let (mut quartic, mut tadpole) = (0., 0.);
+        let mut prefix = vec![0.; r];
+        for (i, node) in f.iter().enumerate() {
+            let w: Vec<_> = node
+                .z1
+                .iter()
+                .zip(&self.signs)
+                .map(|(x, s)| x * s)
+                .collect();
+            quartic += node.quartic;
+            tadpole += dot(&node.z1, &w) + 2. * dot(&prefix, &w);
+            for (a, b) in prefix.iter_mut().zip(&node.z1) {
+                *a += b;
+            }
+            prefix = matmul(&prefix, &self.transfers[i], 1, r, r);
+        }
+        let rho = self.transfer_norm_sq.max(1.).powf(1.5);
+        let mut features = f.into_iter();
+        let t = crate::tensor_prefix::cp_sunset(
+            n,
+            r,
+            self.d,
+            &self.signs,
+            &self.transfers,
+            rho,
+            budget,
+            |_| match features.next().expect("one feature per node").form {
+                CubeForm::RankOne(terms) => terms,
+                _ => unreachable!(),
+            },
+        )?;
+        let sunset = t.value;
+        if !(quartic.is_finite() && tadpole.is_finite()) {
+            return Err(SiError::value("nonfinite radial TT contraction"));
+        }
+        Ok((
+            ChainNlo {
+                quartic,
+                tadpole,
+                sunset,
+                gamma: -quartic / 8. + tadpole / 8. + sunset / 12.,
+                transfer_norm_sq: self.transfer_norm_sq,
+                anchor_conditioning: self.anchor_conditioning,
+            },
+            t,
+        ))
+    }
+
+    fn radial_features(
+        &self,
+        node: usize,
+        pairs: &[RadialPairJet],
+        expand: bool,
+    ) -> NodeFeatures<'static> {
         let (d, r) = (self.d, self.r);
         let f = &self.factors[node];
         let g = self.block(node, node);
         let mut quartic = 0.0;
         let mut z1 = vec![0.0; r];
-        let mut z3 = vec![0.0; r * r * r];
+        let mut z3 = if expand {
+            vec![0.0; r * r * r]
+        } else {
+            Vec::new()
+        };
         let mut terms = Vec::with_capacity(5 * pairs.len());
         for p in pairs {
             let (a, b) = (3 * p.i, 3 * p.j);
@@ -809,7 +1247,9 @@ impl GreenTransfer {
                 let v: Vec<f64> = (0..r)
                     .map(|col| (0..3).map(|k| dir[k] * df[k * r + col]).sum())
                     .collect();
-                add_rank_one(&mut z3, w, &v, r);
+                if expand {
+                    add_rank_one(&mut z3, w, &v, r);
+                }
                 terms.push((w, v));
             }
         }
@@ -1519,6 +1959,18 @@ mod tests {
         ] {
             let gt = GreenTransfer::new(d, &nodes, true, border.as_ref()).unwrap();
             let dense = gt.contract(&nodes).unwrap();
+            // Signed contraction, no dense cubic prefix and no rank setting.
+            for budget in [1e-4, 1e-8] {
+                let (tt, diagnostics) = gt.contract_radial_pairs_tt(&pairs, budget).unwrap();
+                let arithmetic = 1e-12 * dense.sunset.abs().max(1.);
+                assert!(diagnostics.truncation_bound <= budget);
+                assert!(
+                    (tt.sunset - dense.sunset).abs() <= diagnostics.truncation_bound + arithmetic
+                );
+                assert!((tt.quartic - dense.quartic).abs() <= 1e-12 * dense.quartic.abs().max(1.));
+                assert!((tt.tadpole - dense.tadpole).abs() <= 1e-12 * dense.tadpole.abs().max(1.));
+            }
+            assert!(gt.contract_radial_pairs_tt(&pairs, -1.).is_err());
             for chunks in [1, 3, 9] {
                 let radial = gt.contract_radial_pairs(&pairs, chunks).unwrap();
                 let chunked = gt.contract_chunked(&nodes, chunks).unwrap();
@@ -1538,6 +1990,159 @@ mod tests {
         let mut bad = pairs.clone();
         bad[2][0].j = bad[2][0].i;
         assert!(gt_refuses(&nodes, &bad));
+    }
+
+    #[test]
+    fn factored_sites_match_dense_signed_vertices() {
+        let mut rng = Lcg(133);
+        let (d, n) = (5, 7);
+        let mut nodes = chain(&mut rng, d, n, 0.3, 1.0);
+        let cubes: Vec<Vec<(f64, Vec<f64>)>> = (0..n)
+            .map(|i| {
+                (0..i % 4)
+                    .map(|_| (rng.next(), (0..d).map(|_| rng.next()).collect()))
+                    .collect()
+            })
+            .collect();
+        for (node, terms) in nodes.iter_mut().zip(&cubes) {
+            node.cubic.fill(0.);
+            for (w, v) in terms {
+                for a in 0..d {
+                    for b in 0..d {
+                        for c in 0..d {
+                            node.cubic[(a * d + b) * d + c] += w * v[a] * v[b] * v[c];
+                        }
+                    }
+                }
+            }
+        }
+        let border = SignedBorder {
+            rows: (0..n)
+                .map(|_| (0..d).map(|_| rng.next()).collect())
+                .collect(),
+            signs: vec![-1.],
+        };
+        let gt = GreenTransfer::new(d, &nodes, true, Some(&border)).unwrap();
+        let dense = gt.contract(&nodes).unwrap();
+        let (tt, t) = gt
+            .contract_factored_sites_tt(
+                |i, g| {
+                    let mut q = 0.;
+                    for a in 0..d {
+                        for b in 0..d {
+                            for c in 0..d {
+                                for k in 0..d {
+                                    q += nodes[i].quartic[((a * d + b) * d + c) * d + k]
+                                        * g[a * d + b]
+                                        * g[c * d + k];
+                                }
+                            }
+                        }
+                    }
+                    Ok(FactoredSite {
+                        quartic_trace: q,
+                        cubes: cubes[i].clone(),
+                    })
+                },
+                1e-8,
+            )
+            .unwrap();
+        assert!((tt.sunset - dense.sunset).abs() <= t.truncation_bound + 1e-12);
+        assert!((tt.tadpole - dense.tadpole).abs() < 1e-12);
+        assert!((tt.quartic - dense.quartic).abs() < 1e-12);
+    }
+
+    #[test]
+    fn hessian_slice_carrier_needs_only_d_calls() {
+        let mut rng = Lcg(178);
+        let (d, n) = (4, 6);
+        let nodes = chain(&mut rng, d, n, 0.5, 1.0);
+        let gt = GreenTransfer::new(d, &nodes, true, None).unwrap();
+        let dense = gt.contract(&nodes).unwrap();
+        let mut calls = 0;
+        let (tt, t) = gt
+            .contract_factored_sites_tt(
+                |i, g| {
+                    FactoredSite::from_hessian_jets(d, g, |u| {
+                        calls += 1;
+                        let mut c = vec![0.; d * d];
+                        let mut q = vec![0.; d * d];
+                        for a in 0..d {
+                            for b in 0..d {
+                                for j in 0..d {
+                                    c[a * d + b] += nodes[i].cubic[(a * d + b) * d + j] * u[j];
+                                    for k in 0..d {
+                                        q[a * d + b] += nodes[i].quartic
+                                            [((a * d + b) * d + j) * d + k]
+                                            * u[j]
+                                            * u[k];
+                                    }
+                                }
+                            }
+                        }
+                        Ok((c, q))
+                    })
+                },
+                1e-8,
+            )
+            .unwrap();
+        assert_eq!(calls, d * n);
+        assert!((tt.sunset - dense.sunset).abs() <= t.truncation_bound + 1e-12);
+        assert!((tt.tadpole - dense.tadpole).abs() < 1e-12);
+        assert!((tt.quartic - dense.quartic).abs() < 1e-12);
+    }
+
+    #[test]
+    fn constrained_green_matches_signed_fourier_and_removes_collective_mode() {
+        let n = 11;
+        let d = 2;
+        let shift = 2. * (std::f64::consts::PI / (2. * n as f64)).sin().powi(2);
+        let nodes: Vec<_> = (0..n)
+            .map(|_| ChainNode {
+                diagonal: vec![2. - shift, 0., 0., 2.],
+                coupling: vec![-1., 0., 0., -1.],
+                cubic: vec![],
+                quartic: vec![],
+            })
+            .collect();
+        let gauge = vec![vec![0., 1.]; n];
+        let (g, hill) = GreenTransfer::new_constrained_hill(d, &nodes, &gauge, 1).unwrap();
+        let logdet: f64 = (0..n)
+            .map(|k| {
+                let z = 4. * (std::f64::consts::PI * k as f64 / n as f64).sin().powi(2);
+                (z - shift).abs().ln() + if k > 0 { z.ln() } else { 0. }
+            })
+            .sum();
+        assert!((hill.logabsdet - logdet).abs() < 1e-10);
+        assert_eq!(hill.negative, 1);
+        let gs = GreenTransfer::new_constrained(d, &nodes, &vec![vec![0., -3.]; n], 1).unwrap();
+        for i in 0..n {
+            let mut total = 0.;
+            for j in 0..n {
+                let block = g.block(i, j);
+                let scaled = gs.block(i, j);
+                let mut a = 0.;
+                let mut b = 0.;
+                for k in 0..n {
+                    let angle = 2. * std::f64::consts::PI * k as f64 / n as f64;
+                    let denom = 4. * (angle / 2.).sin().powi(2);
+                    let phase = (angle * (i as f64 - j as f64)).cos() / n as f64;
+                    a += phase / (denom - shift);
+                    if k > 0 {
+                        b += phase / denom;
+                    }
+                }
+                assert!((block[0] - a).abs() < 1e-12);
+                assert!((block[3] - b).abs() < 1e-12);
+                assert!(block[1].abs() < 1e-12 && block[2].abs() < 1e-12);
+                assert!(block.iter().zip(scaled).all(|(x, y)| (x - y).abs() < 1e-12));
+                total += block[3];
+            }
+            assert!(total.abs() < 1e-12);
+        }
+        assert!(GreenTransfer::new_constrained(d, &nodes, &gauge, 0).is_err());
+        let dependent = vec![vec![0., 0., 1., 2.]; n];
+        assert!(GreenTransfer::new_constrained(d, &nodes, &dependent, 1).is_err());
     }
 
     fn gt_refuses(nodes: &[ChainNode], pairs: &[Vec<RadialPairJet>]) -> bool {
