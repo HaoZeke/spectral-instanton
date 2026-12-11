@@ -2962,15 +2962,36 @@ mod tests {
             .ok()
             .map(|v| v.split(',').map(|f| f.parse().expect("factor")).collect())
             .unwrap_or_else(|| vec![1.0]);
-        for (rung, two_grid, interp) in factors.iter().flat_map(|&f| {
-            [
-                (f, false, false),
-                (f, true, false),
-                (f, false, true),
-                (f, true, true),
-            ]
-        }) {
+        let schedules: Vec<(usize, bool)> = std::env::var("SI_PROFILE_RUNGS")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .map(|r| {
+                        let sqrt = r.ends_with('s');
+                        (r.trim_end_matches('s').parse().expect("rungs"), sqrt)
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![(2, false)]);
+        let switches: Vec<(bool, bool)> = std::env::var("SI_PROFILE_SWITCHES")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .map(|p| (p.contains('t'), p.contains('i')))
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![(false, false), (true, false), (false, true), (true, true)]);
+        let mut runs = Vec::new();
+        for &f in &factors {
+            for &s in &schedules {
+                for &(g, i) in &switches {
+                    runs.push((f, s, g, i));
+                }
+            }
+        }
+        for (rung, (rungs, sqrt), two_grid, interp) in runs {
             crate::orbit::set_intermediate_rung_factor(rung);
+            crate::orbit::set_intermediate_rungs(rungs, sqrt);
             set_uniform_two_grid(two_grid);
             set_hill_interpolation(interp);
             for (t, reference) in cases {
@@ -2994,7 +3015,7 @@ mod tests {
                 }
                 match got {
                     Ok(r) => eprintln!(
-                        "PROFILE rung={rung} two_grid={two_grid} interp={interp} T={t} k={} nq={} ln_kappa={:.12} gap={:+.3e} bar={:.2e} forces={} hvps={} orbit_forces={} orbit_hvps={} saddle_hvps={} hill_hvps={} newton_steps={} equiv={} wall={wall:.3}",
+                        "PROFILE rung={rung} rungs={rungs} sqrt={sqrt} two_grid={two_grid} interp={interp} T={t} k={} nq={} ln_kappa={:.12} gap={:+.3e} bar={:.2e} forces={} hvps={} orbit_forces={} orbit_hvps={} saddle_hvps={} hill_hvps={} newton_steps={} equiv={} wall={wall:.3}",
                         r.k_count,
                         r.nodes,
                         r.log_kappa,
@@ -3009,11 +3030,12 @@ mod tests {
                         r.newton.len(),
                         r.forces + 2 * r.hvps
                     ),
-                    Err(e) => eprintln!("PROFILE rung={rung} two_grid={two_grid} interp={interp} T={t} error {e}"),
+                    Err(e) => eprintln!("PROFILE rung={rung} rungs={rungs} sqrt={sqrt} two_grid={two_grid} interp={interp} T={t} error {e}"),
                 }
             }
         }
         crate::orbit::set_intermediate_rung_factor(1.0);
+        crate::orbit::set_intermediate_rungs(2, false);
         set_uniform_two_grid(false);
         set_hill_interpolation(false);
     }
