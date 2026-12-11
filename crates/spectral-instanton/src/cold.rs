@@ -336,8 +336,11 @@ pub struct ColdOptions<'trace> {
     pub curvature: ColdCurvature,
     /// Optional synchronous diagnostics. The default solver emits nothing.
     ///
-    /// Beta-recycled and beta-tangent routes of [`cold_ladder`] leave this
-    /// sink unused. An independent rung forwards it.
+    /// Beta-recycled and beta-tangent routes of [`cold_ladder`], the
+    /// uniform-seed entry points, and the Jacobi-curve entry points leave this
+    /// sink unused. An independent ladder rung forwards it. Non-plain bordered
+    /// solvers passed to [`cold_ln_kappa_with_solver`] omit
+    /// [`SolverEvent::GmresSweep`].
     pub trace: Option<&'trace mut dyn SolverTraceSink>,
 }
 
@@ -3646,11 +3649,6 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     false
                 } else {
                     if strict {
-                        // Only an iterate that has reached this corrector's
-                        // residual bar is stationary enough to classify.
-                        if g <= target {
-                            self.classify_fixed_index(&point, &local)?;
-                        }
                         if let Some(sink) = self.trace.as_deref_mut() {
                             sink.record(&trust_region_event(
                                 iteration,
@@ -3660,6 +3658,11 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                                 trust_radius,
                                 radius.radius,
                             ));
+                        }
+                        // Only an iterate that has reached this corrector's
+                        // residual bar is stationary enough to classify.
+                        if g <= target {
+                            self.classify_fixed_index(&point, &local)?;
                         }
                         return Err(SiError::runtime(format!(
                             "fixed-beta Newton did not decrease the merit: actual {actual:.3e}, certified {certified:.3e}, residual {g:.3e} -> {g1:.3e}, target {target:.3e}, contraction {diagnostic:?}"
@@ -20868,6 +20871,134 @@ mod tests {
             }
             Ok(_) => return Err(SiError::runtime("stationary merit failure was accepted")),
         }
+
+        struct TwoModeMeritRefusal;
+        impl Pes for TwoModeMeritRefusal {
+            fn evaluate(
+                &mut self,
+                xs: &[f64],
+                n_geom: usize,
+                n_dof: usize,
+                deriv: u8,
+            ) -> crate::pes::PesDeriv {
+                let mut energy = vec![0.0; n_geom];
+                let mut gradient = vec![0.0; n_geom * n_dof];
+                for g in 0..n_geom {
+                    let x = &xs[g * n_dof..(g + 1) * n_dof];
+                    energy[g] = -0.5 * x[0] * x[0] + 0.05 * x[1] * x[1];
+                    gradient[g * n_dof] = -x[0];
+                    gradient[g * n_dof + 1] = 0.1 * x[1];
+                }
+                crate::pes::PesDeriv {
+                    energy,
+                    gradient: (deriv >= 1).then_some(gradient),
+                    hessian: None,
+                }
+            }
+
+            fn product(&mut self, _x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+                let mut out = vec![0.0; v.len()];
+                for chunk in out.chunks_exact_mut(2).zip(v.chunks_exact(2)) {
+                    chunk.0[0] = 0.5 * chunk.1[0];
+                    chunk.0[1] = 0.1 * chunk.1[1];
+                }
+                Ok(out)
+            }
+        }
+        let unit_masses = [1.0, 1.0];
+        let zero_ts = [0.0, 0.0];
+        let two_mode_system = ColdSystem {
+            masses: &unit_masses,
+            x_ts: &zero_ts,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let two_mode_saddle = SaddleModes {
+            mode: vec![1.0, 0.0],
+            values: vec![-1.0, 1.0],
+            vectors: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+            products: 0,
+            enclosure: None,
+        };
+        let mut two_mode_pes = TwoModeMeritRefusal;
+        let mut two_mode_events = Vec::new();
+        let mut two_mode_sink = |event: &SolverEvent| two_mode_events.push(*event);
+        let mut two_mode_machine = Machine {
+            system: &two_mode_system,
+            saddle: &two_mode_saddle,
+            preconditioner: ColdPreconditioner::Saddle,
+            rotor: None,
+            pes: &mut two_mode_pes,
+            counter: CallCounter::default(),
+            omega_b: 1.0,
+            newton_steps: 0,
+            border_guess: None,
+            newton: Vec::new(),
+            last_krylov: KrylovTrace::exact_zero(),
+            last_system_norm: 0.0,
+            last_krylov_solver: None,
+            solve_guess: None,
+            linear: Linear::default(),
+            principal_axes: false,
+            carry: false,
+            reference: None,
+            stale: false,
+            shorten_overshoot: false,
+            trace: Some(&mut two_mode_sink),
+        };
+        let two_mode_start = Point {
+            coeff: vec![1.0, 15.0, 0.0, 0.0, 0.0, 0.0],
+            k_count: 3,
+            lam: 0.0,
+            map: ChirpMap::new(0.5 * PI, (2.0 * PI / 3.0).sin())?,
+            beta_exact: None,
+        };
+        let two_mode_local = two_mode_machine.local(&two_mode_start)?;
+        let two_mode_target = inf_norm(&two_mode_local.rq)?;
+        let mut two_mode_radius = RtrRadius::new(1.0);
+        match two_mode_machine.correct(
+            two_mode_start,
+            CorrectParams {
+                constraint: Constraint::Fixed,
+                target: two_mode_target,
+                radius: &mut two_mode_radius,
+                step_length: 1.0,
+                quadratic: None,
+                carried_diagnostic: None,
+                resume: false,
+                strict: true,
+            },
+        ) {
+            Err(SiError::Runtime(ref message))
+                if message
+                    == "the finite projected Morse basis found no negative direction; index zero is not resolution-certified" => {}
+            Err(other) => {
+                return Err(SiError::runtime(format!(
+                    "expected index-zero classification on stationary strict merit refusal, got {other}"
+                )))
+            }
+            Ok(_) => {
+                return Err(SiError::runtime(
+                    "stationary strict merit refusal was accepted",
+                ))
+            }
+        }
+        assert!(
+            two_mode_events.iter().any(|event| matches!(
+                event,
+                SolverEvent::TrustRegionDecision {
+                    newton_step: 0,
+                    accepted: false,
+                    actual_reduction,
+                    trust_radius_old,
+                    trust_radius_new,
+                    ..
+                } if actual_reduction < &0.0
+                    && trust_radius_old.to_bits() == trust_radius_new.to_bits()
+            )),
+            "expected rejected trust-region decision before Morse refusal, got {two_mode_events:?}"
+        );
         Ok(())
     }
 
@@ -20969,18 +21100,21 @@ mod tests {
         let beta = 1.0 / (spectral::KB_DEFAULT * 150.0);
         let baseline = cold_ln_kappa(&mut baseline_well, &system, beta)?;
 
+        assert!(format!("{:?}", ColdOptions::default()).contains("trace: \"absent\""));
         let mut events = Vec::new();
         let mut sink = |event: &SolverEvent| events.push(*event);
+        let traced_options = ColdOptions {
+            trace: Some(&mut sink),
+            ..ColdOptions::default()
+        };
+        assert!(format!("{traced_options:?}").contains("trace: \"<sink>\""));
         let mut gmres_absolute = Vec::new();
         let mut traced_well = CoupledWell::new(1.0);
         let traced = cold_ln_kappa_with_observer(
             &mut traced_well,
             &system,
             beta,
-            ColdOptions {
-                trace: Some(&mut sink),
-                ..ColdOptions::default()
-            },
+            traced_options,
             &mut |telemetry| {
                 if let ColdNewtonTelemetry::Gmres(sample) = telemetry {
                     if !sample.exact {
