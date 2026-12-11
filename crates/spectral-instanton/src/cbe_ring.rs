@@ -441,7 +441,12 @@ pub fn ring_rung(
     let max_abs = |v: &[f64]| v.iter().fold(0.0_f64, |acc, x| acc.max(x.abs()));
     let (mut gu, mut energies) = gradient(pes, &x, &mut gradients);
     let mut gnorm = max_abs(&gu);
-    while gnorm > gradient_target && steps < max_steps {
+    // Newton stops at the target, or at the roundoff floor of the spring
+    // terms, which grows with N: a full step that no longer lowers the
+    // gradient is not taken, and a floor within 100 times the target is
+    // accepted.
+    let mut stalled = false;
+    while gnorm > gradient_target && steps < max_steps && !stalled {
         let h = bead_hessians(pes, &x, &inv_root, &mut products)?;
         let (qe, _) = eckart_even(&x)?;
         let sector = even_sector(&h, qe);
@@ -459,18 +464,22 @@ pub fn ring_rung(
                 .collect();
             let (gt, et) = gradient(pes, &trial, &mut gradients);
             let gt_norm = max_abs(&gt);
-            if gt_norm < gnorm || scale < 1.0 / 64.0 {
+            if gt_norm < gnorm {
                 x = trial;
                 gu = gt;
                 energies = et;
                 gnorm = gt_norm;
                 break;
             }
+            if scale < 1.0 / 64.0 {
+                stalled = true;
+                break;
+            }
             scale *= 0.5;
         }
         steps += 1;
     }
-    if gnorm > gradient_target {
+    if gnorm > gradient_target && !(stalled && gnorm <= 100.0 * gradient_target) {
         return Err(SiError::runtime(format!(
             "ring of {beads} beads stops at gradient {gnorm:.3e} after {steps} Newton steps"
         )));
