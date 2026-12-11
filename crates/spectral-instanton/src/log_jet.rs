@@ -390,6 +390,18 @@ impl LogJet {
     }
 }
 
+/// The NLO coefficient of a one-variable saddle with curvature `f2`, third
+/// and fourth derivatives `f3`, `f4`, and log-amplitude derivatives `b1`,
+/// `b2`: the one-variable case of [`LogJet::nlo`]. With `F` the on-shell
+/// action along the period and `B` the leading canonical amplitude, this is
+/// the temporal term of the fixed-energy first correction, with no finite
+/// difference in the period. A negative `f2` is the inverse-Laplace
+/// direction, taken as a formal Gaussian.
+pub fn scalar_nlo(f2: f64, f3: f64, f4: f64, b1: f64, b2: f64) -> f64 {
+    (b1 * b1 + b2) / (2. * f2) - b1 * f3 / (2. * f2 * f2) - f4 / (8. * f2 * f2)
+        + 5. * f3 * f3 / (24. * f2 * f2 * f2)
+}
+
 fn permutations(k: usize) -> Vec<Vec<usize>> {
     if k == 0 {
         return vec![vec![]];
@@ -724,6 +736,23 @@ mod tests {
         assert!((s3.jet.q[0][0] - want).abs() < 1e-13);
         // After y, z: P_yz = (b + f) x.
         assert!((s2.jet.p[1][0] - (b + f)).abs() < 1e-14);
+    }
+
+    #[test]
+    fn scalar_nlo_is_the_one_variable_elimination() {
+        for (f2, f3, f4, b1, b2) in [(1.7, 0.4, -0.9, 0.3, 1.1), (-0.6, 1.2, 0.5, -0.8, 0.2)] {
+            let mut jet = LogJet::zeros(1);
+            jet.p[1][0] = b1;
+            jet.p[3][0] = -f3;
+            jet.q[2][0] = b2;
+            jet.q[4][0] = -f4;
+            let got = jet.nlo(&[f2]).unwrap();
+            let want = scalar_nlo(f2, f3, f4, b1, b2);
+            assert!(
+                (got - want).abs() < 1e-13 * want.abs().max(1.),
+                "{got} {want}"
+            );
+        }
     }
 
     #[test]
