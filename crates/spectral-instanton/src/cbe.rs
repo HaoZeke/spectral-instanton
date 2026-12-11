@@ -1342,6 +1342,7 @@ pub fn uniform_ln_kappa_refined<P: Pes>(
     // four samples per cosine the orbit's kinetic tail still carries.
     let orbit_forces = counter.gradient;
     let orbit_hvps = counter.hessian;
+    let hill_start = std::time::Instant::now();
     let nq = hill_grid(&inst.coeff, inst.k_count, d, masses, beta, tol)?;
     let bordered = |w: &[f64]| {
         hill::hill_log_ratio_bordered(
@@ -1430,6 +1431,14 @@ pub fn uniform_ln_kappa_refined<P: Pes>(
             bordered(&w)?
         }
     };
+    if std::env::var("SI_PROFILE_HILL").is_ok() {
+        eprintln!(
+            "HILL nq={nq} modes={} matrix={} elapsed={:.3}s",
+            ratio.modes,
+            d * (2 * ratio.modes + 1),
+            hill_start.elapsed().as_secs_f64()
+        );
+    }
     let det_products = measured_nodes as u64 * d as u64;
     // The fluctuation operator supplying the prefactor must retain exactly one
     // negative eigenvalue after bordering out the physical zero modes.
