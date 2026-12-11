@@ -777,6 +777,7 @@ fn kie_dual_crossover(
             };
             let kemble = r_h.log_kemble - r_d.log_kemble;
             let g_kie = r_h.log_flux - r_d.log_flux;
+            #[cfg(feature = "capnp-wire")]
             let g_lin = f64::NAN;
             let g_dyn = r_h.log_flux_dynamic - r_d.log_flux_dynamic;
             #[cfg(feature = "capnp-wire")]
@@ -869,6 +870,7 @@ fn kie_dual_crossover(
             };
             let kemble = r_h.log_kemble - r_d.log_kemble;
             let g_kie = r_h.log_flux - r_d.log_flux;
+            #[cfg(feature = "capnp-wire")]
             let g_lin = f64::NAN;
             let g_dyn = r_h.log_flux_dynamic - r_d.log_flux_dynamic;
             #[cfg(feature = "capnp-wire")]
@@ -946,6 +948,7 @@ fn kie_dual_crossover(
             };
             let kemble = r_h.log_kemble - r_d.log_kemble;
             let g_kie = r_h.log_flux - r_d.log_flux;
+            #[cfg(feature = "capnp-wire")]
             let g_lin = f64::NAN;
             let g_dyn = r_h.log_flux_dynamic - r_d.log_flux_dynamic;
             #[cfg(feature = "capnp-wire")]
@@ -1013,6 +1016,7 @@ fn proton(
         };
         let f = family.factor(beta)?;
         factor_line("proton", &f);
+        #[cfg(feature = "capnp-wire")]
         let bell = bell_ln_kappa(rho);
         #[cfg(feature = "capnp-wire")]
         push_capnp_row(

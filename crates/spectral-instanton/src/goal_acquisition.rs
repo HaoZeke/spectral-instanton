@@ -53,7 +53,9 @@ pub fn signed_logdet_remainder_certificate(
     n: usize,
 ) -> Result<SignedLogDetRemainder, SiError> {
     if n == 0 || h_mat.len() != n * n || delta_mat.len() != n * n {
-        return Err(SiError::value("invalid signed_logdet_remainder_certificate dims"));
+        return Err(SiError::value(
+            "invalid signed_logdet_remainder_certificate dims",
+        ));
     }
     // M = H⁻¹ Δ via dense multi-column solve.
     let m_mat = linalg::solve_columns(h_mat, n, delta_mat, n)?;
@@ -137,7 +139,9 @@ pub fn select_goal_directed_observation(
         || obs_noise < 0.0
         || cand_noise < 0.0
     {
-        return Err(SiError::value("invalid select_goal_directed_observation inputs"));
+        return Err(SiError::value(
+            "invalid select_goal_directed_observation inputs",
+        ));
     }
 
     // Conditioned feature covariance K_D = I - Oᵀ (O Oᵀ + σ² I)⁻¹ O.
@@ -147,7 +151,11 @@ pub fn select_goal_directed_observation(
         let mut gram = vec![0.0; p * p];
         for i in 0..p {
             for j in i..p {
-                let d: f64 = obs_rows[i].iter().zip(&obs_rows[j]).map(|(x, y)| x * y).sum();
+                let d: f64 = obs_rows[i]
+                    .iter()
+                    .zip(&obs_rows[j])
+                    .map(|(x, y)| x * y)
+                    .sum();
                 gram[i * p + j] = d + if i == j { obs_noise } else { 0.0 };
                 gram[j * p + i] = gram[i * p + j];
             }
@@ -175,7 +183,12 @@ pub fn select_goal_directed_observation(
             .collect()
     };
     let ka = matvec(goal_a);
-    let s0: f64 = goal_a.iter().zip(&ka).map(|(x, y)| x * y).sum::<f64>().max(0.0);
+    let s0: f64 = goal_a
+        .iter()
+        .zip(&ka)
+        .map(|(x, y)| x * y)
+        .sum::<f64>()
+        .max(0.0);
 
     let mut best_idx = 0usize;
     let mut best_s_new = f64::INFINITY;
@@ -185,7 +198,12 @@ pub fn select_goal_directed_observation(
 
     for (j, cj_vec) in candidates.iter().enumerate() {
         let kc = matvec(cj_vec);
-        let c_var: f64 = cj_vec.iter().zip(&kc).map(|(x, y)| x * y).sum::<f64>().max(0.0);
+        let c_var: f64 = cj_vec
+            .iter()
+            .zip(&kc)
+            .map(|(x, y)| x * y)
+            .sum::<f64>()
+            .max(0.0);
         let cross: f64 = cj_vec.iter().zip(&ka).map(|(x, y)| x * y).sum();
         let denom = c_var + cand_noise;
         let s_new = if denom > 1e-18 {
@@ -236,7 +254,9 @@ pub fn transverse_curvature_identifiability_witness(
 ) -> Result<TransverseIdentifiabilityWitness, SiError> {
     let k = f_rows.len();
     if n == 0 || k == 0 || h_signed.len() != n * n || f_rows.iter().any(|r| r.len() != n) {
-        return Err(SiError::value("invalid transverse_curvature_identifiability_witness args"));
+        return Err(SiError::value(
+            "invalid transverse_curvature_identifiability_witness args",
+        ));
     }
     // G = H⁻¹ via solve_columns; form M = F G Fᵀ (k × k).
     let mut ft = vec![0.0; n * k];
@@ -353,10 +373,7 @@ mod tests {
             0.0, 0.3, 3.0, -0.2, //
             0.0, 0.0, -0.2, 2.8, //
         ];
-        let f_rows = vec![
-            vec![0.0, 0.8, -0.4, 0.2],
-            vec![0.0, 0.1, 0.6, 0.7],
-        ];
+        let f_rows = vec![vec![0.0, 0.8, -0.4, 0.2], vec![0.0, 0.1, 0.6, 0.7]];
         let wit = transverse_curvature_identifiability_witness(&h, 4, &f_rows).unwrap();
         assert_eq!(wit.negative_modes_before, 1);
         assert_eq!(wit.negative_modes_after, 1);

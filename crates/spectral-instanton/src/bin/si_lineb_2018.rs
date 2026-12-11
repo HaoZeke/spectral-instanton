@@ -204,9 +204,7 @@ impl BandSurface for GatedSurface {
             let x = row
                 .as_slice()
                 .ok_or_else(|| SaddleError::Shape("LI-NEB row is not contiguous".into()))?;
-            let (energy, gradient) = self
-                .gradient(x)
-                .map_err(|message| SaddleError::Solver(message))?;
+            let (energy, gradient) = self.gradient(x).map_err(SaddleError::Solver)?;
             if gradient.len() != positions.ncols() {
                 return Err(SaddleError::Shape(
                     "rgpot gradient does not match the LI-NEB row".into(),
@@ -951,6 +949,7 @@ fn hessian_spline(
     NaturalCubic::new(knots.to_vec(), hessians).map_err(|error| error.to_string())
 }
 
+#[cfg(test)]
 fn eq6_ring_product(eigenvalues: &[f64], replicas: usize, zero: usize) -> f64 {
     (replicas as f64).ln()
         - 0.5

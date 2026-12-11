@@ -1329,7 +1329,9 @@ struct UpwardOddFactor {
 /// site, evaluating `E[Q_local]` and `E[½ Var_k(P)]` as linear scalar
 /// contractions. Matches `eliminate_chain_tree` to machine precision while
 /// eliminating all upward quartic message passing.
-pub fn eliminate_chain_scalar_terminal(prob: &ChainNloProblem) -> Result<ChainElimination, SiError> {
+pub fn eliminate_chain_scalar_terminal(
+    prob: &ChainNloProblem,
+) -> Result<ChainElimination, SiError> {
     let m = prob.validate()?;
     let d = prob.d;
     let n2 = 2 * d;

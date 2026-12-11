@@ -141,27 +141,78 @@ fn blk_c<'a>(src: &'a [Complex<f64>], n: usize, d: usize) -> &'a [Complex<f64>] 
 }
 
 fn rotate(w: &[Complex<f64>], rot: &[f64], d: usize) -> Vec<Complex<f64>> {
-    let mut tmp = vec![Complex::new(0.0, 0.0); d * d];
-    for k in 0..d {
-        for b in 0..d {
-            let mut s = Complex::new(0.0, 0.0);
-            for j in 0..d {
-                s += w[k * d + j] * rot[j * d + b];
+    if d <= 3 {
+        let mut tmp = vec![Complex::new(0.0, 0.0); d * d];
+        for k in 0..d {
+            for b in 0..d {
+                let mut s = Complex::new(0.0, 0.0);
+                for j in 0..d {
+                    s += w[k * d + j] * rot[j * d + b];
+                }
+                tmp[k * d + b] = s;
             }
-            tmp[k * d + b] = s;
+        }
+        let mut out = vec![Complex::new(0.0, 0.0); d * d];
+        for a in 0..d {
+            for b in 0..d {
+                let mut s = Complex::new(0.0, 0.0);
+                for k in 0..d {
+                    s += Complex::new(rot[k * d + a], 0.0) * tmp[k * d + b];
+                }
+                out[a * d + b] = s;
+            }
+        }
+        return out;
+    }
+    let (re, im) = rotate_split(w, rot, d);
+    re.into_iter()
+        .zip(im)
+        .map(|(r, i)| Complex::new(r, i))
+        .collect()
+}
+
+/// Compute `Rᵀ W R` in split real/imaginary `d × d` row-major buffers using BLAS GEMM.
+fn rotate_split(w: &[Complex<f64>], rot: &[f64], d: usize) -> (Vec<f64>, Vec<f64>) {
+    use ndarray::linalg::general_mat_mul;
+    use ndarray::{ArrayView2, ArrayViewMut2};
+    let dd = d * d;
+    let mut w_re = vec![0.0; dd];
+    let mut w_im = vec![0.0; dd];
+    let mut has_im = false;
+    for (idx, z) in w.iter().enumerate() {
+        w_re[idx] = z.re;
+        w_im[idx] = z.im;
+        if z.im != 0.0 {
+            has_im = true;
         }
     }
-    let mut out = vec![Complex::new(0.0, 0.0); d * d];
-    for a in 0..d {
-        for b in 0..d {
-            let mut s = Complex::new(0.0, 0.0);
-            for k in 0..d {
-                s += Complex::new(rot[k * d + a], 0.0) * tmp[k * d + b];
-            }
-            out[a * d + b] = s;
+    let rv = ArrayView2::from_shape((d, d), rot).expect("d × d rot");
+    let mut tmp = vec![0.0; dd];
+    let mut out_re = vec![0.0; dd];
+    {
+        let wrv = ArrayView2::from_shape((d, d), &w_re).expect("d × d re");
+        let mut tv = ArrayViewMut2::from_shape((d, d), &mut tmp).expect("d × d tmp");
+        general_mat_mul(1.0, &wrv, &rv, 0.0, &mut tv);
+    }
+    {
+        let tv = ArrayView2::from_shape((d, d), &tmp).expect("d × d tmp");
+        let mut ov = ArrayViewMut2::from_shape((d, d), &mut out_re).expect("d × d out_re");
+        general_mat_mul(1.0, &rv.t(), &tv, 0.0, &mut ov);
+    }
+    let mut out_im = vec![0.0; dd];
+    if has_im {
+        {
+            let wiv = ArrayView2::from_shape((d, d), &w_im).expect("d × d im");
+            let mut tv = ArrayViewMut2::from_shape((d, d), &mut tmp).expect("d × d tmp");
+            general_mat_mul(1.0, &wiv, &rv, 0.0, &mut tv);
+        }
+        {
+            let tv = ArrayView2::from_shape((d, d), &tmp).expect("d × d tmp");
+            let mut ov = ArrayViewMut2::from_shape((d, d), &mut out_im).expect("d × d out_im");
+            general_mat_mul(1.0, &rv.t(), &tv, 0.0, &mut ov);
         }
     }
-    out
+    (out_re, out_im)
 }
 
 fn frobenius_sq_c(w: &[Complex<f64>]) -> f64 {
@@ -936,6 +987,70 @@ fn vertex_shell(hat: &[Complex<f64>], nq: usize, d: usize) -> (Vec<f64>, usize, 
     (norms, nmax, relative)
 }
 
+/// Pre-rotated positive Fourier harmonics `U_k = Rᵀ Ŵ_k R` (`k >= 1`) in
+/// split real/imaginary layout, shared across `third_order` and
+/// `diagram_matsubara_bound` within `select_modes`.
+struct RotatedHarmonics {
+    d: usize,
+    /// Index `k - 1` stores harmonic `k >= 1`.
+    blocks: Vec<RotatedBlock>,
+}
+
+struct RotatedBlock {
+    re: Vec<f64>,
+    im: Vec<f64>,
+    has_im: bool,
+    /// Elementwise `|U_k[a, b]|^2`.
+    mag2: Vec<f64>,
+    /// Column squared norms `Σ_a |U_k[a, c]|^2`.
+    col_sq: Vec<f64>,
+    /// Frobenius norm `‖U_k‖_F`.
+    norm_frob: f64,
+}
+
+impl RotatedHarmonics {
+    fn new(d: usize) -> Self {
+        Self {
+            d,
+            blocks: Vec::new(),
+        }
+    }
+
+    fn ensure(&mut self, hat: &[Complex<f64>], nq: usize, rot: &[f64], max_k: usize) {
+        let d = self.d;
+        while self.blocks.len() < max_k {
+            let k = self.blocks.len() + 1;
+            let (re, im) = rotate_split(blk_c(hat, mod_index(k as i32, nq), d), rot, d);
+            let has_im = im.iter().any(|&v| v != 0.0);
+            let mut mag2 = vec![0.0; d * d];
+            let mut col_sq = vec![0.0; d];
+            let mut frob2 = 0.0;
+            for a in 0..d {
+                let row = a * d;
+                for b in 0..d {
+                    let m2 = re[row + b] * re[row + b] + im[row + b] * im[row + b];
+                    mag2[row + b] = m2;
+                    col_sq[b] += m2;
+                    frob2 += m2;
+                }
+            }
+            self.blocks.push(RotatedBlock {
+                re,
+                im,
+                has_im,
+                mag2,
+                col_sq,
+                norm_frob: frob2.sqrt(),
+            });
+        }
+    }
+
+    #[inline]
+    fn get(&self, k_abs: usize) -> &RotatedBlock {
+        &self.blocks[k_abs - 1]
+    }
+}
+
 fn third_order(
     hat: &[Complex<f64>],
     nq: usize,
@@ -945,65 +1060,78 @@ fn third_order(
     modes: usize,
     nmax: usize,
 ) -> f64 {
+    let mut cache = RotatedHarmonics::new(omega.len());
+    cache.ensure(hat, nq, rot, 2 * nmax);
+    third_order_cached(&cache, omega, beta, modes, nmax)
+}
+
+fn third_order_cached(
+    cache: &RotatedHarmonics,
+    omega: &[f64],
+    beta: f64,
+    modes: usize,
+    nmax: usize,
+) -> f64 {
+    use ndarray::linalg::general_mat_mul;
+    use ndarray::{ArrayView2, ArrayViewMut2};
     let d = omega.len();
+    let dd = d * d;
     let nmax_i = nmax as i32;
     let jmax = (modes + modes).max(2 * nmax + 2) as i32;
     let span = (2 * nmax) as i32;
-    let mut ut: Vec<Vec<Complex<f64>>> =
-        vec![vec![Complex::new(0.0, 0.0); d * d]; (4 * nmax + 1) as usize];
-    for n in -span..=span {
-        if n == 0 {
-            continue;
-        }
-        let block = rotate(blk_c(hat, mod_index(n, nq), d), rot, d);
-        ut[(n + span) as usize] = block;
-    }
-    let ut_at = |n: i32| &ut[(n + span) as usize];
-    let njs = (2 * jmax + 1) as usize;
     let nu = (2.0 * PI / beta).powi(2);
-    let mut green = vec![0.0; njs * d];
-    for ij in 0..njs {
-        let j = ij as i32 - jmax;
+    // `g_j = (ν j² + ω)⁻¹` depends only on `|j|`, so store `0..=jmax`.
+    let n_abs_j = jmax as usize + 1;
+    let mut green = vec![0.0; n_abs_j * d];
+    for j in 0..n_abs_j {
         let j2 = (j as f64) * (j as f64);
+        let row = &mut green[j * d..(j + 1) * d];
         for a in 0..d {
             let den = nu * j2 + omega[a];
             if den.abs() > EPS * (nu * j2 + omega[a].abs()) {
-                green[ij * d + a] = 1.0 / den;
+                row[a] = 1.0 / den;
             }
         }
     }
     let g_row = |j: i32| -> Option<&[f64]> {
-        let idx = j + jmax;
-        if idx < 0 || idx > 2 * jmax {
+        let ja = j.unsigned_abs() as usize;
+        if ja > jmax as usize {
             None
         } else {
-            Some(&green[idx as usize * d..][..d])
+            Some(&green[ja * d..(ja + 1) * d])
         }
     };
-    let mut ns = Vec::new();
-    for n in -nmax_i..=nmax_i {
-        if n != 0 {
-            ns.push(n);
+    let mut ns_m = Vec::with_capacity(2 * nmax);
+    for m in -nmax_i..=nmax_i {
+        if m != 0 {
+            ns_m.push(m);
         }
     }
     let modes_i = modes as i32;
     let mut acc = 0.0;
-    // Per (n, m, j) the diagram is Σ_ab g_j[a] g_{j-n}[b] U_n[a,b] V[b,a] with
-    // V[b,a] = Σ_c U_m[b,c] g_{j-n-m}[c] U_p[c,a]: one product of d × d
-    // blocks and one contraction, in place of a triple sum of three-factor terms.
-    let mut scaled = vec![Complex::new(0.0, 0.0); d * d];
-    let mut inner = vec![Complex::new(0.0, 0.0); d * d];
-    for &n in &ns {
-        let un = ut_at(n);
-        for &m in &ns {
+    let mut scaled_re = vec![0.0; dd];
+    let mut scaled_im = vec![0.0; dd];
+    let mut inner_re = vec![0.0; dd];
+    let mut inner_im = vec![0.0; dd];
+    // For real `W(τ)`, `U_{-k} = conj(U_k)` and `G_{-j} = G_j`, so
+    // `(n, m, p, j)` and `(-n, -m, -p, -j)` contribute identical real parts.
+    // Summing over `n in 1..=nmax` and doubling is algebraically exact.
+    let use_gemm = d >= 6;
+    for n in 1..=nmax_i {
+        let un = cache.get(n as usize);
+        for &m in &ns_m {
             let p = -(n + m);
             if p == 0 || p < -span || p > span {
                 continue;
             }
-            let um = ut_at(m);
-            let up = ut_at(p);
-            for ij in 0..njs {
-                let j = ij as i32 - jmax;
+            let um = cache.get(m.unsigned_abs() as usize);
+            let up = cache.get(p.unsigned_abs() as usize);
+            let sm = if m > 0 { 1.0 } else { -1.0 };
+            let sp = if p > 0 { 1.0 } else { -1.0 };
+            let need_inner_im = un.has_im && (um.has_im || up.has_im);
+            let um_re_v = ArrayView2::from_shape((d, d), &um.re).expect("d × d um_re");
+            let um_im_v = ArrayView2::from_shape((d, d), &um.im).expect("d × d um_im");
+            for j in -jmax..=jmax {
                 let jn = j - n;
                 let jp = jn - m;
                 if j.abs().max(jn.abs()).max(jp.abs()) <= modes_i {
@@ -1013,38 +1141,114 @@ fn third_order(
                     continue;
                 };
                 for c in 0..d {
-                    let weight = gp[c];
-                    let source = &up[c * d..][..d];
-                    for (out, value) in scaled[c * d..][..d].iter_mut().zip(source) {
-                        *out = value * weight;
+                    let w = gp[c];
+                    let off = c * d;
+                    for a in 0..d {
+                        scaled_re[off + a] = up.re[off + a] * w;
+                    }
+                    if up.has_im {
+                        let wi = sp * w;
+                        for a in 0..d {
+                            scaled_im[off + a] = up.im[off + a] * wi;
+                        }
                     }
                 }
-                for b in 0..d {
-                    let row = &mut inner[b * d..][..d];
-                    row.fill(Complex::new(0.0, 0.0));
-                    for c in 0..d {
-                        let left = um[b * d + c];
-                        let right = &scaled[c * d..][..d];
-                        for (out, value) in row.iter_mut().zip(right) {
-                            *out += left * value;
+                if use_gemm {
+                    let sr_v = ArrayView2::from_shape((d, d), &scaled_re).expect("d × d sr");
+                    let mut ir_v =
+                        ArrayViewMut2::from_shape((d, d), &mut inner_re).expect("d × d ir");
+                    general_mat_mul(1.0, &um_re_v, &sr_v, 0.0, &mut ir_v);
+                    if um.has_im && up.has_im {
+                        let si_v = ArrayView2::from_shape((d, d), &scaled_im).expect("d × d si");
+                        general_mat_mul(-sm, &um_im_v, &si_v, 1.0, &mut ir_v);
+                    }
+                    if need_inner_im {
+                        let mut ii_v =
+                            ArrayViewMut2::from_shape((d, d), &mut inner_im).expect("d × d ii");
+                        if up.has_im {
+                            let si_v =
+                                ArrayView2::from_shape((d, d), &scaled_im).expect("d × d si");
+                            general_mat_mul(1.0, &um_re_v, &si_v, 0.0, &mut ii_v);
+                            if um.has_im {
+                                general_mat_mul(sm, &um_im_v, &sr_v, 1.0, &mut ii_v);
+                            }
+                        } else {
+                            general_mat_mul(sm, &um_im_v, &sr_v, 0.0, &mut ii_v);
+                        }
+                    }
+                } else {
+                    inner_re.fill(0.0);
+                    for b in 0..d {
+                        let row = &mut inner_re[b * d..(b + 1) * d];
+                        for c in 0..d {
+                            let lr = um.re[b * d + c];
+                            let right = &scaled_re[c * d..(c + 1) * d];
+                            for (out, &val) in row.iter_mut().zip(right) {
+                                *out += lr * val;
+                            }
+                            if um.has_im && up.has_im {
+                                let li = -sm * um.im[b * d + c];
+                                let right_i = &scaled_im[c * d..(c + 1) * d];
+                                for (out, &val) in row.iter_mut().zip(right_i) {
+                                    *out += li * val;
+                                }
+                            }
+                        }
+                    }
+                    if need_inner_im {
+                        inner_im.fill(0.0);
+                        for b in 0..d {
+                            let row = &mut inner_im[b * d..(b + 1) * d];
+                            for c in 0..d {
+                                if up.has_im {
+                                    let lr = um.re[b * d + c];
+                                    let right_i = &scaled_im[c * d..(c + 1) * d];
+                                    for (out, &val) in row.iter_mut().zip(right_i) {
+                                        *out += lr * val;
+                                    }
+                                }
+                                if um.has_im {
+                                    let li = sm * um.im[b * d + c];
+                                    let right_r = &scaled_re[c * d..(c + 1) * d];
+                                    for (out, &val) in row.iter_mut().zip(right_r) {
+                                        *out += li * val;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 let mut term = 0.0;
-                for a in 0..d {
-                    let mut partial = 0.0;
-                    for b in 0..d {
-                        partial += gn[b] * (un[a * d + b] * inner[b * d + a]).re;
+                if need_inner_im {
+                    for a in 0..d {
+                        let mut partial = 0.0;
+                        let a_off = a * d;
+                        for b in 0..d {
+                            let ba = b * d + a;
+                            partial += gn[b]
+                                * (un.re[a_off + b] * inner_re[ba]
+                                    - un.im[a_off + b] * inner_im[ba]);
+                        }
+                        term += g0[a] * partial;
                     }
-                    term += g0[a] * partial;
+                } else {
+                    for a in 0..d {
+                        let mut partial = 0.0;
+                        let a_off = a * d;
+                        for b in 0..d {
+                            partial += gn[b] * (un.re[a_off + b] * inner_re[b * d + a]);
+                        }
+                        term += g0[a] * partial;
+                    }
                 }
                 acc += term;
             }
         }
     }
-    acc / 3.0
+    (2.0 * acc) / 3.0
 }
 
+#[cfg(test)]
 fn diagram_matsubara_bound(
     hat: &[Complex<f64>],
     nq: usize,
@@ -1054,89 +1258,90 @@ fn diagram_matsubara_bound(
     modes: usize,
     nmax: usize,
 ) -> f64 {
+    let mut cache = RotatedHarmonics::new(omega.len());
+    cache.ensure(hat, nq, rot, 2 * nmax);
+    diagram_matsubara_bound_cached(&cache, omega, beta, modes, nmax)
+}
+
+fn diagram_matsubara_bound_cached(
+    cache: &RotatedHarmonics,
+    omega: &[f64],
+    beta: f64,
+    modes: usize,
+    nmax: usize,
+) -> f64 {
     let d = omega.len();
     let nmax_i = nmax as i32;
-    let off = 2 * nmax_i;
-    let mut u = vec![Complex::new(0.0, 0.0); (4 * nmax + 1) * d * d];
-    for n in 1..=(2 * nmax_i) {
-        let block = rotate(blk_c(hat, mod_index(n, nq), d), rot, d);
-        for a in 0..d {
-            for b in 0..d {
-                let z = block[a * d + b];
-                u[(((off + n) as usize) * d + a) * d + b] = z;
-                u[(((off - n) as usize) * d + a) * d + b] = z.conj();
-            }
-        }
-    }
-    let u_at =
-        |n: i32, a: usize, b: usize| -> Complex<f64> { u[(((off + n) as usize) * d + a) * d + b] };
-    let mut ns = Vec::new();
+    let mut ns = Vec::with_capacity(2 * nmax);
     for n in -nmax_i..=nmax_i {
         if n != 0 {
             ns.push(n);
         }
     }
     let nu = (2.0 * PI / beta).powi(2);
-    let mut acc = 0.0;
     let j_lo = 2 * modes as i32 + 1;
     let j_hi = 4 * modes as i32;
-    for jabs in j_lo..=j_hi {
-        for sign in [1i32, -1] {
-            let j = sign * jabs;
-            let j2 = (j as f64) * (j as f64);
-            for &n in &ns {
-                let jn = j - n;
-                let jn2 = (jn as f64) * (jn as f64);
-                for &m in &ns {
-                    let p = -(n + m);
-                    if p == 0 || p > 2 * nmax_i || p < -2 * nmax_i {
-                        continue;
-                    }
-                    let jp = jn - m;
-                    let jp2 = (jp as f64) * (jp as f64);
-                    let mut s_a = 0.0;
-                    let mut s_b = 0.0;
-                    for b in 0..d {
-                        let denb = nu * jn2 + omega[b];
-                        let gb = if denb.abs() <= EPS * (nu * jn2 + omega[b].abs()) {
-                            0.0
-                        } else {
-                            1.0 / denb
-                        };
-                        let gb2 = gb * gb;
-                        for a in 0..d {
-                            let den0 = nu * j2 + omega[a];
-                            let g0 = if den0.abs() <= EPS * (nu * j2 + omega[a].abs()) {
-                                0.0
-                            } else {
-                                1.0 / den0
-                            };
-                            let un = u_at(n, a, b);
-                            s_a += (g0 * g0) * un.norm_sqr() * gb2;
-                            let um = u_at(m, b, a);
-                            s_b += um.norm_sqr();
-                        }
-                    }
-                    let mut s_c = 0.0;
-                    for c in 0..d {
-                        let denc = nu * jp2 + omega[c];
-                        let gc = if denc.abs() <= EPS * (nu * jp2 + omega[c].abs()) {
-                            0.0
-                        } else {
-                            1.0 / denc
-                        };
-                        let gc2 = gc * gc;
-                        for a in 0..d {
-                            let up = u_at(p, a, c);
-                            s_c += gc2 * up.norm_sqr();
-                        }
-                    }
-                    acc += s_a.sqrt() * s_b.sqrt() * s_c.sqrt();
-                }
+    let max_k = (j_hi + 2 * nmax_i) as usize;
+    // Precompute `g_k[a]²` for all `|k| <= j_hi + 2*nmax` once.
+    let mut g2 = vec![0.0; (max_k + 1) * d];
+    for k in 0..=max_k {
+        let k2 = (k as f64) * (k as f64);
+        let row = &mut g2[k * d..(k + 1) * d];
+        for a in 0..d {
+            let den = nu * k2 + omega[a];
+            if den.abs() > EPS * (nu * k2 + omega[a].abs()) {
+                let g = 1.0 / den;
+                row[a] = g * g;
             }
         }
     }
-    acc
+    // `j -> -j` maps `(n, m, p) -> (-n, -m, -p)` with identical `|U_k|²` and
+    // `g_k²`, so summing `j = +jabs` and multiplying by 2 is exact.
+    let mut acc = 0.0;
+    for jabs in j_lo..=j_hi {
+        let g0_sq = &g2[jabs as usize * d..(jabs as usize + 1) * d];
+        for &n in &ns {
+            let jn = jabs - n;
+            let gn_sq = &g2[jn.unsigned_abs() as usize * d..(jn.unsigned_abs() as usize + 1) * d];
+            let un = cache.get(n.unsigned_abs() as usize);
+            let mut s_a = 0.0;
+            for a in 0..d {
+                let g0a = g0_sq[a];
+                if g0a == 0.0 {
+                    continue;
+                }
+                let row = &un.mag2[a * d..(a + 1) * d];
+                let mut inner = 0.0;
+                for b in 0..d {
+                    inner += row[b] * gn_sq[b];
+                }
+                s_a += g0a * inner;
+            }
+            if s_a == 0.0 {
+                continue;
+            }
+            let sqrt_sa = s_a.sqrt();
+            for &m in &ns {
+                let p = -(n + m);
+                if p == 0 || p > 2 * nmax_i || p < -2 * nmax_i {
+                    continue;
+                }
+                let sqrt_sb = cache.get(m.unsigned_abs() as usize).norm_frob;
+                if sqrt_sb == 0.0 {
+                    continue;
+                }
+                let jp = (jn - m).unsigned_abs() as usize;
+                let gp_sq = &g2[jp * d..(jp + 1) * d];
+                let up_col_sq = &cache.get(p.unsigned_abs() as usize).col_sq;
+                let mut s_c = 0.0;
+                for c in 0..d {
+                    s_c += gp_sq[c] * up_col_sq[c];
+                }
+                acc += sqrt_sa * sqrt_sb * s_c.sqrt();
+            }
+        }
+    }
+    2.0 * acc
 }
 
 struct Cutoff {
@@ -1176,18 +1381,20 @@ fn select_modes(
     }
     let scale = (beta / (2.0 * PI)).powi(4);
     let (norms, v_nmax, relative) = vertex_shell(hat, nq, d);
+    let mut cache = RotatedHarmonics::new(d);
+    cache.ensure(hat, nq, rot, 2 * v_nmax);
     let mut tried: Vec<Cutoff> = Vec::new();
     let mut seen = vec![false; n_avail + 1];
     let mut passed: Option<usize> = None;
 
-    let eval_basic = |m: usize| -> Cutoff {
+    let eval_basic = |m: usize, cache: &RotatedHarmonics| -> Cutoff {
         let omitted = if m < power.len() {
             power[m..].iter().sum()
         } else {
             0.0
         };
         let bound = 0.5 * omitted * scale * (2.0 / (3.0 * (m as f64).powi(3)));
-        let third = third_order(hat, nq, omega, rot, beta, m, v_nmax);
+        let third = third_order_cached(cache, omega, beta, m, v_nmax);
         let third_band = third.abs() * (1.0 + relative);
         Cutoff {
             modes: m,
@@ -1201,43 +1408,47 @@ fn select_modes(
         }
     };
 
-    let consider =
-        |m: usize, tried: &mut Vec<Cutoff>, seen: &mut [bool], passed: &mut Option<usize>| {
-            if m < 2 || m >= mode_limit || seen[m] {
-                return false;
-            }
-            let mut row = eval_basic(m);
-            seen[m] = true;
-            if row.test_met {
-                let n_lo = row.vertex_nmax;
-                let n_hi = (n_avail - 1).min(n_lo * 2);
-                let long = third_order(hat, nq, omega, rot, beta, m, n_hi);
-                let delta = (long - row.third_order).abs();
-                let nxt = n_hi * 2;
-                let shell_rem = if delta == 0.0 || nxt > norms.len() {
-                    0.0
-                } else if norms[n_hi - 1] > 0.0 && norms[nxt - 1] < norms[n_hi - 1] {
-                    let r = norms[nxt - 1] / norms[n_hi - 1];
-                    delta * r / (1.0 - r)
-                } else {
-                    delta
-                };
-                let tail_rem = diagram_matsubara_bound(hat, nq, omega, rot, beta, m, n_hi);
-                row.third_order = long;
-                row.vertex_remainder = shell_rem;
-                row.matsubara_remainder = tail_rem;
-                row.test_met = row.bound < tol && long.abs() + shell_rem + tail_rem < tol;
-                tried.push(row);
-                if tried.last().unwrap().test_met {
-                    *passed = Some(tried.len() - 1);
-                }
+    let consider = |m: usize,
+                    cache: &mut RotatedHarmonics,
+                    tried: &mut Vec<Cutoff>,
+                    seen: &mut [bool],
+                    passed: &mut Option<usize>| {
+        if m < 2 || m >= mode_limit || seen[m] {
+            return false;
+        }
+        let mut row = eval_basic(m, cache);
+        seen[m] = true;
+        if row.test_met {
+            let n_lo = row.vertex_nmax;
+            let n_hi = (n_avail - 1).min(n_lo * 2);
+            cache.ensure(hat, nq, rot, 2 * n_hi);
+            let long = third_order_cached(cache, omega, beta, m, n_hi);
+            let delta = (long - row.third_order).abs();
+            let nxt = n_hi * 2;
+            let shell_rem = if delta == 0.0 || nxt > norms.len() {
+                0.0
+            } else if norms[n_hi - 1] > 0.0 && norms[nxt - 1] < norms[n_hi - 1] {
+                let r = norms[nxt - 1] / norms[n_hi - 1];
+                delta * r / (1.0 - r)
             } else {
-                tried.push(row);
+                delta
+            };
+            let tail_rem = diagram_matsubara_bound_cached(cache, omega, beta, m, n_hi);
+            row.third_order = long;
+            row.vertex_remainder = shell_rem;
+            row.matsubara_remainder = tail_rem;
+            row.test_met = row.bound < tol && long.abs() + shell_rem + tail_rem < tol;
+            tried.push(row);
+            if tried.last().unwrap().test_met {
+                *passed = Some(tried.len() - 1);
             }
-            true
-        };
+        } else {
+            tried.push(row);
+        }
+        true
+    };
 
-    consider(2, &mut tried, &mut seen, &mut passed);
+    consider(2, &mut cache, &mut tried, &mut seen, &mut passed);
     while passed.is_none() {
         let mut pred: Option<usize> = None;
         if tried.len() >= 2 {
@@ -1257,7 +1468,7 @@ fn select_modes(
         }
         if let Some(p) = pred {
             if !seen[p] {
-                consider(p, &mut tried, &mut seen, &mut passed);
+                consider(p, &mut cache, &mut tried, &mut seen, &mut passed);
                 continue;
             }
         }
@@ -1273,7 +1484,7 @@ fn select_modes(
         if nxt >= mode_limit {
             break;
         }
-        if !consider(nxt, &mut tried, &mut seen, &mut passed) {
+        if !consider(nxt, &mut cache, &mut tried, &mut seen, &mut passed) {
             break;
         }
     }
@@ -2764,6 +2975,184 @@ mod index_gate_tests {
                 Err(error) => panic!("index-three Hill path returned {error}"),
                 Ok(_) => panic!("index-three Hill path was accepted"),
             }
+        }
+    }
+
+    #[test]
+    fn third_order_and_diagram_bound_match_naive_reference_real_and_complex() {
+        let beta = 6.5;
+        let nq = 64;
+        for (d, asymmetric) in [(3usize, false), (3, true), (8, false), (8, true)] {
+            let mut samples = vec![0.0; nq * d * d];
+            for t in 0..nq {
+                let theta = 2.0 * std::f64::consts::PI * (t as f64) / (nq as f64);
+                let c1 = theta.cos();
+                let c2 = (2.0 * theta).cos();
+                let s1 = if asymmetric { theta.sin() } else { 0.0 };
+                let s2 = if asymmetric { (2.0 * theta).sin() } else { 0.0 };
+                for a in 0..d {
+                    for b in a..d {
+                        let base = if a == b {
+                            1.2 + 0.35 * a as f64 + 0.4 * c1 + 0.15 * c2 + 0.25 * s1
+                        } else {
+                            let scale = 0.08 / (1.0 + (a + b) as f64);
+                            scale * (c1 + 0.5 * c2 + 0.7 * s1 - 0.3 * s2)
+                        };
+                        samples[(t * d + a) * d + b] = base;
+                        samples[(t * d + b) * d + a] = base;
+                    }
+                }
+            }
+            let hat = super::fft_axis0(&samples, nq, d).expect("fft");
+            let mean_re: Vec<f64> = hat[..d * d].iter().map(|z| z.re).collect();
+            let mean = super::sym_real(&mean_re, d);
+            let (omega, rot) = crate::linalg::eigh(&mean, d).expect("eigh");
+            let modes = 4usize;
+            let nmax = 4usize;
+
+            // Naive reference `third_order` directly from the definition.
+            let nmax_i = nmax as i32;
+            let jmax = (modes + modes).max(2 * nmax + 2) as i32;
+            let span = (2 * nmax) as i32;
+            let mut ut =
+                vec![vec![rustfft::num_complex::Complex::new(0.0, 0.0); d * d]; 4 * nmax + 1];
+            for n in -span..=span {
+                if n == 0 {
+                    continue;
+                }
+                let blk = super::blk_c(&hat, super::mod_index(n, nq), d);
+                // Direct scalar R^T W R reference.
+                let mut tmp = vec![rustfft::num_complex::Complex::new(0.0, 0.0); d * d];
+                for k in 0..d {
+                    for b in 0..d {
+                        let mut s = rustfft::num_complex::Complex::new(0.0, 0.0);
+                        for j in 0..d {
+                            s += blk[k * d + j] * rot[j * d + b];
+                        }
+                        tmp[k * d + b] = s;
+                    }
+                }
+                let mut out = vec![rustfft::num_complex::Complex::new(0.0, 0.0); d * d];
+                for a in 0..d {
+                    for b in 0..d {
+                        let mut s = rustfft::num_complex::Complex::new(0.0, 0.0);
+                        for k in 0..d {
+                            s += rot[k * d + a] * tmp[k * d + b];
+                        }
+                        out[a * d + b] = s;
+                    }
+                }
+                ut[(n + span) as usize] = out;
+            }
+            let nu = (2.0 * std::f64::consts::PI / beta).powi(2);
+            let green = |j: i32, a: usize| -> f64 {
+                let j2 = (j as f64) * (j as f64);
+                let den = nu * j2 + omega[a];
+                if den.abs() > crate::linalg::EPS * (nu * j2 + omega[a].abs()) {
+                    1.0 / den
+                } else {
+                    0.0
+                }
+            };
+            let mut naive_third = 0.0;
+            for n in -nmax_i..=nmax_i {
+                if n == 0 {
+                    continue;
+                }
+                for m in -nmax_i..=nmax_i {
+                    if m == 0 {
+                        continue;
+                    }
+                    let p = -(n + m);
+                    if p == 0 || p < -span || p > span {
+                        continue;
+                    }
+                    let un = &ut[(n + span) as usize];
+                    let um = &ut[(m + span) as usize];
+                    let up = &ut[(p + span) as usize];
+                    for j in -jmax..=jmax {
+                        let jn = j - n;
+                        let jp = jn - m;
+                        if j.abs() > jmax
+                            || jn.abs() > jmax
+                            || jp.abs() > jmax
+                            || j.abs().max(jn.abs()).max(jp.abs()) <= modes as i32
+                        {
+                            continue;
+                        }
+                        for a in 0..d {
+                            for b in 0..d {
+                                for c in 0..d {
+                                    let prod = un[a * d + b] * um[b * d + c] * up[c * d + a];
+                                    naive_third +=
+                                        green(j, a) * green(jn, b) * green(jp, c) * prod.re;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            naive_third /= 3.0;
+
+            let got_third = super::third_order(&hat, nq, &omega, &rot, beta, modes, nmax);
+            let rel_third = (got_third - naive_third).abs() / naive_third.abs().max(1e-15);
+            assert!(
+                rel_third < 1e-12,
+                "third_order mismatch (d={d}, asym={asymmetric}): got={got_third:.16e}, ref={naive_third:.16e}, rel={rel_third:.3e}"
+            );
+
+            // Naive reference `diagram_matsubara_bound`.
+            let j_lo = 2 * modes as i32 + 1;
+            let j_hi = 4 * modes as i32;
+            let mut naive_bound = 0.0;
+            for jabs in j_lo..=j_hi {
+                for sign in [1i32, -1] {
+                    let j = sign * jabs;
+                    for n in -nmax_i..=nmax_i {
+                        if n == 0 {
+                            continue;
+                        }
+                        let jn = j - n;
+                        for m in -nmax_i..=nmax_i {
+                            if m == 0 {
+                                continue;
+                            }
+                            let p = -(n + m);
+                            if p == 0 || p < -span || p > span {
+                                continue;
+                            }
+                            let jp = jn - m;
+                            let un = &ut[(n + span) as usize];
+                            let um = &ut[(m + span) as usize];
+                            let up = &ut[(p + span) as usize];
+                            let mut s_a = 0.0;
+                            let mut s_b = 0.0;
+                            for b in 0..d {
+                                let gb2 = green(jn, b).powi(2);
+                                for a in 0..d {
+                                    s_a += green(j, a).powi(2) * un[a * d + b].norm_sqr() * gb2;
+                                    s_b += um[b * d + a].norm_sqr();
+                                }
+                            }
+                            let mut s_c = 0.0;
+                            for c in 0..d {
+                                let gc2 = green(jp, c).powi(2);
+                                for a in 0..d {
+                                    s_c += gc2 * up[a * d + c].norm_sqr();
+                                }
+                            }
+                            naive_bound += s_a.sqrt() * s_b.sqrt() * s_c.sqrt();
+                        }
+                    }
+                }
+            }
+            let got_bound =
+                super::diagram_matsubara_bound(&hat, nq, &omega, &rot, beta, modes, nmax);
+            let rel_bound = (got_bound - naive_bound).abs() / naive_bound.abs().max(1e-15);
+            assert!(
+                rel_bound < 1e-12,
+                "diagram_matsubara_bound mismatch (d={d}, asym={asymmetric}): got={got_bound:.16e}, ref={naive_bound:.16e}, rel={rel_bound:.3e}"
+            );
         }
     }
 }

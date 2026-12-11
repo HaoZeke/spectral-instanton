@@ -2958,11 +2958,7 @@ mod tests {
     /// Call profile of the uniform route on H + CH4 under each cost switch.
     /// Run with `--ignored --nocapture`; it asserts nothing.
     #[test]
-    #[ignore = "profile: prints call counts per switch"]
-    #[cfg_attr(
-        not(feature = "cbe-surface"),
-        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
-    )]
+    #[ignore = "profile: prints call counts per switch (requires --features cbe-surface)"]
     fn profile_uniform_route_switches() {
         let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
         // 16384-bead jet-Hessian references at the i-PI beta, and the

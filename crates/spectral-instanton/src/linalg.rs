@@ -338,14 +338,24 @@ fn singular_vector_residual(
     vt_col: &[f64],
 ) -> Result<(), SiError> {
     let k = s.len();
+    // `vt_col` is column-major `(k, n)`, which has the same memory layout as
+    // row-major `V` of shape `(n, k)`. Compute `A V` with a single GEMM.
+    let mut av = vec![0.0; m * k];
+    {
+        let a_view = ndarray::ArrayView2::from_shape((m, n), a)
+            .map_err(|_| SiError::value("singular-vector residual shape"))?;
+        let v_view = ndarray::ArrayView2::from_shape((n, k), vt_col)
+            .map_err(|_| SiError::value("singular-vector residual V shape"))?;
+        let mut av_view = ndarray::ArrayViewMut2::from_shape((m, k), &mut av)
+            .map_err(|_| SiError::value("singular-vector residual AV shape"))?;
+        ndarray::linalg::general_mat_mul(1.0, &a_view, &v_view, 0.0, &mut av_view);
+    }
     let mut rnorm2 = 0.0;
     for col in 0..k {
+        let sc = s[col];
+        let u_base = col * m;
         for row in 0..m {
-            let mut av = 0.0;
-            for j in 0..n {
-                av += a[row * n + j] * vt_col[j * k + col];
-            }
-            let diff = av - u_col[col * m + row] * s[col];
+            let diff = av[row * k + col] - u_col[u_base + row] * sc;
             rnorm2 += diff * diff;
         }
     }
@@ -412,7 +422,6 @@ pub fn svd_values(a: &[f64], m: usize, n: usize) -> Result<Vec<f64>, SiError> {
         return Err(SiError::runtime(format!("dgesdd info {info}")));
     }
     let lwork = lapack_lwork(work[0])?;
-    acol = to_col(a, m, n);
     let mut work = vec![0.0; lwork as usize];
     info = 0;
     unsafe {
@@ -465,7 +474,6 @@ pub fn svd_full_thin(
         return Err(SiError::runtime(format!("dgesdd info {info}")));
     }
     let lwork = lapack_lwork(work[0])?;
-    acol = to_col(a, m, n);
     let mut work = vec![0.0; lwork as usize];
     info = 0;
     unsafe {
@@ -486,6 +494,95 @@ pub fn svd_full_thin(
     }
     let vt_row = (0..k * n).map(|i| vt[(i % n) * k + i / n]).collect();
     Ok((u_row, s, vt_row))
+}
+
+/// Thin QR factorization `A = Q R` in row-major order.
+///
+/// For `A` of shape `(m, n)` with `k = min(m, n)`, returns `(Q, R)` where
+/// `Q` is `(m, k)` with orthonormal columns and `R` is `(k, n)` upper
+/// trapezoidal.
+pub fn qr_thin(a: &[f64], m: usize, n: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let k = svd_extent(a, m, n)?;
+    if k == 0 {
+        return Ok((vec![], vec![]));
+    }
+    let mut acol = to_col(a, m, n);
+    let mut tau = vec![0.0; k];
+    let mut work = [0.0];
+    let mut info = 0i32;
+    unsafe {
+        lapack::dgeqrf(
+            m as i32, n as i32, &mut acol, m as i32, &mut tau, &mut work, -1, &mut info,
+        );
+    }
+    if info != 0 {
+        return Err(SiError::runtime(format!("dgeqrf query info {info}")));
+    }
+    let lwork = lapack_lwork(work[0])?;
+    let mut work = vec![0.0; lwork as usize];
+    info = 0;
+    unsafe {
+        lapack::dgeqrf(
+            m as i32, n as i32, &mut acol, m as i32, &mut tau, &mut work, lwork, &mut info,
+        );
+    }
+    if info != 0 {
+        return Err(SiError::runtime(format!("dgeqrf info {info}")));
+    }
+    let mut r_row = vec![0.0; k * n];
+    for col in 0..n {
+        let rows = k.min(col + 1);
+        for row in 0..rows {
+            r_row[row * n + col] = acol[col * m + row];
+        }
+    }
+    let mut q_work = [0.0];
+    info = 0;
+    unsafe {
+        lapack::dorgqr(
+            m as i32,
+            k as i32,
+            k as i32,
+            &mut acol[..m * k],
+            m as i32,
+            &tau,
+            &mut q_work,
+            -1,
+            &mut info,
+        );
+    }
+    if info != 0 {
+        return Err(SiError::runtime(format!("dorgqr query info {info}")));
+    }
+    let q_lwork = lapack_lwork(q_work[0])?;
+    let mut q_work = vec![0.0; q_lwork as usize];
+    info = 0;
+    unsafe {
+        lapack::dorgqr(
+            m as i32,
+            k as i32,
+            k as i32,
+            &mut acol[..m * k],
+            m as i32,
+            &tau,
+            &mut q_work,
+            q_lwork,
+            &mut info,
+        );
+    }
+    if info != 0 {
+        return Err(SiError::runtime(format!("dorgqr info {info}")));
+    }
+    let mut q_row = vec![0.0; m * k];
+    for col in 0..k {
+        for row in 0..m {
+            q_row[row * k + col] = acol[col * m + row];
+        }
+    }
+    if q_row.iter().chain(&r_row).any(|v| !v.is_finite()) {
+        return Err(SiError::runtime("thin QR factor is not finite"));
+    }
+    Ok((q_row, r_row))
 }
 
 /// Orthonormal columns spanning `a` (m, n), at the NumPy `matrix_rank` cutoff.
@@ -1604,6 +1701,45 @@ mod tests {
                 let lv = vecs[row * m + col] * evals[col];
                 assert!((tv - lv).abs() < 1e-12);
             }
+        }
+    }
+
+    #[test]
+    fn qr_thin_tall_square_and_wide_reconstructs_and_is_orthonormal() {
+        for (m, n) in [(11usize, 5usize), (8, 8), (5, 11)] {
+            let k = m.min(n);
+            let mut a = vec![0.0; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let x = (r * 13 + c * 7 + 3) as f64;
+                    a[r * n + c] = (x * 0.37).sin() + 0.25 * (x * 0.19).cos();
+                }
+            }
+            let (q, r) = qr_thin(&a, m, n).expect("qr_thin");
+            assert_eq!(q.len(), m * k);
+            assert_eq!(r.len(), k * n);
+            for row in 0..k {
+                for col in 0..row.min(n) {
+                    assert_eq!(r[row * n + col], 0.0, "lower triangle must be zero");
+                }
+            }
+            let mut qtq_err = 0.0_f64;
+            for i in 0..k {
+                for j in 0..k {
+                    let dot: f64 = (0..m).map(|row| q[row * k + i] * q[row * k + j]).sum();
+                    let target = if i == j { 1.0 } else { 0.0 };
+                    qtq_err = qtq_err.max((dot - target).abs());
+                }
+            }
+            assert!(qtq_err < 1e-13, "Q^T Q error {qtq_err} for ({m}, {n})");
+            let mut rec_err = 0.0_f64;
+            for row in 0..m {
+                for col in 0..n {
+                    let prod: f64 = (0..k).map(|p| q[row * k + p] * r[p * n + col]).sum();
+                    rec_err = rec_err.max((prod - a[row * n + col]).abs());
+                }
+            }
+            assert!(rec_err < 1e-13, "Q R error {rec_err} for ({m}, {n})");
         }
     }
 }

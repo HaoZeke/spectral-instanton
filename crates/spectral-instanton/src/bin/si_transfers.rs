@@ -590,13 +590,17 @@ fn run_ohtst_response_record() -> Value {
     let pes = SkewedDoubleWell::default();
     let r2 = optimize_ohtst_plane_2d(&pes, 2.0, 0.15, 0.4, 8.0, 256).expect("ohtst beta=2");
     let h = 1e-4;
-    let p2 = optimize_ohtst_plane_2d(&pes, 2.0 + h, r2.stats.s, r2.stats.phi, 8.0, 256).expect("p2");
-    let m2 = optimize_ohtst_plane_2d(&pes, 2.0 - h, r2.stats.s, r2.stats.phi, 8.0, 256).expect("m2");
+    let p2 =
+        optimize_ohtst_plane_2d(&pes, 2.0 + h, r2.stats.s, r2.stats.phi, 8.0, 256).expect("p2");
+    let m2 =
+        optimize_ohtst_plane_2d(&pes, 2.0 - h, r2.stats.s, r2.stats.phi, 8.0, 256).expect("m2");
     let fd_curv_2 = (p2.stats.log_z - 2.0 * r2.stats.log_z + m2.stats.log_z) / (h * h);
 
     let r10 = optimize_ohtst_plane_2d(&pes, 10.0, 0.05, 0.5, 6.0, 256).expect("ohtst beta=10");
-    let p10 = optimize_ohtst_plane_2d(&pes, 10.0 + h, r10.stats.s, r10.stats.phi, 6.0, 256).expect("p10");
-    let m10 = optimize_ohtst_plane_2d(&pes, 10.0 - h, r10.stats.s, r10.stats.phi, 6.0, 256).expect("m10");
+    let p10 =
+        optimize_ohtst_plane_2d(&pes, 10.0 + h, r10.stats.s, r10.stats.phi, 6.0, 256).expect("p10");
+    let m10 =
+        optimize_ohtst_plane_2d(&pes, 10.0 - h, r10.stats.s, r10.stats.phi, 6.0, 256).expect("m10");
     let fd_curv_10 = (p10.stats.log_z - 2.0 * r10.stats.log_z + m10.stats.log_z) / (h * h);
 
     json!({
@@ -688,7 +692,11 @@ fn run_variational_schur_and_dissipative_record() -> Value {
     };
     let b_cols: Vec<Vec<f64>> = [12.0_f64, 30.0, 48.0]
         .into_iter()
-        .map(|c| (0..m).map(|i| (-0.08 * (i as f64 - c).powi(2)).exp()).collect())
+        .map(|c| {
+            (0..m)
+                .map(|i| (-0.08 * (i as f64 - c).powi(2)).exp())
+                .collect()
+        })
         .collect();
     let basis = build_variational_schur_basis(m, h_apply, &b_cols, 6).expect("schur basis");
     let br_08 = basis.evaluate_shift(0.8, 1.0).expect("shift 0.8");
@@ -715,8 +723,10 @@ fn run_variational_schur_and_dissipative_record() -> Value {
     }
     let u_cos = [-3.0_f64, 0.9, 0.2, 0.04];
     let u_sup = u_cos[0].abs() + 2.0 * u_cos[1..].iter().map(|x| x.abs()).sum::<f64>();
-    let det48 = continuum_dissipative_fredholm_det(&u_cos, 6.0, 0.3, 8.0, 48, 2048, u_sup).expect("det48");
-    let det96 = continuum_dissipative_fredholm_det(&u_cos, 6.0, 0.3, 8.0, 96, 4096, u_sup).expect("det96");
+    let det48 =
+        continuum_dissipative_fredholm_det(&u_cos, 6.0, 0.3, 8.0, 48, 2048, u_sup).expect("det48");
+    let det96 =
+        continuum_dissipative_fredholm_det(&u_cos, 6.0, 0.3, 8.0, 96, 4096, u_sup).expect("det96");
 
     // 3. Monotone forbidden-core enclosure + Boonserm-Visser + amplitude tilt + two-pass scalar terminal.
     let x_turn = (5.0_f64).ln().sqrt();
@@ -728,7 +738,8 @@ fn run_variational_schur_and_dissipative_record() -> Value {
     let raw_w: Vec<f64> = depths.iter().map(|&d| (-4.0 * d * d).exp()).collect();
     let sum_w: f64 = raw_w.iter().sum();
     let w: Vec<f64> = raw_w.iter().map(|x| x / sum_w).collect();
-    let (amp_lo, amp_hi) = amplitude_tilt_sandwich(&depths, &w, 0.0, 0.2, -0.36, -0.24).expect("amp");
+    let (amp_lo, amp_hi) =
+        amplitude_tilt_sandwich(&depths, &w, 0.0, 0.2, -0.36, -0.24).expect("amp");
 
     let ring32 = build_ring_problem(44, 32, 2);
     let tree32 = eliminate_chain_tree(&ring32).expect("tree32");

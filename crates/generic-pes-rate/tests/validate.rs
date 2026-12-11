@@ -46,9 +46,9 @@ fn eckart_ring(beads: usize, beta: f64, mass: f64) -> Ring {
     let mut x = vec![0.0; beads];
     let ratio = beta / 12.0;
     let amp = (ratio * ratio - 1.0).sqrt();
-    for i in 0..beads {
+    for (i, xi) in x.iter_mut().enumerate() {
         let tau = beta * i as f64 / beads as f64;
-        x[i] = (amp * (2.0 * std::f64::consts::PI * tau / beta).cos()).asinh();
+        *xi = (amp * (2.0 * std::f64::consts::PI * tau / beta).cos()).asinh();
     }
     Ring {
         beads,
@@ -98,8 +98,8 @@ fn independent_barrier_log(ring: &Ring, v_barrier: f64) -> f64 {
     let spring = 1.0 / beta_n.powi(2);
     let out = pes.evaluate(&ring.x, ring.beads, 1, 2);
     let mut diag = Vec::new();
-    for bead in 0..ring.beads {
-        let h = out.hessian[bead] / ring.masses[0];
+    for &hess in out.hessian.iter().take(ring.beads) {
+        let h = hess / ring.masses[0];
         diag.push(vec![h + 2.0 * spring]);
     }
     let full = assemble_cyclic(&diag, 1, spring);
@@ -1334,9 +1334,9 @@ fn split_time_chain(beads: usize, spring: f64, eps: f64) -> (Vec<f64>, Vec<f64>,
     assert_eq!(beads, 64);
     let mut d = vec![0.0; beads];
     let mid = beads as f64 / 2.0;
-    for b in 0..beads {
+    for (b, db) in d.iter_mut().enumerate() {
         let z = (b as f64 - mid) / 4.0;
-        d[b] = 3.0 - 1.8 * (-0.5 * z * z).exp();
+        *db = 3.0 - 1.8 * (-0.5 * z * z).exp();
     }
     let (vectors, k, gap) = shift_softest(&mut d, spring, eps);
     (d, vectors, k, gap)
@@ -1344,8 +1344,8 @@ fn split_time_chain(beads: usize, spring: f64, eps: f64) -> (Vec<f64>, Vec<f64>,
 
 fn mix_vector(n: usize, protect: usize) -> Vec<f64> {
     let mut v = vec![0.0; n];
-    for i in protect..n {
-        v[i] = ((i * 17 + 3) % 97) as f64 + 0.5;
+    for (i, vi) in v.iter_mut().enumerate().skip(protect) {
+        *vi = ((i * 17 + 3) % 97) as f64 + 0.5;
     }
     let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
     for x in &mut v {
@@ -1376,7 +1376,7 @@ fn coupled_blocks(curves: &[Vec<f64>], spring: f64, v: &[f64]) -> Vec<Vec<f64>> 
     let p = curves[0].len();
     let mut diag = Vec::with_capacity(p);
     for b in 0..p {
-        let d: Vec<f64> = (0..n).map(|a| curves[a][b] + 2.0 * spring).collect();
+        let d: Vec<f64> = curves.iter().map(|curve| curve[b] + 2.0 * spring).collect();
         if v.iter().map(|x| x * x).sum::<f64>() < 1e-30 {
             let mut block = vec![0.0; n * n];
             for a in 0..n {
@@ -1418,8 +1418,12 @@ fn kept_from_chains(
     let mut neg = 0usize;
     let mut best = f64::MAX;
     let mut best_e = 0.0;
-    for a in transverse_from..curves.len() {
-        let d: Vec<f64> = (0..beads).map(|b| curves[a][b] + 2.0 * spring).collect();
+    for curve in curves.iter().skip(transverse_from) {
+        let d: Vec<f64> = curve
+            .iter()
+            .take(beads)
+            .map(|&c| c + 2.0 * spring)
+            .collect();
         let (evals, _) = scalar_eigs(&d, spring);
         for e in evals {
             let dist = (e - time_lambda).abs();
@@ -1434,8 +1438,12 @@ fn kept_from_chains(
         "structured spectrum missed the time eigenvalue by {best}"
     );
     let mut dropped = false;
-    for a in transverse_from..curves.len() {
-        let d: Vec<f64> = (0..beads).map(|b| curves[a][b] + 2.0 * spring).collect();
+    for curve in curves.iter().skip(transverse_from) {
+        let d: Vec<f64> = curve
+            .iter()
+            .take(beads)
+            .map(|&c| c + 2.0 * spring)
+            .collect();
         let (evals, _) = scalar_eigs(&d, spring);
         for e in evals {
             if !dropped && (e - best_e).abs() <= best {
@@ -1501,8 +1509,8 @@ fn coupled_indefinite_quasimode_matches_dense_above_100() {
     let (kept, neg) = kept_from_chains(&curves, spring, 0, scored.removed_abs[0], scored.tau, 0, p);
     let spec = reference_spectrum(&diag, n, spring).unwrap();
     let mut structured = Vec::new();
-    for a in 0..n {
-        let d: Vec<f64> = (0..p).map(|b| curves[a][b] + 2.0 * spring).collect();
+    for curve in curves.iter().take(n) {
+        let d: Vec<f64> = curve.iter().take(p).map(|&c| c + 2.0 * spring).collect();
         let (evals, _) = scalar_eigs(&d, spring);
         structured.extend(evals);
     }
@@ -1595,8 +1603,8 @@ fn indefinite_762_block_with_time_zero_matches_lapack() {
     let v = mix_vector(n, 3);
     let dyn_soft = constant_soft(p, spring, -1.0e-6);
     let mut curves = vec![vec![2.0; p]; n];
-    for a in 0..3 {
-        curves[a] = vec![0.0; p];
+    for curve in curves.iter_mut().take(3) {
+        *curve = vec![0.0; p];
     }
     for b in 0..p {
         curves[3][b] = dyn_soft[b] - 2.0 * spring;
@@ -1616,8 +1624,8 @@ fn indefinite_762_block_with_time_zero_matches_lapack() {
     let scored = fluctuation(&diag, n, spring, &projectors, Some(&time)).unwrap();
     let (kept, neg) = kept_from_chains(&curves, spring, 3, scored.removed_abs[0], scored.tau, 3, p);
     let mut structured = Vec::new();
-    for a in 0..n {
-        let d: Vec<f64> = (0..p).map(|b| curves[a][b] + 2.0 * spring).collect();
+    for curve in curves.iter().take(n) {
+        let d: Vec<f64> = curve.iter().take(p).map(|&c| c + 2.0 * spring).collect();
         let (evals, _) = scalar_eigs(&d, spring);
         structured.extend(evals);
     }
@@ -1667,8 +1675,8 @@ fn integrate_velocity(speed: &[f64], beta_n: f64) -> Vec<f64> {
         let s = theta.sin();
         let a = -sin_c * beta_n / s;
         let bcoef = cos_c * beta_n / s;
-        for bead in 0..p {
-            g[bead] += a * (theta * bead as f64).cos() + bcoef * (theta * bead as f64).sin();
+        for (bead, gb) in g.iter_mut().enumerate() {
+            *gb += a * (theta * bead as f64).cos() + bcoef * (theta * bead as f64).sin();
         }
     }
     g
@@ -1769,8 +1777,8 @@ fn synthetic_762_by_64_public_path_is_bounded() {
     let (dyn_soft, vectors, k, gap) = split_time_chain(p, spring, -1.0e-6);
     println!("762x64 soft gap {gap}");
     let mut curves = vec![vec![1.0; p]; n];
-    for a in 0..3 {
-        curves[a] = vec![0.0; p];
+    for curve in curves.iter_mut().take(3) {
+        *curve = vec![0.0; p];
     }
     for b in 0..p {
         curves[3][b] = dyn_soft[b] - 2.0 * spring;

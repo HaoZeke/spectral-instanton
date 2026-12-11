@@ -1,6 +1,6 @@
 [package]
 name = "spectral-instanton"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 authors = ["Rohit Goswami <rgoswami@ieee.org>"]
 description = "Spectral instanton: cosine Galerkin orbit and Hill fluctuation ratio"
@@ -17,6 +17,9 @@ publish = false
 dlpk = { version = "0.1.5", features = ["ndarray"] }
 eindir-core = { version = "0.6.0", git = "https://github.com/HaoZeke/eindir.git", rev = "f3c42130bb389ba6cd6e4cfdc8b2e182f4a764e9", features = ["capi"] }
 gauss-jacobi-quad = { git = "https://github.com/HaoZeke/GaussJacobiQuad.git", rev = "eb7c8b713da5f25cb151b96e07fdf0d1c20e51ec", default-features = false, features = ["spectral"] }
+# Dense and sparse complex LU, QR, SVD and symmetric eigensolves; the same
+# faer line rgsaddle builds on. Sequential inside: parallelism is over energies.
+faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
 lapack = "0.19"
 libc = "0.2"
 libm = "=0.2.16"
@@ -45,7 +48,7 @@ rustfft = "6.2"
 twofloat = "0.8.4"
 clap = { version = "4.6.9", features = ["derive"] }
 capnp = { version = "0.20", optional = true }
-sha2 = "0.10"
+sha2 = { version = "0.10", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 toml = "1.2.1"
@@ -66,7 +69,7 @@ eindir-core = { git = "https://github.com/HaoZeke/eindir.git", rev = "f3c42130bb
 [features]
 default = []
 con = []
-capnp-wire = ["dep:capnp", "dep:capnpc"]
+capnp-wire = ["dep:capnp", "dep:capnpc", "dep:sha2"]
 # MPFR intervals for the CoupledWell Chebyshev HVP. Pulls in LGPL-3.0-or-later
 # rug. Building it needs m4, make, and a C compiler for gmp-mpfr-sys.
 certify-mpfr = ["dep:rug"]
@@ -189,6 +192,10 @@ path = "src/bin/si_acc1x.rs"
 [[bin]]
 name = "si-cbe-ring"
 path = "src/bin/si_cbe_ring.rs"
+
+[[bin]]
+name = "si-cci-certificate"
+path = "src/bin/si_cci_certificate.rs"
 
 [[bin]]
 name = "si-hpc-scaling"

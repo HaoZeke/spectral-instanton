@@ -79,7 +79,9 @@ where
 {
     let n_cols = b_cols.len();
     if m == 0 || n_cols == 0 || max_steps == 0 || b_cols.iter().any(|c| c.len() != m) {
-        return Err(SiError::value("invalid build_variational_schur_basis inputs"));
+        return Err(SiError::value(
+            "invalid build_variational_schur_basis inputs",
+        ));
     }
 
     let mut q_basis: Vec<Vec<f64>> = Vec::new();
@@ -148,7 +150,11 @@ where
     for col_idx in 0..n_cols {
         let mut rem = b_cols[col_idx].clone();
         for i in 0..r {
-            let dot: f64 = q_basis[i].iter().zip(&b_cols[col_idx]).map(|(a, b)| a * b).sum();
+            let dot: f64 = q_basis[i]
+                .iter()
+                .zip(&b_cols[col_idx])
+                .map(|(a, b)| a * b)
+                .sum();
             u_mat[i * n_cols + col_idx] = dot;
             for (ri, &qi) in rem.iter_mut().zip(&q_basis[i]) {
                 *ri -= dot * qi;
@@ -315,7 +321,9 @@ pub fn hutchpp_positive_trace_split(
     y_basis: &[Vec<f64>],
 ) -> Result<(f64, f64), SiError> {
     if x_mat.len() != m_rows * n_cols || y_basis.iter().any(|y| y.len() != n_cols) {
-        return Err(SiError::value("invalid hutchpp_positive_trace_split dimensions"));
+        return Err(SiError::value(
+            "invalid hutchpp_positive_trace_split dimensions",
+        ));
     }
     let mut det_part = 0.0;
     for y in y_basis {
@@ -434,7 +442,11 @@ mod tests {
                 ev_hi.iter().all(|&v| v >= -1e-12),
                 "E={energy}: K_hi - K_exact not PSD: {ev_hi:?}"
             );
-            assert!(br.rel_trace_width < 1e-3, "E={energy}: width={}", br.rel_trace_width);
+            assert!(
+                br.rel_trace_width < 1e-3,
+                "E={energy}: width={}",
+                br.rel_trace_width
+            );
         }
     }
 

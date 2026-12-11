@@ -36220,7 +36220,7 @@ mod tests {
                         for axis in [1usize, 2, 4, 5] {
                             slot[base + axis * n_dof + axis] += 2.0;
                         }
-                        slot[base + 1 * n_dof + 4] -= 2.0;
+                        slot[base + n_dof + 4] -= 2.0;
                         slot[base + 4 * n_dof + 1] -= 2.0;
                         slot[base + 2 * n_dof + 5] -= 2.0;
                         slot[base + 5 * n_dof + 2] -= 2.0;
