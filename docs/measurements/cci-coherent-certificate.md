@@ -45,30 +45,43 @@ The Rust port changes no statement.
 The CCI H3 surface is the Minnesota POTLIB deposit `src/H3/cci.f`, SHA-256
 `63c7b99f…122ba`. potlibc vendors the file with that same SHA-256 as surface
 id `cci`. The potlibc build behind these runs checked that hash with `sha256sum -c`.
-The driver reaches the surface two ways, and both are recorded:
+The driver reaches the surface two ways. Every stage on this page was run
+through both, and the two record sets agree:
 
-- `--engine`: rgpot's potlibc engine, the rgpot route. It wraps the same
-  plugin and converts through Å and eV. The engine is
+- `--engine`: rgpot's potlibc engine, the rgpot route, and the primary record
+  set. It wraps the same plugin and converts through Å and eV. The engine is
   `engines/potlibc_engine.c` from rgpot branch `feat/units-constants-r5` at
-  `2afb093e`. It is not yet on rgpot `main`. Records:
+  `2afb093e`, which reaches rgpot `main` through rgpot PR #311. Records:
   [`rust-rgpot/`](cci-coherent-certificate/rust-rgpot/).
 - `--potlibc`: potlibc's C ABI directly, in bohr and hartree. Records:
   [`rust/`](cci-coherent-certificate/rust/).
 
 | | rgpot engine | potlibc direct |
 |---|---:|---:|
-| full grid, 1 thread | 9.30 s | 9.65 s |
-| max relative rate error vs archive | 1.77e-10 | 1.34e-10 |
-| hybrid certificate wall, 4 threads | 19.3 s | 19.4 s |
+| max relative rate error vs archive, full grid | 1.77e-10 | 1.34e-10 |
+| enriched 6:16 max thermal error | 3.93e-9 | 3.96e-9 |
+| panel cover: accepted / tested / failed | 155 / 309 / 0 | 155 / 309 / 0 |
+| weighted inertia, 6:12 and 6:16, 17 energies | all pass | all pass |
+| verified represented inertia, 8 energies | all, residual ≤ 3.13e-13 | all, residual ≤ 3.13e-13 |
+| local certificate, k = 16 error / bound | 1.37e-11 / 2.49e-11 | 1.37e-11 / 2.49e-11 |
 | enclosed transmissions | 481/481 | 481/481 |
+| largest relative radius | 9.913e-8 | 9.913e-8 |
 | thermal reference rates inside intervals | 6/6 | 6/6 |
+| largest bound on the fast model's rate error | 5.055e-6 | 5.055e-6 |
 
 The two routes' certified rate centers differ by `5.8e-11` relative, the
-round trip through Å and eV. Every other dependency comes from the scimap
-set already pinned by this crate: `rgmin` FGMRES, `maryada` intervals, and
-the faer line that `rgsaddle` builds on. `gauss-jacobi-quad` is not used.
-The certified quantity is the archive's Simpson rule on its fixed 481-point
-energy grid, and Gauss–Jacobi nodes would change that discrete reference.
+round trip through Å and eV. The timings on this page come from the direct
+route on a quiet node. The rgpot route ran beside other jobs, so its timings
+are noisier: the hybrid certificate took 18.6 s against 19.4 s, but the
+enriched 24:24 model took 2.10 s against 1.13 s.
+
+The other scimap dependencies are already pinned by this crate:
+
+- `rgmin` FGMRES for the omitted-space correction;
+- `maryada` intervals for the directed-rounding inertia;
+- the faer line that `rgsaddle` builds on, for every factorization;
+- `gauss-jacobi-quad` Clenshaw–Curtis panels for the energy-quadrature
+  check below.
 
 ## Reproduce
 
@@ -79,18 +92,33 @@ git checkout aa8f23a9cb2143a6a99e02b8cf78c1bc066dbd44
 meson setup build -Dexamples=false -Dbuildtype=release
 meson compile -C build potlibc potlibc-cci
 export POTLIBC_PLUGIN_DIR=$PWD/build
+cd ..
 
-# the driver
-cd crates/spectral-instanton
+# rgpot's potlibc engine (one C file against potlibc)
+git clone https://github.com/OmniPotentRPC/rgpot && cd rgpot
+git checkout 2afb093e
+gcc -O2 -fPIC -shared -DRGPOT_ENGINE_BUILD \
+  -DRGPOT_ENGINE_PROJECT_VERSION='"2afb093e"' \
+  -Iengines -ICppCore -Iinclude -I../potlibc/include \
+  engines/potlibc_engine.c -L"$POTLIBC_PLUGIN_DIR" \
+  -Wl,-rpath,"$POTLIBC_PLUGIN_DIR" -lpotlibc -lpthread -o libpotlibc_engine.so
+export ENGINE=$PWD/libpotlibc_engine.so
+cd ..
+
+# the driver, from a spectral-instanton checkout
+cd spectral-instanton/crates/spectral-instanton
 cargo build --release --bin si-cci-certificate
 REF=../../docs/measurements/cci-coherent-certificate/archive/common/fd4-.08-8-4.5-.16-.03-481.json
-si() { target/release/si-cci-certificate --potlibc "$POTLIBC_PLUGIN_DIR/libpotlibc.so" \
+si() { target/release/si-cci-certificate --engine "$ENGINE" \
          --reference "$REF" --out out "$@"; }
+# for the direct route: --potlibc "$POTLIBC_PLUGIN_DIR/libpotlibc.so"
 RAYON_NUM_THREADS=1 si full
 RAYON_NUM_THREADS=1 si enriched 1:1 6:6 12:12 16:16 24:24 4:8 5:9 5:11 5:13 6:12 6:16
 si inertia 6 12; si inertia 6 16; si panels 6 12
 si wing 6 12 30; si verify 6 12 30; si local 5
 si hybrid 6 12 30 --all; si thermal 6 12 30
+si direct
+si quadrature --panels 60 --low 64 --high 128
 ```
 
 The recorded runs used the European Environment for Scientific Software
@@ -120,7 +148,7 @@ direct` runs it on the same 11,692 points without the slice grouping:
 - one faer sparse LU of the whole complex grid operator per energy, with the
   symbolic analysis reused;
 - a solve against the 2,564 left absorbing points, 256 columns at a time;
-- the result contracted with the 2,564 right absorbing points.
+- a sum over the 2,564 right absorbing points.
 
 | 481 energies, 4 threads | wall | max relative rate error vs archive |
 |---|---:|---:|
@@ -239,12 +267,39 @@ The symbolic analyses of `S` and `D` run once. On a certified energy
 `D − E` is positive definite, so the preconditioner is a Cholesky factor. An
 indefinite `D − E` ends the energy with a refusal.
 
+### Energy quadrature of the reference rates
+
+The archive's rates, and every enclosure on this page, use Simpson's rule on
+the fixed 481-point energy grid. `si-cci-certificate quadrature` measures
+how far that rule is from the continuous energy integral of the same
+full-grid model. It evaluates the full-grid transmission at the nodes of
+gauss-jacobi-quad Clenshaw–Curtis panels and compares two degrees.
+
+| T (K) | CC 64 vs CC 128 (60 panels) | Simpson 481 vs CC 128 |
+|---:|---:|---:|
+| 172 | 1.1e-6 | 2.45e-5 |
+| 180 | 6.5e-7 | 1.41e-5 |
+| 200 | 1.8e-7 | 3.95e-6 |
+| 250 | 1.4e-8 | 3.10e-7 |
+| 300 | 2.1e-9 | 4.85e-8 |
+| 340 | 6.4e-10 | 1.54e-8 |
+
+The Simpson gap stays within 10% as the rule refines from 30 panels at
+degree 64 to 60 panels at degree 128 (7,690 transmissions, 78 s on 4
+threads). The Clenshaw–Curtis rules converge algebraically rather than
+spectrally, so the transmission is not smooth in energy on this grid. At 172
+and 180 K the Simpson energy-quadrature error, `2.45e-5` and `1.41e-5`, is
+larger than the certified `5.05e-6` and `4.46e-6` bounds between the fast
+model and the discrete reference. These are estimates from two rules, not
+enclosures.
+
 ## Limits
 
 These are carried from the archive and still hold:
 
 - The thermal intervals enclose the finite-domain discrete model, not the
-  continuum. CAP, grid, and energy-quadrature error are separate.
+  continuum. CAP and grid error are separate and unmeasured here. The
+  energy-quadrature error is measured above but not enclosed.
 - Only the eight sample energies have a directed-rounding inertia check. The
   17-energy and panel counts are numerical sign counts.
 - The certificate costs more than the full solve at this dimension: 9.8 s
