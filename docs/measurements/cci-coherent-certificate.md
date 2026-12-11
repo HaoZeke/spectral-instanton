@@ -8,9 +8,11 @@ Two private research archives of 11 December 2026 are now modules of
 this crate: `cci-response-enriched-channel-evidence.zip` and
 `cci-global-coherent-certificate.zip`. Their checksums are in
 [`archive/SHA256SUMS`](cci-coherent-certificate/archive/SHA256SUMS). The
-archived Python reports, scripts, and records sit in
+archived reports and their JSON and text records sit in
 [`cci-coherent-certificate/archive/`](cci-coherent-certificate/archive/) as
-provenance. The Rust records are in
+provenance. The archives' Python and C++ scripts are not in the tree: the
+Rust crate replaces every one of them, and the checksums identify the
+originals. The Rust records are in
 [`cci-coherent-certificate/rust/`](cci-coherent-certificate/rust/).
 
 ## What the code does
@@ -67,8 +69,6 @@ set already pinned by this crate: `rgmin` FGMRES, `maryada` intervals, and
 the faer line that `rgsaddle` builds on. `gauss-jacobi-quad` is not used.
 The certified quantity is the archive's Simpson rule on its fixed 481-point
 energy grid, and Gauss–Jacobi nodes would change that discrete reference.
-The archived Python scripts stay as provenance only; nothing in the crate
-calls them.
 
 ## Reproduce
 
@@ -110,6 +110,27 @@ match the archived reference to `1.34e-10` relative and the transmissions to
 | | Rust 1 thread | Rust 4 threads | Python archive |
 |---|---:|---:|---:|
 | 481 full-grid transmissions | 9.65 s | 4.36 s | 34.26 s |
+
+### Whole-grid sparse direct baseline
+
+The usual direct way to evaluate a CAP grid is the flux formula
+`P(E) = 4 Tr[W_L G W_R G*]` with `G = (E − H + iW)⁻¹`. `si-cci-certificate
+direct` runs it on the same 11,692 points without the slice grouping:
+
+- one faer sparse LU of the whole complex grid operator per energy, with the
+  symbolic analysis reused;
+- a solve against the 2,564 left absorbing points, 256 columns at a time;
+- the result contracted with the 2,564 right absorbing points.
+
+| 481 energies, 4 threads | wall | max relative rate error vs archive |
+|---|---:|---:|
+| sparse direct CAP flux | 179.5 s | 1.34e-10 |
+| grouped Caroli trace (`full`) | 4.36 s | 1.34e-10 |
+
+The test `sparse_direct_flux_matches_the_grouped_caroli_trace` checks the two
+evaluations against each other to `1e-9` on a model slab. The grouped trace
+is 41 times faster at equal accuracy, and the response-enriched 6:12 model
+(0.27 s, one thread) is faster again at `5.0e-6` thermal error.
 
 ### Response-enriched ladder (single thread)
 
@@ -231,8 +252,8 @@ These are carried from the archive and still hold:
   certificate. It produces a tight observable-directed interval with 1 to 3
   residual columns, independent of the 112 ports. It is no shortcut to the
   answer at 11,692 points.
-- No external code was run on this problem. The archive names WISE
-  (Jozwiak, Rahman and Tscherbul, 2026) and Prins–Tscherbul basis truncation
-  as the nearest comparison classes. Neither treats a reactive thermal trace,
-  and neither has a same-problem timing here. The speed claims on this page
-  compare against the archived Python only.
+- The same-problem baselines are the archived Python and the whole-grid
+  sparse direct flux above. The archive names WISE (Jozwiak, Rahman and
+  Tscherbul, 2026) and Prins–Tscherbul basis truncation as the nearest
+  published methods. Neither treats a reactive thermal trace, and neither
+  has a same-problem timing here.
