@@ -32,9 +32,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use spectral_instanton::cci_channels::{
-    cci_potlibc::{Potlibc, RgpotPotlib},
-    full_slab, local_closed_check, FullSparse, wing_direct, ChannelBasis, Hybrid, SlabDomain,
-    SlabParams, WeightedModel, H_MASS,
+    cci_potlibc::{CollinearCci, Potlibc, RgpotPotlib},
+    diatom_levels, full_slab, local_closed_check, FullSparse, LocalClosed, wing_direct,
+    ChannelBasis, Hybrid, SlabDomain, SlabParams, WeightedModel, H_MASS,
 };
 use spectral_instanton::coherent_certificate::{
     clenshaw_curtis_rule, panel_cover, rule_rates, thermal_enclosure, verified_inertia,
@@ -91,6 +91,16 @@ enum Cmd {
     },
     /// Reduced transmissions and rates for `m:k` pairs.
     Enriched { pairs: Vec<String> },
+    /// Enriched models with the seed rank chosen from the top energy.
+    Threshold,
+    /// Reactant H₂ levels from the surface with the third atom at each
+    /// distance in `far` (bohr), against the archived levels.
+    Levels {
+        #[arg(long, value_delimiter = ',', default_value = "20,40,80")]
+        far: Vec<f64>,
+    },
+    /// Local exact high-channel closure comparison for each `k`.
+    Closed { ks: Vec<usize> },
     /// Weighted inertia at 17 energies with bisected gamma.
     Inertia { m: usize, k: usize },
     /// Dyadic energy panels over the whole interval.
@@ -114,6 +124,13 @@ enum Cmd {
     },
     /// Thermal rate intervals from a `hybrid --all` record.
     Thermal { m: usize, k: usize, cut: usize },
+    /// Collinear saddle, crossover temperature and the stationary instanton
+    /// orbit at `ratio · β_c`, from potlibc's analytic forces and Hessian
+    /// products (needs `--potlibc`).
+    Saddle {
+        #[arg(long, default_value_t = 2.0)]
+        ratio: f64,
+    },
     /// Certified rates on a composite Clenshaw-Curtis rule: the hybrid
     /// certificate at every node, carried through the positive weights.
     ThermalRule {
@@ -166,6 +183,63 @@ fn rates(r: &Reference, p: &[f64]) -> Result<Vec<f64>, Box<dyn std::error::Error
     Ok(w.iter()
         .map(|row| row.iter().zip(p).map(|(a, b)| a * b).sum())
         .collect())
+}
+
+/// Rates and error measures of transmissions `p` against the archive,
+/// merged into `row`.
+fn error_row(
+    r: &Reference,
+    p: &[f64],
+    mut row: serde_json::Value,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let rt = rates(r, p)?;
+    let w = thermal(r).weights(&TEMPERATURES)?;
+    let werr = w
+        .iter()
+        .map(|wr| {
+            let num: f64 = wr
+                .iter()
+                .zip(p.iter().zip(&r.p))
+                .map(|(a, (x, y))| a * (x - y).abs())
+                .sum();
+            let den: f64 = wr.iter().zip(&r.p).map(|(a, y)| a * y).sum();
+            num / den
+        })
+        .fold(0.0, f64::max);
+    let err = rt
+        .iter()
+        .zip(&r.rates)
+        .map(|(a, b)| (a / b - 1.0).abs())
+        .fold(0.0, f64::max);
+    let obj = row.as_object_mut().ok_or("row is an object")?;
+    obj.insert("rates".into(), json!(rt));
+    obj.insert("max_relative".into(), json!(err));
+    obj.insert("max_weighted_spectrum_error".into(), json!(werr));
+    obj.insert("threads".into(), json!(rayon::current_num_threads()));
+    Ok(row)
+}
+
+fn enriched_row(
+    domain: &SlabDomain,
+    r: &Reference,
+    m: usize,
+    k: usize,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let s = Instant::now();
+    let basis = ChannelBasis::build(domain, m, k, r.energies[0])?;
+    let red = basis.reduced(domain);
+    let setup = s.elapsed().as_secs_f64();
+    let s = Instant::now();
+    let p: Vec<f64> = r.energies.par_iter().map(|&e| red.eval(e)).collect();
+    let sec = s.elapsed().as_secs_f64();
+    let row = error_row(
+        r,
+        &p,
+        json!({"m": m, "k": k, "lead": red.lead_dim(), "center": red.center_dim(),
+        "setup": setup, "seconds": sec, "total": setup + sec}),
+    )?;
+    eprintln!("{row}");
+    Ok(row)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -349,41 +423,96 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut rows = Vec::new();
             for pair in pairs {
                 let (m, k) = pair.split_once(':').ok_or("pairs are m:k")?;
-                let (m, k): (usize, usize) = (m.parse()?, k.parse()?);
+                rows.push(enriched_row(&domain, &reference, m.parse()?, k.parse()?)?);
+            }
+            write(&cli.out, "enriched.json", &json!(rows))?;
+        }
+        Cmd::Levels { far } => {
+            let mut skew: Box<
+                dyn FnMut(&[f64], &[f64]) -> Result<Vec<f64>, spectral_instanton::SiError>,
+            > = if let Some(lib) = &cli.engine {
+                let mut pes = RgpotPotlib::open(lib, "cci")?;
+                Box::new(move |x, y| pes.skewed(x, y))
+            } else {
+                let lib = cli.potlibc.as_ref().ok_or("--potlibc or --engine")?;
+                let mut pes = Potlibc::open(lib, "cci")?;
+                Box::new(move |x, y| pes.skewed(x, y))
+            };
+            let (s2, s6) = (2f64.sqrt(), 6f64.sqrt());
+            let mut rows = Vec::new();
+            for r2 in far {
                 let s = Instant::now();
-                let basis = ChannelBasis::build(&domain, m, k, es[0])?;
-                let red = basis.reduced(&domain);
-                let setup = s.elapsed().as_secs_f64();
-                let s = Instant::now();
-                let p: Vec<f64> = es.par_iter().map(|&e| red.eval(e)).collect();
+                let lv = diatom_levels(
+                    |r1: &[f64], r2: &[f64]| {
+                        let x: Vec<f64> = r1.iter().zip(r2).map(|(a, b)| (a - b) / s6).collect();
+                        let y: Vec<f64> = r1.iter().zip(r2).map(|(a, b)| (a + b) / s2).collect();
+                        skew(&x, &y)
+                    },
+                    H_MASS,
+                    0.004,
+                    10.0,
+                    r2,
+                    reference.levels.len(),
+                )?;
                 let sec = s.elapsed().as_secs_f64();
-                let r = rates(&reference, &p)?;
-                let w = thermal(&reference).weights(&TEMPERATURES)?;
-                let werr = w
+                let diff = lv
                     .iter()
-                    .map(|row| {
-                        let num: f64 = row
-                            .iter()
-                            .zip(p.iter().zip(&reference.p))
-                            .map(|(a, (x, y))| a * (x - y).abs())
-                            .sum();
-                        let den: f64 = row.iter().zip(&reference.p).map(|(a, y)| a * y).sum();
-                        num / den
-                    })
+                    .zip(&reference.levels)
+                    .map(|(a, b)| (a - b).abs())
                     .fold(0.0, f64::max);
-                let err = r
-                    .iter()
-                    .zip(ref_rates)
-                    .map(|(a, b)| (a / b - 1.0).abs())
-                    .fold(0.0, f64::max);
-                let row = json!({"m": m, "k": k, "lead": red.lead_dim(), "center": red.center_dim(),
-                    "setup": setup, "seconds": sec, "total": setup + sec, "rates": r,
-                    "max_relative": err, "max_weighted_spectrum_error": werr,
-                    "threads": rayon::current_num_threads()});
+                let row =
+                    json!({"far": r2, "levels": lv, "max_abs_vs_archive": diff, "seconds": sec});
                 eprintln!("{row}");
                 rows.push(row);
             }
-            write(&cli.out, "enriched.json", &json!(rows))?;
+            write(
+                &cli.out,
+                "levels.json",
+                &json!({"archive": reference.levels, "rows": rows}),
+            )?;
+        }
+        Cmd::Threshold => {
+            // Seed rank: the most transverse modes below the top energy on any
+            // slice, with the longitudinal diagonal shift 2.5 t (the full x
+            // kinetic is positive semidefinite, its diagonal is not a bound).
+            let emax = es[es.len() - 1];
+            let mut m = 1;
+            for i in 0..=domain.nx() as isize {
+                let a = domain.transverse(i, 2.5);
+                let ev = a
+                    .self_adjoint_eigenvalues(faer::Side::Lower)
+                    .map_err(|e| format!("{e:?}"))?;
+                m = m.max(ev.iter().filter(|&&v| v < emax).count());
+            }
+            let mut rows = Vec::new();
+            for k in [m + 2, m + 4, m + 6, m + 8] {
+                rows.push(enriched_row(&domain, &reference, m, k)?);
+            }
+            write(
+                &cli.out,
+                "threshold.json",
+                &json!({"seed": m, "emax": emax, "rows": rows}),
+            )?;
+        }
+        Cmd::Closed { ks } => {
+            let mut rows = Vec::new();
+            for k in ks {
+                let s = Instant::now();
+                let model = LocalClosed::new(&domain, k)?;
+                let setup = s.elapsed().as_secs_f64();
+                let s = Instant::now();
+                let p: Vec<f64> = es.par_iter().map(|&e| model.eval(e)).collect();
+                let sec = s.elapsed().as_secs_f64();
+                let row = error_row(
+                    &reference,
+                    &p,
+                    json!({"k": k, "lead": model.lead, "center": model.center,
+                    "setup": setup, "seconds": sec, "total": setup + sec}),
+                )?;
+                eprintln!("{row}");
+                rows.push(row);
+            }
+            write(&cli.out, "local-closed.json", &json!(rows))?;
         }
         Cmd::Inertia { m, k } => {
             let basis = ChannelBasis::build(&domain, m, k, es[0])?;
@@ -558,6 +687,92 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &format!("hybrid-{k}-{cut}{}.json", if all { "-all" } else { "" }),
                 &json!({"p": hy.p, "q": hy.q, "ports": hy.bp.len(), "wall_seconds": wall,
                     "threads": rayon::current_num_threads(), "enclosed": enclosed, "n": out.len(), "rows": out}),
+            )?;
+        }
+        Cmd::Saddle { ratio } => {
+            use spectral_instanton::{
+                action_tolerance, cosine_path, find_instanton, imaginary_mode, kinetic_integrals,
+                CallCounter, ExternalMotion, Pes,
+            };
+            let lib = cli
+                .potlibc
+                .as_ref()
+                .ok_or("saddle needs --potlibc for Hessian products")?;
+            let mut pot = Potlibc::open(lib, "cci")?;
+            let s = Instant::now();
+            let mut q = [0.0, 2.485];
+            let mut newton = 0;
+            let mut last_step = f64::INFINITY;
+            let (e_ts, h_ts) = loop {
+                let jet = pot.skewed_jet(&q, 2)?;
+                let g = jet.gradient.ok_or("gradient")?;
+                let h = jet.hessian.ok_or("hessian")?;
+                let det = h[0] * h[3] - h[1] * h[2];
+                let dq = [
+                    -(h[3] * g[0] - h[1] * g[1]) / det,
+                    -(-h[2] * g[0] + h[0] * g[1]) / det,
+                ];
+                // Newton steps shrink quadratically until roundoff in the
+                // analytic gradient; stop at the first step that does not.
+                let step = dq[0].hypot(dq[1]);
+                if step >= last_step || step == 0.0 || newton == 50 {
+                    break (jet.energy[0], h);
+                }
+                q[0] += dq[0];
+                q[1] += dq[1];
+                last_step = step;
+                newton += 1;
+            };
+            let masses = [H_MASS, H_MASS];
+            let lam = 0.5 * (h_ts[0] + h_ts[3])
+                - (0.25 * (h_ts[0] - h_ts[3]).powi(2) + h_ts[1] * h_ts[2]).sqrt();
+            let omega_unweighted = (-lam).sqrt();
+            let omega = omega_unweighted / H_MASS.sqrt();
+            let beta_c = 2.0 * std::f64::consts::PI / omega;
+            let kb = 3.166811563e-6;
+            let t_c = 1.0 / (kb * beta_c);
+            let saddle_seconds = s.elapsed().as_secs_f64();
+            let (mode, _) = imaginary_mode(&h_ts, &masses)?;
+            let hm: Vec<f64> = (0..2)
+                .map(|r| h_ts[2 * r] * mode[0] + h_ts[2 * r + 1] * mode[1])
+                .collect();
+            let rayleigh = mode[0] * hm[0] + mode[1] * hm[1];
+            // The period from the same Rayleigh quotient `find_instanton`
+            // uses for its crossover, so `ratio = 2` is one exact halving.
+            let mass_dot: f64 = mode.iter().zip(&masses).map(|(v, m)| v * m * v).sum();
+            let beta_c_rayleigh = 2.0 * std::f64::consts::PI * (mass_dot / -rayleigh).sqrt();
+            let beta = ratio * beta_c_rayleigh;
+            let mut pes = CollinearCci { pot };
+            let mut counter = CallCounter::default();
+            let s = Instant::now();
+            let inst = find_instanton(
+                &q,
+                e_ts,
+                rayleigh,
+                &mode,
+                &masses,
+                ExternalMotion::None,
+                beta,
+                &mut pes,
+                &mut counter,
+                action_tolerance(),
+            )?;
+            let orbit_seconds = s.elapsed().as_secs_f64();
+            let nq = inst.k_count * 8;
+            let tau: Vec<f64> = (0..nq).map(|i| i as f64 * beta / nq as f64).collect();
+            let path = cosine_path(&inst.coeff, inst.k_count, 2, beta, &tau);
+            let v = pes.evaluate(&path, nq, 2, 0).energy;
+            let pot_sum: f64 = v.iter().map(|e| e - e_ts).sum();
+            let (kinetic, _) = kinetic_integrals(&inst.coeff, inst.k_count, 2, beta, &masses);
+            let action_rel = pot_sum * beta / nq as f64 + kinetic;
+            write(
+                &cli.out,
+                "saddle.json",
+                &json!({"saddle": q, "energy": e_ts, "newton": newton, "hessian": h_ts,
+                    "omega_unweighted": omega_unweighted, "crossover_kelvin": t_c, "beta_c": beta_c, "beta_c_rayleigh": beta_c_rayleigh,
+                    "ratio": ratio, "beta": beta, "k_count": inst.k_count, "index": inst.index,
+                    "action_relative_to_saddle": action_rel, "action": action_rel + beta * e_ts,
+                    "saddle_seconds": saddle_seconds, "orbit_seconds": orbit_seconds}),
             )?;
         }
         Cmd::ThermalRule {
