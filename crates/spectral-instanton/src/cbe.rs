@@ -2958,7 +2958,15 @@ mod tests {
         let kb_ratio = 3.1668152e-06 / KB_DEFAULT;
         let cases = [(300.0, 2.2734060879806015), (150.0, 11.450226201786528)];
         let (mut pes, saddle, energy) = physical_cbe();
-        for (two_grid, interp) in [(false, false), (true, false), (false, true), (true, true)] {
+        let factors: Vec<f64> = std::env::var("SI_PROFILE_RUNG_FACTORS")
+            .ok()
+            .map(|v| v.split(',').map(|f| f.parse().expect("factor")).collect())
+            .unwrap_or_else(|| vec![1.0]);
+        for (rung, two_grid, interp) in factors
+            .iter()
+            .flat_map(|&f| [(f, false, false), (f, true, true)])
+        {
+            crate::orbit::set_intermediate_rung_factor(rung);
             set_uniform_two_grid(two_grid);
             set_hill_interpolation(interp);
             for (t, reference) in cases {
@@ -2967,7 +2975,7 @@ mod tests {
                 let wall = start.elapsed().as_secs_f64();
                 match got {
                     Ok(r) => eprintln!(
-                        "PROFILE two_grid={two_grid} interp={interp} T={t} k={} nq={} ln_kappa={:.12} gap={:+.3e} bar={:.2e} forces={} hvps={} orbit_forces={} orbit_hvps={} saddle_hvps={} hill_hvps={} newton_steps={} equiv={} wall={wall:.3}",
+                        "PROFILE rung={rung} two_grid={two_grid} interp={interp} T={t} k={} nq={} ln_kappa={:.12} gap={:+.3e} bar={:.2e} forces={} hvps={} orbit_forces={} orbit_hvps={} saddle_hvps={} hill_hvps={} newton_steps={} equiv={} wall={wall:.3}",
                         r.k_count,
                         r.nodes,
                         r.log_kappa,
@@ -2982,10 +2990,11 @@ mod tests {
                         r.newton.len(),
                         r.forces + 2 * r.hvps
                     ),
-                    Err(e) => eprintln!("PROFILE two_grid={two_grid} interp={interp} T={t} error {e}"),
+                    Err(e) => eprintln!("PROFILE rung={rung} two_grid={two_grid} interp={interp} T={t} error {e}"),
                 }
             }
         }
+        crate::orbit::set_intermediate_rung_factor(1.0);
         set_uniform_two_grid(false);
         set_hill_interpolation(false);
     }

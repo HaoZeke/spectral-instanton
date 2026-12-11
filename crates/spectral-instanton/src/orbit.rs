@@ -1211,6 +1211,9 @@ fn find_instanton_any_index<P: Pes>(
     )?;
     if seed_beta < beta {
         let mid = HALVING * (seed_beta + beta);
+        // The rung at `mid` only seeds the predictor of the last rung; the
+        // last rung converges the orbit at `beta` to `tol` on its own.
+        let rung_tol = tol * intermediate_rung_factor();
         let ContinuedCosines {
             coeff,
             k_count: k,
@@ -1230,7 +1233,7 @@ fn find_instanton_any_index<P: Pes>(
                 pes,
                 counter,
                 e_ts,
-                tol,
+                tol: rung_tol,
                 require_index,
             },
         )?;
@@ -1667,6 +1670,24 @@ fn truncate_to_tail(inst: Instanton, masses: &[f64], beta: f64, eta: f64) -> Ins
         tangent,
         ..inst
     }
+}
+
+static RUNG_FACTOR_BITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0x3FF0000000000000);
+
+/// Multiple of the action tolerance to which the intermediate rung of a
+/// saddle-seeded continuation is converged. Default 1: every rung to the
+/// final tolerance.
+pub fn set_intermediate_rung_factor(factor: f64) {
+    assert!(
+        factor >= 1.0 && factor.is_finite(),
+        "rung factor {factor} below 1"
+    );
+    RUNG_FACTOR_BITS.store(factor.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn intermediate_rung_factor() -> f64 {
+    f64::from_bits(RUNG_FACTOR_BITS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 static STALL_RATIO_BITS: std::sync::atomic::AtomicU64 =
