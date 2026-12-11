@@ -134,13 +134,42 @@ pub fn bracket_amplitude<P: Pes>(
     counter: &mut CallCounter,
     tol: f64,
 ) -> Result<f64, SiError> {
+    bracket_amplitude_with(
+        amplitude_root(),
+        take_amplitude_bracket(),
+        x_ts,
+        mode,
+        masses,
+        beta,
+        rayleigh,
+        pes,
+        counter,
+        tol,
+    )
+}
+
+/// [`bracket_amplitude`] with the root finder and the measured bracket given
+/// by the caller instead of read from the process-wide settings.
+#[allow(clippy::too_many_arguments)]
+fn bracket_amplitude_with<P: Pes>(
+    root: AmplitudeRoot,
+    bracket: Option<(f64, f64, f64, f64)>,
+    x_ts: &[f64],
+    mode: &[f64],
+    masses: &[f64],
+    beta: f64,
+    rayleigh: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+) -> Result<f64, SiError> {
     let curv = unstable_curvature(mode, masses, beta, rayleigh);
     if curv >= 0.0 {
         return Err(SiError::value(
             "beta is not below the crossover; the saddle is the only orbit",
         ));
     }
-    let (mut lo, mut f_lo, mut hi, mut f_hi) = match take_amplitude_bracket() {
+    let (mut lo, mut f_lo, mut hi, mut f_hi) = match bracket {
         Some((lo, f_lo, hi, f_hi)) if lo > 0.0 && hi > lo && f_lo < 0.0 && f_hi > 0.0 => {
             eprintln!("amplitude bracket given: [{lo:.4e}, {hi:.4e}] slopes [{f_lo:.3e}, {f_hi:.3e}]");
             (lo, f_lo, hi, f_hi)
@@ -188,8 +217,7 @@ pub fn bracket_amplitude<P: Pes>(
     // The amplitude only seeds the two-cosine Newton, which converges from
     // percent-level errors, so the secant mode also stops at a two per cent
     // bracket; bisection keeps the width-times-slope test of the reference.
-    let seed_width_ok =
-        |lo: f64, hi: f64| amplitude_root() == AmplitudeRoot::Secant && hi - lo <= 0.02 * hi;
+    let seed_width_ok = |lo: f64, hi: f64| root == AmplitudeRoot::Secant && hi - lo <= 0.02 * hi;
     while (hi - lo) * (-f_lo).max(f_hi) > tol
         && hi - lo > linalg::EPS * hi
         && !seed_width_ok(lo, hi)
@@ -198,7 +226,7 @@ pub fn bracket_amplitude<P: Pes>(
         if guard > 200 {
             break;
         }
-        let mid = match amplitude_root() {
+        let mid = match root {
             AmplitudeRoot::Bisection => 0.5 * (lo + hi),
             AmplitudeRoot::Secant => {
                 let same_side = match recent {
@@ -238,7 +266,7 @@ pub fn bracket_amplitude<P: Pes>(
     eprintln!(
         "amplitude {:.4e} after {guard} {:?} steps",
         0.5 * (lo + hi),
-        amplitude_root()
+        root
     );
     Ok(0.5 * (lo + hi))
 }
@@ -2211,18 +2239,10 @@ mod secant_amplitude_tests {
         }
     }
 
-    struct RestoreRoot;
-
-    impl Drop for RestoreRoot {
-        fn drop(&mut self) {
-            super::set_amplitude_root(super::AmplitudeRoot::Bisection);
-            super::set_amplitude_bracket(None);
-        }
-    }
-
     #[test]
     fn secant_root_of_the_cubic_is_the_illinois_midpoint() {
-        let _restore = RestoreRoot;
+        // The root finder and bracket are passed in, not set process-wide:
+        // a parallel test solving an orbit must not see them.
         let beta = 1.0;
         let masses = [0.0];
         let mode = [1.0];
@@ -2232,11 +2252,11 @@ mod secant_amplitude_tests {
         let lo0 = 1.0;
         let hi0 = 3.0;
         let slope = |amp: f64| (amp - ROOT).powi(3);
-        super::set_amplitude_root(super::AmplitudeRoot::Secant);
-        super::set_amplitude_bracket(Some((lo0, slope(lo0), hi0, slope(hi0))));
         let mut pes = Cubic;
         let mut counter = CallCounter::default();
-        let got = super::bracket_amplitude(
+        let got = super::bracket_amplitude_with(
+            super::AmplitudeRoot::Secant,
+            Some((lo0, slope(lo0), hi0, slope(hi0))),
             &x_ts,
             &mode,
             &masses,
