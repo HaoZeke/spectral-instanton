@@ -42,7 +42,7 @@ pub struct ColdCheckpoint<'a> {
     /// Bytes that name the surface. A different digest is [`CheckpointRefusal::Model`].
     pub model_digest: &'a [u8],
     /// Options stored with the stations. A different value is [`CheckpointRefusal::System`].
-    pub options: ColdOptions,
+    pub options: ColdOptions<'a>,
 }
 
 /// Replace `checkpoint.path` with a sealed record of `rates`.
@@ -73,7 +73,7 @@ pub fn write_cold_ladder_checkpoint(
     let payload = encode_unchecked(
         checkpoint.model_digest,
         system,
-        checkpoint.options,
+        &checkpoint.options,
         route,
         betas,
         rates,
@@ -105,7 +105,7 @@ pub fn read_cold_ladder_checkpoint(
         &bytes,
         checkpoint.model_digest,
         system,
-        checkpoint.options,
+        &checkpoint.options,
         route,
         betas,
     )
@@ -529,7 +529,7 @@ fn write_identity(
     out: &mut Put,
     digest: &[u8],
     system: &ColdSystem<'_>,
-    options: ColdOptions,
+    options: &ColdOptions<'_>,
     route: ColdLadderRoute,
     betas: &[f64],
 ) -> Result<(), SiError> {
@@ -947,7 +947,7 @@ fn read_rate(inp: &mut Get<'_>) -> Result<ColdRate, SiError> {
 fn encode_unchecked(
     digest: &[u8],
     system: &ColdSystem<'_>,
-    options: ColdOptions,
+    options: &ColdOptions<'_>,
     route: ColdLadderRoute,
     betas: &[f64],
     rates: &[ColdRate],
@@ -966,7 +966,7 @@ fn decode(
     bytes: &[u8],
     digest: &[u8],
     system: &ColdSystem<'_>,
-    options: ColdOptions,
+    options: &ColdOptions<'_>,
     route: ColdLadderRoute,
     betas: &[f64],
 ) -> Result<Vec<ColdRate>, SiError> {
@@ -1010,13 +1010,14 @@ fn decode(
         estimate: EstimatorOptions { fairgrieve_jepson },
         principal_axes,
         curvature,
+        trace: None,
     };
     if !same_bits(&stored_masses, system.masses)
         || !same_bits(&stored_x, system.x_ts)
         || stored_e.to_bits() != system.e_ts.to_bits()
         || stored_molecule != system.molecule
         || stored_periodic != system.periodic
-        || stored_options != options
+        || !stored_options.same_controls(options)
     {
         return Err(SiError::checkpoint(CheckpointRefusal::System));
     }
@@ -1242,7 +1243,7 @@ mod tests {
         }
     }
 
-    fn varied_options() -> ColdOptions {
+    fn varied_options<'a>() -> ColdOptions<'a> {
         ColdOptions {
             minimum_cosines: 12,
             grid_map: ColdGridMap::NearestPole,
@@ -1258,6 +1259,7 @@ mod tests {
             },
             principal_axes: true,
             curvature: ColdCurvature::Carried,
+            trace: None,
         }
     }
 
@@ -1386,11 +1388,11 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions::default();
+        let mut options = ColdOptions::default();
         let payload = encode_unchecked(
             b"model",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &[1.0],
             &[],
@@ -1405,7 +1407,7 @@ mod tests {
             &ColdCheckpoint {
                 path: &path,
                 model_digest: b"model",
-                options,
+                options: options.reborrow(false),
             },
         ) {
             Err(SiError::Runtime(text)) if text == "cold checkpoint version 9 is not 2" => {}
@@ -1428,7 +1430,7 @@ mod tests {
             molecule: true,
             periodic: true,
         };
-        let options = varied_options();
+        let mut options = varied_options();
         let betas = [1.5, 2.5];
         match read_cold_ladder_checkpoint(
             &system,
@@ -1437,7 +1439,7 @@ mod tests {
             &ColdCheckpoint {
                 path: &path,
                 model_digest: b"model-b",
-                options,
+                options: options.reborrow(false),
             },
         ) {
             Err(SiError::Checkpoint(CheckpointRefusal::Model)) => {}
@@ -1458,13 +1460,13 @@ mod tests {
             &ColdCheckpoint {
                 path: &path,
                 model_digest: b"model-a",
-                options,
+                options: options.reborrow(false),
             },
         ) {
             Err(SiError::Checkpoint(CheckpointRefusal::System)) => {}
             other => return Err(SiError::runtime(format!("sign bit returned {other:?}"))),
         }
-        let mut loose = options;
+        let mut loose = options.reborrow(false);
         loose.certify.strict = false;
         match read_cold_ladder_checkpoint(
             &system,
@@ -1479,7 +1481,7 @@ mod tests {
             Err(SiError::Checkpoint(CheckpointRefusal::System)) => {}
             other => return Err(SiError::runtime(format!("options returned {other:?}"))),
         }
-        let mut without_flow = options;
+        let mut without_flow = options.reborrow(false);
         without_flow.certify.jacobi_flow = false;
         match read_cold_ladder_checkpoint(
             &system,
@@ -1501,7 +1503,7 @@ mod tests {
             &ColdCheckpoint {
                 path: &path,
                 model_digest: b"model-a",
-                options,
+                options: options.reborrow(false),
             },
         ) {
             Err(SiError::Value(text)) if text == "cold checkpoint route does not match" => {}
@@ -1515,7 +1517,7 @@ mod tests {
             &ColdCheckpoint {
                 path: &path,
                 model_digest: b"model-a",
-                options,
+                options: options.reborrow(false),
             },
         ) {
             Err(SiError::Value(text)) if text == "cold checkpoint temperatures do not match" => {}
@@ -1561,7 +1563,7 @@ mod tests {
         let payload = encode_unchecked(
             b"model-a",
             &system,
-            varied_options(),
+            &varied_options(),
             ColdLadderRoute::BetaTangent,
             &[1.5, 2.5],
             &[rate],
@@ -1610,7 +1612,7 @@ mod tests {
             &mut out,
             b"model",
             &system,
-            ColdOptions::default(),
+            &ColdOptions::default(),
             ColdLadderRoute::Independent,
             &[f64::NAN],
         )?;
@@ -1699,7 +1701,7 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions::default();
+        let mut options = ColdOptions::default();
         match write_cold_ladder_checkpoint(
             &system,
             &[1.0],
@@ -1708,7 +1710,7 @@ mod tests {
             &ColdCheckpoint {
                 path: &path,
                 model_digest: b"model",
-                options,
+                options: options.reborrow(false),
             },
         ) {
             Err(SiError::Runtime(text)) if text == DTN_RECORD_NOT_SEALED => {}
@@ -1723,7 +1725,7 @@ mod tests {
             &mut out,
             b"model",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &[1.0],
         )?;
@@ -1738,7 +1740,7 @@ mod tests {
             &ColdCheckpoint {
                 path: &path,
                 model_digest: b"model",
-                options,
+                options: options.reborrow(false),
             },
         ) {
             Err(SiError::Runtime(text)) if text == "cold checkpoint row tag is unknown" => {}
@@ -1759,12 +1761,12 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions::default();
+        let mut options = ColdOptions::default();
         let rate = sample_rate(Vec::new());
         let payload = encode_unchecked(
             b"model",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &[1.0],
             &[rate],
@@ -1783,7 +1785,7 @@ mod tests {
             &ColdCheckpoint {
                 path: &path,
                 model_digest: b"model",
-                options,
+                options: options.reborrow(false),
             },
         ) {
             Err(SiError::Checkpoint(CheckpointRefusal::Corrupt)) => {}
@@ -1801,7 +1803,7 @@ mod tests {
             &ColdCheckpoint {
                 path: &path,
                 model_digest: b"model",
-                options,
+                options: options.reborrow(false),
             },
         ) {
             Err(SiError::Checkpoint(CheckpointRefusal::Corrupt)) => {}
@@ -1822,11 +1824,11 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions::default();
+        let mut options = ColdOptions::default();
         let mut payload = encode_unchecked(
             b"model",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &[1.0],
             &[sample_rate(Vec::new())],
@@ -1851,7 +1853,7 @@ mod tests {
             &ColdCheckpoint {
                 path: &path,
                 model_digest: b"model",
-                options,
+                options: options.reborrow(false),
             },
         ) {
             Err(SiError::Checkpoint(CheckpointRefusal::Corrupt)) => {}
@@ -1860,7 +1862,7 @@ mod tests {
         let mut rows = encode_unchecked(
             b"model",
             &system,
-            options,
+            &options,
             ColdLadderRoute::Independent,
             &[1.0],
             &[],
@@ -1876,7 +1878,7 @@ mod tests {
             &ColdCheckpoint {
                 path: &path,
                 model_digest: b"model",
-                options,
+                options: options.reborrow(false),
             },
         ) {
             Err(SiError::Checkpoint(CheckpointRefusal::Corrupt)) => {}
@@ -1901,7 +1903,7 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let options = ColdOptions::default();
+        let mut options = ColdOptions::default();
         let rate = sample_rate(Vec::new());
         match write_cold_ladder_checkpoint(
             &system,
@@ -1911,7 +1913,7 @@ mod tests {
             &ColdCheckpoint {
                 path: Path::new("unused"),
                 model_digest: b"model",
-                options,
+                options: options.reborrow(false),
             },
         ) {
             Err(SiError::Value(text))
@@ -1926,7 +1928,7 @@ mod tests {
             &ColdCheckpoint {
                 path: Path::new(""),
                 model_digest: b"model",
-                options,
+                options: options.reborrow(false),
             },
         ) {
             Err(SiError::Value(text)) if text == "the checkpoint path is empty" => {}
@@ -1941,7 +1943,7 @@ mod tests {
             &ColdCheckpoint {
                 path: &dir,
                 model_digest: b"model",
-                options,
+                options: options.reborrow(false),
             },
         ) {
             Err(SiError::Value(text)) if text == "the checkpoint path is a directory" => {}

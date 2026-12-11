@@ -4,6 +4,18 @@ The notes are built from `newsfragments/` with towncrier.
 
 <!-- towncrier release notes start -->
 
+## spectral-instanton 0.9.0 (2026-12-11)
+
+### Features
+
+- Cold solver options can carry a borrowed trace sink for Newton residual, GMRES sweep, and trust-region events. That sink is mutable and carries no `Send` bound, so `ColdOptions` has a lifetime and is no longer `Clone`, `Copy`, `PartialEq`, `Eq`, `Send`, or `Sync`. The trace sink also drops `UnwindSafe` and `RefUnwindSafe` on the affected types. Its `Debug` implementation reports whether a sink is attached.
+- The saddle-seeded continuation converges its intermediate rungs to ten times the action tolerance (`set_intermediate_rung_factor`), and the uniform and Chebyshev-seed routes accept a cosine count by the two-grid estimate by default. On H + CH4 at 150 K the rate takes 42,563 gradient equivalents instead of 61,271, and ln kappa moves by 3e-9; from 100 K to 200 K every shift stays within the solver's ln kappa bar. The two-grid curvature bound is now per thread.
+
+### Fixes
+
+- The secant amplitude unit test no longer sets the process-wide amplitude root finder and bracket, which an orbit solve running in parallel could pick up.
+
+
 ## spectral-instanton 0.8.0 (2026-12-11)
 
 ### Features

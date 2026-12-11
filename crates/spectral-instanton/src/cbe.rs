@@ -908,6 +908,9 @@ pub fn spectral_kappa_seeded<P: Pes>(
     let beta = 1.0 / (KB_DEFAULT * temperature);
     let tol = tolerance.unwrap_or_else(action_tolerance);
     pes.set_phase(Phase::Orbit);
+    // The same cosine acceptance as the uniform route, so both routes give
+    // the same orbit from the same saddle.
+    let _two_grid = TwoGridScope::new(&spectrum);
     let orbit_seed = match seed {
         Some((coeff, k, t_from)) => orbit::OrbitSeed::OrbitAt {
             coeff,
@@ -1169,8 +1172,8 @@ pub fn uniform_ln_kappa_with_orbit<P: Pes>(
 
 /// Solve at a requested cosine floor, optionally starting from a measured even orbit.
 /// Process-wide switch for the two-grid cosine acceptance of the uniform
-/// route. Off by default.
-static TWO_GRID_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// route. On by default.
+static TWO_GRID_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Let [`uniform_ln_kappa_refined`] accept a cosine count by the second-order
 /// estimate of `orbit::set_two_grid_curvature` instead of solving again at
@@ -1342,6 +1345,7 @@ pub fn uniform_ln_kappa_refined<P: Pes>(
     // four samples per cosine the orbit's kinetic tail still carries.
     let orbit_forces = counter.gradient;
     let orbit_hvps = counter.hessian;
+    let hill_start = std::time::Instant::now();
     let nq = hill_grid(&inst.coeff, inst.k_count, d, masses, beta, tol)?;
     let bordered = |w: &[f64]| {
         hill::hill_log_ratio_bordered(
@@ -1430,6 +1434,14 @@ pub fn uniform_ln_kappa_refined<P: Pes>(
             bordered(&w)?
         }
     };
+    if std::env::var("SI_PROFILE_HILL").is_ok() {
+        eprintln!(
+            "HILL nq={nq} modes={} matrix={} elapsed={:.3}s",
+            ratio.modes,
+            d * (2 * ratio.modes + 1),
+            hill_start.elapsed().as_secs_f64()
+        );
+    }
     let det_products = measured_nodes as u64 * d as u64;
     // The fluctuation operator supplying the prefactor must retain exactly one
     // negative eigenvalue after bordering out the physical zero modes.
@@ -2942,5 +2954,132 @@ mod tests {
         assert_eq!(mono.unstable, 4);
         assert_eq!(sturm.total, 4);
         assert_eq!(sturm.maslov, 4);
+    }
+    /// Call profile of the uniform route on H + CH4 under each cost switch.
+    /// Run with `--ignored --nocapture`; it asserts nothing.
+    #[test]
+    #[ignore = "profile: prints call counts per switch"]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn profile_uniform_route_switches() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        // 16384-bead jet-Hessian references at the i-PI beta, and the
+        // temperature that gives the crate that beta.
+        let kb_ratio = 3.1668152e-06 / KB_DEFAULT;
+        let cases: Vec<(f64, f64)> = std::env::var("SI_PROFILE_TEMPS")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .map(|t| {
+                        let t: f64 = t.parse().expect("temperature");
+                        let reference = if t == 300.0 {
+                            2.2734060879806015
+                        } else if t == 150.0 {
+                            11.450226201786528
+                        } else {
+                            f64::NAN
+                        };
+                        (t, reference)
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![(300.0, 2.2734060879806015), (150.0, 11.450226201786528)]);
+        let (mut pes, saddle, energy) = physical_cbe();
+        if std::env::var("SI_PROFILE_SECANT_JACOBIAN").is_ok() {
+            crate::galerkin::set_orbit_secant_jacobian(true);
+        }
+        if std::env::var("SI_PROFILE_SECANT").is_ok() {
+            crate::orbit::set_amplitude_root(crate::orbit::AmplitudeRoot::Secant);
+        }
+        let factors: Vec<f64> = std::env::var("SI_PROFILE_RUNG_FACTORS")
+            .ok()
+            .map(|v| v.split(',').map(|f| f.parse().expect("factor")).collect())
+            .unwrap_or_else(|| vec![1.0]);
+        let schedules: Vec<(usize, bool)> = std::env::var("SI_PROFILE_RUNGS")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .map(|r| {
+                        let sqrt = r.ends_with('s');
+                        (r.trim_end_matches('s').parse().expect("rungs"), sqrt)
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![(2, false)]);
+        let switches: Vec<(bool, bool)> = std::env::var("SI_PROFILE_SWITCHES")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .map(|p| (p.contains('t'), p.contains('i')))
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![(false, false), (true, false), (false, true), (true, true)]);
+        let mut runs = Vec::new();
+        for &f in &factors {
+            for &s in &schedules {
+                for &(g, i) in &switches {
+                    runs.push((f, s, g, i));
+                }
+            }
+        }
+        for (rung, (rungs, sqrt), two_grid, interp) in runs {
+            crate::orbit::set_intermediate_rung_factor(rung);
+            crate::orbit::set_intermediate_rungs(rungs, sqrt);
+            set_uniform_two_grid(two_grid);
+            set_hill_interpolation(interp);
+            for &(t, reference) in &cases {
+                if std::env::var("SI_PROFILE_BRACKET").is_ok() {
+                    // The bracket the secant unit test once left behind for
+                    // its cubic (a - 14/5)^3 on [1, 3].
+                    let slope = |a: f64| (a - 2.8_f64).powi(3);
+                    crate::orbit::set_amplitude_bracket(Some((1.0, slope(1.0), 3.0, slope(3.0))));
+                }
+                let start = std::time::Instant::now();
+                let got = cbe_ln_kappa(&mut pes, &saddle, energy, t * kb_ratio);
+                let wall = start.elapsed().as_secs_f64();
+                if let Ok(r) = &got {
+                    if std::env::var("SI_PROFILE_NEWTON").is_ok() {
+                        for it in &r.newton {
+                            eprintln!(
+                                "NEWTON it={} res={:.3e} step={:.3e} krylov={} ls={:?} acc={}",
+                                it.iteration,
+                                it.residual_norm,
+                                it.step_norm,
+                                it.krylov_iterations,
+                                it.line_search,
+                                it.accepted
+                            );
+                        }
+                    }
+                }
+                match got {
+                    Ok(r) => eprintln!(
+                        "PROFILE rung={rung} rungs={rungs} sqrt={sqrt} two_grid={two_grid} interp={interp} T={t} k={} nq={} ln_kappa={:.12} gap={:+.3e} bar={:.2e} forces={} hvps={} orbit_forces={} orbit_hvps={} saddle_hvps={} hill_hvps={} newton_steps={} equiv={} wall={wall:.3}",
+                        r.k_count,
+                        r.nodes,
+                        r.log_kappa,
+                        r.log_kappa - reference,
+                        r.bar,
+                        r.forces,
+                        r.hvps,
+                        r.orbit_forces,
+                        r.orbit_hvps,
+                        r.saddle_hvps,
+                        r.hill_final_hvps,
+                        r.newton.len(),
+                        r.forces + 2 * r.hvps
+                    ),
+                    Err(e) => eprintln!("PROFILE rung={rung} rungs={rungs} sqrt={sqrt} two_grid={two_grid} interp={interp} T={t} error {e}"),
+                }
+            }
+        }
+        crate::galerkin::set_orbit_secant_jacobian(false);
+        crate::orbit::set_amplitude_root(crate::orbit::AmplitudeRoot::Bisection);
+        crate::orbit::set_intermediate_rung_factor(crate::orbit::INTERMEDIATE_RUNG_FACTOR);
+        crate::orbit::set_intermediate_rungs(2, false);
+        set_uniform_two_grid(true);
+        set_hill_interpolation(false);
     }
 }

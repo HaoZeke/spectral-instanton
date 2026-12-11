@@ -142,7 +142,7 @@ struct Bordered<'a> {
     corner: f64,
 }
 
-impl<'s, 'l, P: Pes> Machine<'s, 'l, P> {
+impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     fn bordered_jacobi<'a>(
         &self,
         local: &'a Local,
@@ -611,7 +611,7 @@ fn check_system(system: &ColdSystem<'_>) -> Result<usize, SiError> {
     Ok(d)
 }
 
-fn orbit_tolerance(options: ColdOptions) -> f64 {
+fn orbit_tolerance(options: &ColdOptions<'_>) -> f64 {
     if options.certify.strict {
         crate::hill::action_tolerance()
     } else {
@@ -621,7 +621,7 @@ fn orbit_tolerance(options: ColdOptions) -> f64 {
 
 /// The predictor `point + step · tangent` and its local evaluation.
 fn predict<P: Pes>(
-    machine: &mut Machine<'_, '_, P>,
+    machine: &mut Machine<'_, '_, '_, P>,
     handoff: &Handoff,
     lam_target: f64,
 ) -> Result<(Point, Local), SiError> {
@@ -643,7 +643,7 @@ fn predict<P: Pes>(
 /// the branch point: `dE/ds = (R_λ · t_q + B t_λ)/β`, since
 /// `∂(S − B)/∂c = R_λ` and `∂(S − B)/∂λ = S`.
 fn branch_energy<P: Pes>(
-    machine: &mut Machine<'_, '_, P>,
+    machine: &mut Machine<'_, '_, '_, P>,
     handoff: &Handoff,
 ) -> Result<f64, SiError> {
     let local = machine.local(&handoff.point)?;
@@ -686,7 +686,7 @@ struct Curve {
 }
 
 fn curve_point<P: Pes>(
-    machine: &mut Machine<'_, '_, P>,
+    machine: &mut Machine<'_, '_, '_, P>,
     corrected: EnergyCorrected,
     target: f64,
     rungs: usize,
@@ -740,7 +740,7 @@ pub fn jacobi_orbit<P: Pes>(
     system: &ColdSystem<'_>,
     energy: f64,
     beta_max: f64,
-    options: ColdOptions,
+    options: ColdOptions<'_>,
 ) -> Result<JacobiOrbit, SiError> {
     if options.fluctuation == ColdFluctuation::DtnPanels {
         return Err(SiError::dtn(DtnRefusal::JacobiCurve));
@@ -770,7 +770,7 @@ pub fn jacobi_orbit<P: Pes>(
         )));
     }
     pes.set_phase(Phase::Orbit);
-    let tol = orbit_tolerance(options);
+    let tol = orbit_tolerance(&options);
     let mut machine = Machine {
         system,
         saddle: &saddle,
@@ -800,6 +800,7 @@ pub fn jacobi_orbit<P: Pes>(
         },
         stale: false,
         shorten_overshoot: false,
+        trace: None,
     };
     let (point, tangent) = crossover_start(&machine, &saddle.vectors[at], lam_c, k0)?;
     let mut radius = RtrRadius::new(lam_max - lam_c);
@@ -885,7 +886,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    options: ColdOptions,
+    options: ColdOptions<'_>,
 ) -> Result<JacobiRate, SiError> {
     if options.fluctuation == ColdFluctuation::DtnPanels {
         return Err(SiError::dtn(DtnRefusal::JacobiCurve));
@@ -910,7 +911,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
         )));
     }
     pes.set_phase(Phase::Orbit);
-    let tol = orbit_tolerance(options);
+    let tol = orbit_tolerance(&options);
     let (
         curve,
         handoff_lams,
@@ -953,6 +954,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             },
             stale: false,
             shorten_overshoot: false,
+            trace: None,
         };
         let (mut point, mut tangent) = crossover_start(&machine, &saddle.vectors[at], lam_c, k0)?;
         let plan = MarchPlan {
@@ -1228,6 +1230,7 @@ mod tests {
             reference: None,
             stale: false,
             shorten_overshoot: false,
+            trace: None,
         };
         let local = machine.local(&orbit.point)?;
         let energy = orbit_energy(&local, beta)?;

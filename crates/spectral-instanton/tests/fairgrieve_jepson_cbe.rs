@@ -32,16 +32,22 @@ fn fairgrieve_jepson_agrees_with_cbe_150k_and_100k_in_referee_intervals() {
         molecule: true,
         periodic: false,
     };
-    let mut strict_fj = ColdOptions::default().with_fairgrieve_jepson(true);
-    strict_fj.certify.strict = true;
-    let mut strict_rem = ColdOptions::default();
-    strict_rem.certify.strict = true;
+    let strict_fj = || {
+        let mut options = ColdOptions::default().with_fairgrieve_jepson(true);
+        options.certify.strict = true;
+        options
+    };
+    let strict_rem = || {
+        let mut options = ColdOptions::default();
+        options.certify.strict = true;
+        options
+    };
 
     let beta_150 = 1.0 / (KB_DEFAULT * pre_codata_kelvin(150.0));
     let rem_150 =
-        cold_ln_kappa_with_options(&mut pes, &system, beta_150, strict_rem).expect("150 K rem");
+        cold_ln_kappa_with_options(&mut pes, &system, beta_150, strict_rem()).expect("150 K rem");
     let fj_150 =
-        cold_ln_kappa_with_options(&mut pes, &system, beta_150, strict_fj).expect("150 K FJ");
+        cold_ln_kappa_with_options(&mut pes, &system, beta_150, strict_fj()).expect("150 K FJ");
     assert_eq!(fj_150.index_one_count, 1);
     assert!(fj_150.morse_kink_schur > 0.0);
     let fj_neumann = fj_150
@@ -59,7 +65,7 @@ fn fairgrieve_jepson_agrees_with_cbe_150k_and_100k_in_referee_intervals() {
 
     let beta_100 = 1.0 / (KB_DEFAULT * pre_codata_kelvin(100.0));
     let fj_100 =
-        cold_ln_kappa_with_options(&mut pes, &system, beta_100, strict_fj).expect("100 K FJ");
+        cold_ln_kappa_with_options(&mut pes, &system, beta_100, strict_fj()).expect("100 K FJ");
     assert_eq!(fj_100.index_one_count, 1);
     assert!(fj_100.morse_kink_schur > 0.0);
     assert!(

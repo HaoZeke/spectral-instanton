@@ -134,13 +134,42 @@ pub fn bracket_amplitude<P: Pes>(
     counter: &mut CallCounter,
     tol: f64,
 ) -> Result<f64, SiError> {
+    bracket_amplitude_with(
+        amplitude_root(),
+        take_amplitude_bracket(),
+        x_ts,
+        mode,
+        masses,
+        beta,
+        rayleigh,
+        pes,
+        counter,
+        tol,
+    )
+}
+
+/// [`bracket_amplitude`] with the root finder and the measured bracket given
+/// by the caller instead of read from the process-wide settings.
+#[allow(clippy::too_many_arguments)]
+fn bracket_amplitude_with<P: Pes>(
+    root: AmplitudeRoot,
+    bracket: Option<(f64, f64, f64, f64)>,
+    x_ts: &[f64],
+    mode: &[f64],
+    masses: &[f64],
+    beta: f64,
+    rayleigh: f64,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+) -> Result<f64, SiError> {
     let curv = unstable_curvature(mode, masses, beta, rayleigh);
     if curv >= 0.0 {
         return Err(SiError::value(
             "beta is not below the crossover; the saddle is the only orbit",
         ));
     }
-    let (mut lo, mut f_lo, mut hi, mut f_hi) = match take_amplitude_bracket() {
+    let (mut lo, mut f_lo, mut hi, mut f_hi) = match bracket {
         Some((lo, f_lo, hi, f_hi)) if lo > 0.0 && hi > lo && f_lo < 0.0 && f_hi > 0.0 => {
             eprintln!("amplitude bracket given: [{lo:.4e}, {hi:.4e}] slopes [{f_lo:.3e}, {f_hi:.3e}]");
             (lo, f_lo, hi, f_hi)
@@ -188,8 +217,7 @@ pub fn bracket_amplitude<P: Pes>(
     // The amplitude only seeds the two-cosine Newton, which converges from
     // percent-level errors, so the secant mode also stops at a two per cent
     // bracket; bisection keeps the width-times-slope test of the reference.
-    let seed_width_ok =
-        |lo: f64, hi: f64| amplitude_root() == AmplitudeRoot::Secant && hi - lo <= 0.02 * hi;
+    let seed_width_ok = |lo: f64, hi: f64| root == AmplitudeRoot::Secant && hi - lo <= 0.02 * hi;
     while (hi - lo) * (-f_lo).max(f_hi) > tol
         && hi - lo > linalg::EPS * hi
         && !seed_width_ok(lo, hi)
@@ -198,7 +226,7 @@ pub fn bracket_amplitude<P: Pes>(
         if guard > 200 {
             break;
         }
-        let mid = match amplitude_root() {
+        let mid = match root {
             AmplitudeRoot::Bisection => 0.5 * (lo + hi),
             AmplitudeRoot::Secant => {
                 let same_side = match recent {
@@ -238,7 +266,7 @@ pub fn bracket_amplitude<P: Pes>(
     eprintln!(
         "amplitude {:.4e} after {guard} {:?} steps",
         0.5 * (lo + hi),
-        amplitude_root()
+        root
     );
     Ok(0.5 * (lo + hi))
 }
@@ -263,29 +291,27 @@ fn lift(coeff: &[f64], k_count: usize, d: usize, k_new: usize) -> Vec<f64> {
     out
 }
 
-/// Bits of the curvature bound for the two-grid acceptance in
-/// [`converge_cosines`], or zero when the test is off. See
-/// [`set_two_grid_curvature`].
-static TWO_GRID_CURVATURE_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    /// Curvature bound for the two-grid acceptance in [`converge_cosines`],
+    /// or `None` when the test is off. Per thread, so a solve on one thread
+    /// never changes the acceptance of a solve on another. See
+    /// [`set_two_grid_curvature`].
+    static TWO_GRID_CURVATURE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
 
 /// Accept a cosine count from a second-order estimate instead of solving the
-/// orbit again at twice the count, or turn the test off with `None`.
+/// orbit again at twice the count, or turn the test off with `None`, for
+/// solves on the calling thread.
 ///
 /// `bound` is an upper bound on the magnitude of the mass-weighted Hessian
 /// eigenvalues along the orbit, in the solver's atomic units. Off by default.
 pub fn set_two_grid_curvature(bound: Option<f64>) {
-    let bits = match bound {
-        Some(value) if value.is_finite() && value > 0.0 => value.to_bits(),
-        _ => 0,
-    };
-    TWO_GRID_CURVATURE_BITS.store(bits, std::sync::atomic::Ordering::Relaxed);
+    let bound = bound.filter(|value| value.is_finite() && *value > 0.0);
+    TWO_GRID_CURVATURE.with(|cell| cell.set(bound));
 }
 
 fn two_grid_curvature() -> Option<f64> {
-    match TWO_GRID_CURVATURE_BITS.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => None,
-        bits => Some(f64::from_bits(bits)),
-    }
+    TWO_GRID_CURVATURE.with(|cell| cell.get())
 }
 
 /// Second-order change of the action when a `k`-cosine orbit is extended to
@@ -393,6 +419,12 @@ fn converge_for_determinant<P: Pes>(
         Some(tol),
     )?;
     instanton.coeff = converged.coeff;
+    eprintln!(
+        "determinant convergence at {k} cosines: {} steps [calls g={} h={}]",
+        converged.iterates.len(),
+        counter.gradient,
+        counter.hessian
+    );
     instanton.newton.extend(converged.iterates);
     Ok(instanton)
 }
@@ -423,9 +455,12 @@ fn converge_cosines<P: Pes>(
         let action =
             galerkin::potential_integral(&coeff, k, beta, pes, counter, e_ts, m)? + kinetic;
         eprintln!(
-            "cosines {k}: action/hbar {action:.8e}{}",
+            "cosines {k}: action/hbar {action:.8e}{} [calls g={} h={} steps={}]",
             prev.map(|p| format!(", change {:.2e} against {tol:.1e}", (action - p).abs()))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            counter.gradient,
+            counter.hessian,
+            newton.len()
         );
         if let Some(p) = prev {
             if (action - p).abs() <= tol {
@@ -693,7 +728,10 @@ fn continue_in_beta<P: Pes>(
         for i in 0..kk * d {
             predicted[i] += db * tangent[i];
         }
-        eprintln!("continuation: beta {beta:.5e} -> {target:.5e} with {k} cosines");
+        eprintln!(
+            "continuation: beta {beta:.5e} -> {target:.5e} with {k} cosines [calls g={} h={}]",
+            counter.gradient, counter.hessian
+        );
         match converge_then_index(
             &predicted,
             k,
@@ -1198,55 +1236,58 @@ fn find_instanton_any_index<P: Pes>(
         x_ts, e_ts, rayleigh, mode, masses, motion, seed_beta, pes, counter, tol,
     )?;
     if seed_beta < beta {
-        let mid = HALVING * (seed_beta + beta);
-        let ContinuedCosines {
-            coeff,
-            k_count: k,
-            index,
-            tangent,
-            newton,
-        } = continue_in_beta(
-            orbit.coeff,
-            orbit.k_count,
-            orbit.index,
-            orbit.tangent,
-            ContinuationParams {
-                beta0: seed_beta,
-                beta1: mid,
-                masses,
-                motion,
-                pes,
-                counter,
-                e_ts,
-                tol,
-                require_index,
-            },
-        )?;
-        orbit.newton.extend(newton);
-        let ContinuedCosines {
-            coeff,
-            k_count: k,
-            index,
-            tangent,
-            newton,
-        } = continue_in_beta(
-            coeff,
-            k,
-            index,
-            tangent,
-            ContinuationParams {
-                beta0: mid,
-                beta1: beta,
-                masses,
-                motion,
-                pes,
-                counter,
-                e_ts,
-                tol,
-                require_index,
-            },
-        )?;
-        orbit.newton.extend(newton);
+        // Every rung before the last only seeds the predictor of the next;
+        // the last rung converges the orbit at `beta` to `tol` on its own.
+        let rung_tol = tol * intermediate_rung_factor();
+        let rungs = intermediate_rung_count().max(1);
+        let sqrt_spacing = sqrt_rung_spacing();
+        let rung_beta = |j: usize| -> f64 {
+            if j == 0 {
+                return seed_beta;
+            }
+            if j == rungs {
+                return beta;
+            }
+            let f = j as f64 / rungs as f64;
+            if sqrt_spacing {
+                // The bounce amplitude grows as the root of beta - beta_c, so
+                // equal steps in that root are steps of equal orbit change.
+                let u0 = (seed_beta - beta_c).max(0.0).sqrt();
+                let u1 = (beta - beta_c).sqrt();
+                let u = u0 + f * (u1 - u0);
+                beta_c + u * u
+            } else {
+                seed_beta + f * (beta - seed_beta)
+            }
+        };
+        let mut coeff = std::mem::take(&mut orbit.coeff);
+        let mut k = orbit.k_count;
+        let mut index = orbit.index;
+        let mut tangent = std::mem::take(&mut orbit.tangent);
+        for j in 1..=rungs {
+            let continued = continue_in_beta(
+                coeff,
+                k,
+                index,
+                tangent,
+                ContinuationParams {
+                    beta0: rung_beta(j - 1),
+                    beta1: rung_beta(j),
+                    masses,
+                    motion,
+                    pes,
+                    counter,
+                    e_ts,
+                    tol: if j == rungs { tol } else { rung_tol },
+                    require_index,
+                },
+            )?;
+            orbit.newton.extend(continued.newton);
+            coeff = continued.coeff;
+            k = continued.k_count;
+            index = continued.index;
+            tangent = continued.tangent;
+        }
         orbit.coeff = coeff;
         orbit.k_count = k;
         orbit.index = index;
@@ -1655,6 +1696,48 @@ fn truncate_to_tail(inst: Instanton, masses: &[f64], beta: f64, eta: f64) -> Ins
         tangent,
         ..inst
     }
+}
+
+static RUNG_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
+static RUNG_SQRT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Rungs from the seed period to the target in a saddle-seeded continuation,
+/// and whether they are equal steps in `sqrt(beta - beta_c)` rather than in
+/// beta. Default two equal steps in beta.
+pub fn set_intermediate_rungs(count: usize, sqrt_spacing: bool) {
+    assert!(count >= 1, "at least one rung");
+    RUNG_COUNT.store(count, std::sync::atomic::Ordering::Relaxed);
+    RUNG_SQRT.store(sqrt_spacing, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn intermediate_rung_count() -> usize {
+    RUNG_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn sqrt_rung_spacing() -> bool {
+    RUNG_SQRT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Default multiple of the action tolerance for intermediate rungs.
+pub const INTERMEDIATE_RUNG_FACTOR: f64 = 10.0;
+
+static RUNG_FACTOR_BITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(INTERMEDIATE_RUNG_FACTOR.to_bits());
+
+/// Multiple of the action tolerance to which the intermediate rungs of a
+/// saddle-seeded continuation are converged. Default
+/// [`INTERMEDIATE_RUNG_FACTOR`]; 1 converges every rung to the final
+/// tolerance. The last rung always converges to the final tolerance.
+pub fn set_intermediate_rung_factor(factor: f64) {
+    assert!(
+        factor >= 1.0 && factor.is_finite(),
+        "rung factor {factor} below 1"
+    );
+    RUNG_FACTOR_BITS.store(factor.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn intermediate_rung_factor() -> f64 {
+    f64::from_bits(RUNG_FACTOR_BITS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 static STALL_RATIO_BITS: std::sync::atomic::AtomicU64 =
@@ -2156,18 +2239,10 @@ mod secant_amplitude_tests {
         }
     }
 
-    struct RestoreRoot;
-
-    impl Drop for RestoreRoot {
-        fn drop(&mut self) {
-            super::set_amplitude_root(super::AmplitudeRoot::Bisection);
-            super::set_amplitude_bracket(None);
-        }
-    }
-
     #[test]
     fn secant_root_of_the_cubic_is_the_illinois_midpoint() {
-        let _restore = RestoreRoot;
+        // The root finder and bracket are passed in, not set process-wide:
+        // a parallel test solving an orbit must not see them.
         let beta = 1.0;
         let masses = [0.0];
         let mode = [1.0];
@@ -2177,11 +2252,11 @@ mod secant_amplitude_tests {
         let lo0 = 1.0;
         let hi0 = 3.0;
         let slope = |amp: f64| (amp - ROOT).powi(3);
-        super::set_amplitude_root(super::AmplitudeRoot::Secant);
-        super::set_amplitude_bracket(Some((lo0, slope(lo0), hi0, slope(hi0))));
         let mut pes = Cubic;
         let mut counter = CallCounter::default();
-        let got = super::bracket_amplitude(
+        let got = super::bracket_amplitude_with(
+            super::AmplitudeRoot::Secant,
+            Some((lo0, slope(lo0), hi0, slope(hi0))),
             &x_ts,
             &mode,
             &masses,
