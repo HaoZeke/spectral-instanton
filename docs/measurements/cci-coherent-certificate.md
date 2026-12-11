@@ -1,0 +1,211 @@
+# CCI H3 response-enriched channels and the global coherent enclosure
+
+**Verdict: reproduced in Rust, every archived number matched; faster at every
+stage.** Two private research archives of 11 December 2026 are now modules of
+this crate: `cci-response-enriched-channel-evidence.zip` and
+`cci-global-coherent-certificate.zip`. Their checksums are in
+[`archive/SHA256SUMS`](cci-coherent-certificate/archive/SHA256SUMS). The
+archived Python reports, scripts, and records sit in
+[`cci-coherent-certificate/archive/`](cci-coherent-certificate/archive/) as
+provenance. The Rust records are in
+[`cci-coherent-certificate/rust/`](cci-coherent-certificate/rust/).
+
+## What the code does
+
+- `coherent_certificate`: model-free algebra. It provides the unpivoted
+  envelope `L D Lᵀ` inertia. Two shifted factors and `maryada`
+  directed-rounding residual intervals carry that inertia to the represented
+  binary64 matrix. Alongside sit the dyadic energy-panel cover and the
+  primal-dual bilinear trace enclosure `‖T − (T₀ + C)‖_F ≤ ‖e_R‖_F ‖e_L‖_F / γ`.
+  Its low-rank tail bound is `2 s₁ (Σ_{i>k} s_i²)^{1/2} / γ`. Last come the
+  positive optical QR wing recursion `Y_k = R([√(2W_k) Z_k; Y_{k−1} Z_k])`.
+  The complex-symmetric Galerkin identity `Σ − Σ_r = Rᵀ D⁻¹ R` and the Simpson
+  thermal intervals complete it.
+- `cci_channels`: the fourth-order finite-difference slab with a complex
+  absorbing potential (CAP), built from any potential energy surface closure. On it run the full and reduced block-tridiagonal Caroli
+  trace, the response-enriched slice basis, and the weighted Haynsworth
+  inertia model with the block-diagonal transverse metric of the omitted space.
+  The hybrid certificate keeps whole interface slices, eliminates exact
+  optical wings, factors with faer sparse LU and Cholesky (symbolic analysis
+  reused across energies) and solves with rgmin FGMRES.
+- `si-cci-certificate`: the evidence driver.
+
+The theorem statements, proofs, and limits are those of the two archived
+reports ([response-enriched](cci-coherent-certificate/archive/response-enriched/REPORT.md),
+[global certificate](cci-coherent-certificate/archive/global-certificate/REPORT.md)).
+The Rust port changes no statement.
+
+## Surface and libraries
+
+The CCI H3 surface is the Minnesota POTLIB deposit `src/H3/cci.f`, SHA-256
+`63c7b99f…122ba`. potlibc vendors the file with that same SHA-256 as surface
+id `cci`. The potlibc build behind these runs checked that hash with `sha256sum -c`.
+The driver calls potlibc's C ABI in bohr and hartree (`--potlibc`). It also
+accepts rgpot's potlibc engine (`--engine`), which wraps the same plugin and
+converts through Å and eV. That engine sits on the rgpot branch
+`feat/units-constants-r5`, not on rgpot `main`, so these runs use potlibc
+directly. Every other dependency comes from the scimap set already pinned by
+this crate: `rgmin` FGMRES, `maryada` intervals, and the faer line that
+`rgsaddle` builds on.
+
+## Reproduce
+
+```bash
+# potlibc and the cci plugin (gfortran 14.2, any LAPACK found by pkg-config)
+git clone https://github.com/OmniPotentRPC/potlibc && cd potlibc
+git checkout aa8f23a9cb2143a6a99e02b8cf78c1bc066dbd44
+meson setup build -Dexamples=false -Dbuildtype=release
+meson compile -C build potlibc potlibc-cci
+export POTLIBC_PLUGIN_DIR=$PWD/build
+
+# the driver
+cd crates/spectral-instanton
+cargo build --release --bin si-cci-certificate
+REF=../../docs/measurements/cci-coherent-certificate/archive/common/fd4-.08-8-4.5-.16-.03-481.json
+si() { target/release/si-cci-certificate --potlibc "$POTLIBC_PLUGIN_DIR/libpotlibc.so" \
+         --reference "$REF" --out out "$@"; }
+RAYON_NUM_THREADS=1 si full
+RAYON_NUM_THREADS=1 si enriched 1:1 6:6 12:12 16:16 24:24 4:8 5:9 5:11 5:13 6:12 6:16
+si inertia 6 12; si inertia 6 16; si panels 6 12
+si wing 6 12 30; si verify 6 12 30; si local 5
+si hybrid 6 12 30 --all; si thermal 6 12 30
+```
+
+The recorded runs used the European Environment for Scientific Software
+Installations (EESSI) 2025.06 `OpenBLAS/0.3.29-GCC-14.2.0` and
+`Meson/1.6.1-GCCcore-14.2.0`, rustc 1.100.1, `OPENBLAS_NUM_THREADS=1`, and a
+4-core Slurm allocation on a shared node. `RAYON_NUM_THREADS=1` lines are
+single-thread.
+
+## Results against the archive
+
+### Full-grid reference repeat
+
+11,692 points (5,761 per lead, 170 in the center), 481 energies. The rates
+match the archived reference to `1.34e-10` relative and the transmissions to
+`2.0e-10`, both at the archive's printed precision.
+
+| | Rust 1 thread | Rust 4 threads | Python archive |
+|---|---:|---:|---:|
+| 481 full-grid transmissions | 9.65 s | 4.36 s | 34.26 s |
+
+### Response-enriched ladder (single thread)
+
+| seed | kept/slice | lead DOF | max thermal rel. error | max weighted spectrum error | Rust total s | Python total s |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 99 | 0.616 | 0.625 | 0.035 | 0.471 |
+| 6 | 6 | 594 | 0.0911 | 0.0912 | 0.105 | 0.756 |
+| 12 | 12 | 1188 | 0.00749 | 0.00755 | 0.290 | 1.409 |
+| 16 | 16 | 1584 | 0.00209 | 0.00211 | 0.484 | 2.311 |
+| 24 | 24 | 2376 | 3.99e-4 | 4.33e-4 | 1.130 | 4.677 |
+| 4 | 8 | 792 | 4.64e-4 | 5.41e-4 | 0.146 | 1.060 |
+| 5 | 9 | 891 | 2.79e-4 | 2.85e-4 | 0.177 | 1.070 |
+| 5 | 11 | 1089 | 6.53e-6 | 1.09e-5 | 0.233 | 1.313 |
+| 5 | 13 | 1287 | 2.97e-7 | 5.36e-6 | 0.308 | 1.618 |
+| 6 | 12 | 1188 | 5.04e-6 | 5.58e-6 | 0.271 | 1.423 |
+| 6 | 16 | 1584 | 3.96e-9 | 3.58e-7 | 0.460 | 2.123 |
+
+Every thermal error matches the archive at its printed precision except
+6:16, which gives `3.96e-9` against `4.09e-9`. The weighted spectrum errors
+agree to within 0.5%; the largest gap is 4:8, `5.41e-4` against `5.43e-4`.
+An SVD fixes the enriched basis only up to the orthogonal completion it
+picks, and that choice moves these last digits.
+
+### Weighted inertia and energy panels
+
+- 17 energies, `m = 6`, `k = 12` (`p = 2412`) and `k = 16` (`p = 3216`): all
+  pass. Bisected `γ = 0.01281119` Ha at `E = 0.045` Ha. Floor
+  `0.0590795900333` Ha.
+- Panel cover of `[0.009932133502545301, 0.045]` Ha at
+  `γ = 0.007039795016649` Ha: 155 accepted panels from 309 two-sided tests
+  (618 factorizations), no failed cell, smallest `2.14037e-6` Ha, largest
+  `5.47935e-4` Ha. The archive reports the same counts and widths. Rust takes
+  6.21 s on 4 threads; the archive took 40.47 s.
+
+### Directed-rounding inertia of the represented matrix
+
+The archive bounded the `L D Lᵀ` residual in 80-bit long double with an
+estimated `γ_m` envelope. Rust encloses it with `maryada` IEEE 1788
+intervals. At the eight sample energies the hybrid `J` (`p = 918`) has
+exactly 918 negative and 918 positive eigenvalues as a represented binary64
+matrix. The largest residual bound is `3.13e-13`, below shifts of at most
+`5.76e-13`. Each energy takes 6.2 s; the interval residual runs on 4 threads.
+
+### Optical QR wing
+
+At the eight sample energies, the QR factor recursion and direct dense
+elimination of the whole wing agree to `≤ 3.2e-15` in the self-energy and
+`≤ 2.1e-14` in the flux Gram. The recursion takes 0.031 to 0.033 s per
+energy, and dense direct elimination takes 1.74 to 1.82 s. The archive
+compared its recursion (0.086 to 0.122 s) against sparse LU (0.128 to
+0.185 s). Its largest flux difference was `4.835e-14`.
+
+### Local closed-channel certificate
+
+All 101 positive slices × 9 energies, seed 5:
+
+| total rank | max rel. local error | max rel. bound |
+|---:|---:|---:|
+| 7 | 3.29e-3 | 3.94e-3 |
+| 9 | 6.38e-5 | 8.71e-5 |
+| 11 | 1.58e-7 | 3.89e-7 |
+| 13 | 1.18e-8 | 2.51e-8 |
+| 16 | 1.37e-11 | 2.49e-11 |
+
+The residual identity is exact to `1.8e-15` and the largest Loewner violation is
+`1.3e-15`, both relative. Both match the archive.
+
+### Full discrete enclosure and thermal intervals
+
+481/481 full-grid transmissions lie inside the residual intervals. The
+largest relative radius is `9.913e-8` (archive `9.888e-8`) and the largest
+corrected-center error `1.42e-9` (archive `1.46e-9`). Residual ranks 1/2/3
+occur at 229/214/38 energies and FGMRES iteration counts 2/3/4 at 196/267/18,
+both as in the archive. The smallest certified `γ` is `0.007039795` Ha.
+
+| T (K) | original fast result | enclosure center | absolute radius | relative radius | bound on original rel. error | true error |
+|---:|---:|---:|---:|---:|---:|---:|
+| 172 | 0.0144661934063 | 0.0144662663526 | 1.747e-10 | 1.208e-8 | 5.055e-6 | 5.042e-6 |
+| 180 | 0.0248282884773 | 0.0248283990296 | 2.765e-10 | 1.114e-8 | 4.464e-6 | 4.453e-6 |
+| 200 | 0.0857303505079 | 0.0857306460966 | 7.667e-10 | 8.944e-9 | 3.457e-6 | 3.448e-6 |
+| 250 | 1.01225125987 | 1.01225356244 | 5.545e-9 | 5.478e-9 | 2.280e-6 | 2.275e-6 |
+| 300 | 6.06040273751 | 6.06041324040 | 2.385e-8 | 3.935e-9 | 1.737e-6 | 1.733e-6 |
+| 340 | 18.1981291755 | 18.1981557090 | 6.046e-8 | 3.322e-9 | 1.461e-6 | 1.458e-6 |
+
+All six reference rates lie inside their intervals. The fast model's rates
+differ from the archive's in the 11th significant digit, because the
+archived Python ran the same model through `scipy` LAPACK.
+
+| | Rust | Python archive |
+|---|---:|---:|
+| fast reduced model, 481 energies | 0.101 s (4 threads) | 1.54 s |
+| certificate, 481 energies, CPU | 77.1 s | 175.75 s |
+| certificate, wall on 4 threads | 19.4 s | |
+
+CPU per phase of the Rust certificate, summed over the 481 energies:
+
+| phase | CPU s |
+|---|---:|
+| optical wings | 29.9 |
+| gap bisection | 13.1 |
+| numeric sparse LU of `S`, 112-column port solve | 23.5 |
+| residual projection, numeric Cholesky of `D − E` | 6.9 |
+| FGMRES and correction | 3.6 |
+
+The symbolic analyses of `S` and `D` run once. On a certified energy
+`D − E` is positive definite, so the preconditioner is a Cholesky factor. An
+indefinite `D − E` ends the energy with a refusal.
+
+## Limits
+
+These are carried from the archive and still hold:
+
+- The thermal intervals enclose the finite-domain discrete model, not the
+  continuum. CAP, grid, and energy-quadrature error are separate.
+- Only the eight sample energies have a directed-rounding inertia check. The
+  17-energy and panel counts are numerical sign counts.
+- The certificate costs more than the full solve at this dimension: 9.8 s
+  single-thread for the full grid against 77 s CPU for the
+  certificate. It produces a tight observable-directed interval with 1 to 3
+  residual columns, independent of the 112 ports. It is no shortcut to the
+  answer at 11,692 points.

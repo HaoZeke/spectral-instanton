@@ -1,0 +1,1 @@
+exact complex-symmetric residual identity and Galerkin optical identity verified

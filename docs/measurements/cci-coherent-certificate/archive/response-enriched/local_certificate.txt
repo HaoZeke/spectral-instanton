@@ -1,0 +1,10 @@
+mass,Tc,saddle 1837.1526473652812 343.8559356296599 [-3.57106440e-15  2.48504543e+00]
+domain4 0.08 8 4.5 0.16 0.03 100 5761 117 170
+global omitted gap 0.005768555237504615
+{'k': 7, 'global_gap': 0.005768555237504615, 'max_local_rel_error': 0.003290920941544448, 'max_local_rel_bound': 0.0039376838952813135, 'max_signed_bound_violation': 9.543676626657527e-16, 'max_residual_identity_error': 1.3180225784792872e-15, 'max_bound_over_error': 1.4084654619048536, 'max_S_norm': 0.02540464043656014}
+{'k': 9, 'global_gap': 0.005768555237504615, 'max_local_rel_error': 6.380659222907174e-05, 'max_local_rel_bound': 8.709038152565561e-05, 'max_signed_bound_violation': 8.036310708319181e-16, 'max_residual_identity_error': 1.6056006964949511e-15, 'max_bound_over_error': 2.348472802050873, 'max_S_norm': 0.02540464043656014}
+{'k': 11, 'global_gap': 0.005768555237504615, 'max_local_rel_error': 1.576306610213451e-07, 'max_local_rel_bound': 3.889628869034822e-07, 'max_signed_bound_violation': 1.1352234596273753e-15, 'max_residual_identity_error': 1.2674710444506709e-15, 'max_bound_over_error': 2.9074448603859264, 'max_S_norm': 0.02540464043656014}
+{'k': 13, 'global_gap': 0.005768555237504615, 'max_local_rel_error': 1.1773847096502858e-08, 'max_local_rel_bound': 2.5133276182052046e-08, 'max_signed_bound_violation': 9.786824705073132e-16, 'max_residual_identity_error': 1.0858500826713403e-15, 'max_bound_over_error': 2.617141282491743, 'max_S_norm': 0.02540464043656014}
+{'k': 16, 'global_gap': 0.005768555237504615, 'max_local_rel_error': 1.3653466739985331e-11, 'max_local_rel_bound': 2.4912743536486373e-11, 'max_signed_bound_violation': 1.1229452705766884e-15, 'max_residual_identity_error': 1.3865925489864144e-15, 'max_bound_over_error': 1.8246460046317245, 'max_S_norm': 0.02540464043656014}
+  Using CCI H3 surface of 8/15/01
+  S. L. Mielke, B. C. Garrett, and K. A. Peterson, J. Chem. Phys., 116 (2002) 4142

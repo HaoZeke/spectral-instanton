@@ -1,0 +1,103 @@
+mass,Tc,saddle 1837.1526473652812 343.8559356296599 [-3.57106440e-15  2.48504543e+00]
+domain4 0.08 8 4.5 0.16 0.03 100 5761 117 170
+{
+  "n": 481,
+  "max_relative_radius": 9.887980348104079e-08,
+  "max_corrected_relative_error": 1.4563773028633385e-09,
+  "point_enclosed": 481,
+  "rank_hist": {
+    "1": 229,
+    "2": 214,
+    "3": 38
+  },
+  "iterations_hist": {
+    "2": 196,
+    "3": 267,
+    "4": 18
+  },
+  "min_gap": 0.007039795016649739,
+  "total_certificate_seconds": 175.74623532600077,
+  "original_reduced_eval_seconds": 1.5362566459999698,
+  "rows": [
+    {
+      "T": 172.0,
+      "uncertified_original": 0.014466193404651944,
+      "enclosure_center": 0.014466266350974926,
+      "radius": 1.7469457017320312e-10,
+      "lower": 0.014466266176280357,
+      "upper": 0.014466266525669496,
+      "true_reference": 0.014466266352032162,
+      "ref_in_interval": true,
+      "relative_enclosure_radius": 1.2075995840560534e-08,
+      "true_relative_error": 5.042585173174063e-06,
+      "relative_bound_on_original_error": 5.054588147390464e-06
+    },
+    {
+      "T": 180.0,
+      "uncertified_original": 0.024828288474247895,
+      "enclosure_center": 0.0248283990266125,
+      "radius": 2.76480162329516e-10,
+      "lower": 0.02482839875013234,
+      "upper": 0.024828399303092663,
+      "true_reference": 0.024828399028325336,
+      "ref_in_interval": true,
+      "relative_enclosure_radius": 1.1135642097259387e-08,
+      "true_relative_error": 4.452726787383092e-06,
+      "relative_bound_on_original_error": 4.463793492426343e-06
+    },
+    {
+      "T": 200.0,
+      "uncertified_original": 0.08573035049668416,
+      "enclosure_center": 0.08573064608535859,
+      "radius": 7.667405572479165e-10,
+      "lower": 0.08573064531861803,
+      "upper": 0.08573064685209915,
+      "true_reference": 0.08573064609050568,
+      "ref_in_interval": true,
+      "relative_enclosure_radius": 8.943599507484453e-09,
+      "true_relative_error": 3.447936473091048e-06,
+      "relative_bound_on_original_error": 3.4568200657367644e-06
+    },
+    {
+      "T": 250.0,
+      "uncertified_original": 1.0122512597377518,
+      "enclosure_center": 1.0122535623011721,
+      "radius": 5.544691161114631e-09,
+      "lower": 1.012253556756481,
+      "upper": 1.0122535678458633,
+      "true_reference": 1.012253562345337,
+      "ref_in_interval": true,
+      "relative_enclosure_radius": 5.4775714287250695e-09,
+      "true_relative_error": 2.2747339904978337e-06,
+      "relative_bound_on_original_error": 2.2801679442074976e-06
+    },
+    {
+      "T": 300.0,
+      "uncertified_original": 6.060402736746018,
+      "enclosure_center": 6.0604132396420205,
+      "radius": 2.3850351136838336e-08,
+      "lower": 6.0604132157916695,
+      "upper": 6.0604132634923715,
+      "true_reference": 6.060413239846409,
+      "ref_in_interval": true,
+      "relative_enclosure_radius": 3.9354331606780994e-09,
+      "true_relative_error": 1.7330667028007126e-06,
+      "relative_bound_on_original_error": 1.7369684176455373e-06
+    },
+    {
+      "T": 340.0,
+      "uncertified_original": 18.1981291733792,
+      "enclosure_center": 18.198155706865798,
+      "radius": 6.04602234998619e-08,
+      "lower": 18.198155646405574,
+      "upper": 18.19815576732602,
+      "true_reference": 18.198155707384384,
+      "ref_in_interval": true,
+      "relative_enclosure_radius": 3.32232698052584e-09,
+      "true_relative_error": 1.4580601248783872e-06,
+      "relative_bound_on_original_error": 1.461353960116795e-06
+    }
+  ]
+}
+  Using CCI H3 surface of 8/15/01
+  S. L. Mielke, B. C. Garrett, and K. A. Peterson, J. Chem. Phys., 116 (2002) 4142

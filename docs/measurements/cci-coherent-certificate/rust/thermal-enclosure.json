@@ -1,0 +1,95 @@
+{
+  "original_seconds": 0.100901135,
+  "rows": [
+    {
+      "reference": 0.014466266352032176,
+      "reference_in_interval": true,
+      "row": {
+        "bound_on_original": 5.054588155322917e-6,
+        "center": 0.0144662663526397,
+        "lower": 0.014466266177944663,
+        "original": 0.014466193406317064,
+        "radius": 1.7469503876325423e-10,
+        "relative_radius": 1.2076028231085303e-8,
+        "temperature": 172.0,
+        "upper": 0.014466266527334739
+      },
+      "true_relative_error": 5.042470070526774e-6
+    },
+    {
+      "reference": 0.02482839902832534,
+      "reference_in_interval": true,
+      "row": {
+        "bound_on_original": 4.463793504183001e-6,
+        "center": 0.024828399029617924,
+        "lower": 0.024828398753137033,
+        "original": 0.02482828847725374,
+        "radius": 2.7648088938710357e-10,
+        "relative_radius": 1.1135671379217341e-8,
+        "temperature": 180.0,
+        "upper": 0.024828399306098814
+      },
+      "true_relative_error": 4.452605722706324e-6
+    },
+    {
+      "reference": 0.08573064609050547,
+      "reference_in_interval": true,
+      "row": {
+        "bound_on_original": 3.456820078235042e-6,
+        "center": 0.08573064609656664,
+        "lower": 0.08573064532982416,
+        "original": 0.08573035050789302,
+        "radius": 7.66742479346031e-10,
+        "relative_radius": 8.94362192651424e-9,
+        "temperature": 200.0,
+        "upper": 0.08573064686330911
+      },
+      "true_relative_error": 3.4478057256632935e-6
+    },
+    {
+      "reference": 1.012253562345338,
+      "reference_in_interval": true,
+      "row": {
+        "bound_on_original": 2.280167960792797e-6,
+        "center": 1.0122535624366606,
+        "lower": 1.0122535568919562,
+        "original": 1.0122512598732365,
+        "radius": 5.544704509776858e-9,
+        "relative_radius": 5.4775846150656475e-9,
+        "temperature": 250.0,
+        "upper": 1.0122535679813651
+      },
+      "true_relative_error": 2.2746001467146096e-6
+    },
+    {
+      "reference": 6.06041323984641,
+      "reference_in_interval": true,
+      "row": {
+        "bound_on_original": 1.7369684320832874e-6,
+        "center": 6.060413240401532,
+        "lower": 6.060413216551102,
+        "original": 6.06040273750552,
+        "radius": 2.385042974297445e-8,
+        "relative_radius": 3.935446130610117e-9,
+        "temperature": 300.0,
+        "upper": 6.060413264251962
+      },
+      "true_relative_error": 1.7329413811639604e-6
+    },
+    {
+      "reference": 18.198155707384377,
+      "reference_in_interval": true,
+      "row": {
+        "bound_on_original": 1.461353978492272e-6,
+        "center": 18.198155708992953,
+        "lower": 18.198155648532374,
+        "original": 18.198129175506374,
+        "radius": 6.046057970932225e-8,
+        "relative_radius": 3.322346554069517e-9,
+        "temperature": 340.0,
+        "upper": 18.198155769453532
+      },
+      "true_relative_error": 1.457943234999877e-6
+    }
+  ]
+}
