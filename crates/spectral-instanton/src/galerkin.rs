@@ -1360,6 +1360,9 @@ pub struct NewtonOut {
     pub residual: f64,
     /// One record per outer iteration, including a step the line search rejected.
     pub iterates: Vec<NewtonIterate>,
+    /// The bordered Jacobian factor in use at the end, with its border rank,
+    /// for a later chord iteration at the same cosine count.
+    pub factor: Option<(crate::linalg::SymFactor, usize)>,
 }
 
 /// `α ‖δc‖_∞`, `α ‖δc‖₂` and `α ‖M^{1/2} δc‖₂` of a coefficient correction
@@ -2303,13 +2306,15 @@ pub fn newton_cc<P: Pes>(
     m: usize,
 ) -> Result<NewtonOut, SiError> {
     newton_cc_floor(
-        coeff_in, k_count, beta, masses, motion, pes, counter, tol, m, None,
+        coeff_in, k_count, beta, masses, motion, pes, counter, tol, m, None, None,
     )
 }
 
 /// [`newton_cc`], except that below `floor_below` a step that does not lower
 /// the residual, or the step limit, ends the iteration at the current orbit:
 /// the residual has reached the floor that the gradient and Hessians allow.
+/// `seed` starts the chord iteration from a factor already built at this
+/// cosine count; a step it fails is retaken from a fresh factor.
 #[allow(clippy::too_many_arguments)]
 pub fn newton_cc_floor<P: Pes>(
     coeff_in: &[f64],
@@ -2322,6 +2327,7 @@ pub fn newton_cc_floor<P: Pes>(
     tol: f64,
     m: usize,
     floor_below: Option<f64>,
+    seed: Option<(crate::linalg::SymFactor, usize)>,
 ) -> Result<NewtonOut, SiError> {
     let at_floor = |gmax: f64| floor_below.is_some_and(|floor| gmax < floor);
     if !tol.is_finite() || tol <= 0.0 {
@@ -2339,7 +2345,7 @@ pub fn newton_cc_floor<P: Pes>(
     // One cartesian sweep per cosine count. Later iterations reuse the factor
     // until a step from it is rejected, then the sweep is repeated at the
     // current orbit.
-    let mut cached: Option<(crate::linalg::SymFactor, usize)> = None;
+    let mut cached: Option<(crate::linalg::SymFactor, usize)> = seed;
     let mut cache_is_fresh = false;
     let secant = SECANT_JACOBIAN.load(std::sync::atomic::Ordering::Relaxed);
     // The bordered matrix behind `cached`, kept for the secant update.
@@ -2486,6 +2492,7 @@ pub fn newton_cc_floor<P: Pes>(
         coeff,
         residual: gmax,
         iterates,
+        factor: cached,
     })
 }
 

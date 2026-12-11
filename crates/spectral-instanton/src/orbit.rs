@@ -364,7 +364,8 @@ fn two_grid_action_change<P: Pes>(
 pub(crate) const DETERMINANT_POLISH: f64 = 1e-2;
 
 /// Newton on to [`DETERMINANT_POLISH`] times `tol`, or to the residual floor
-/// of the surface below `tol`.
+/// of the surface below `tol`, from the chord factor of the accepted level
+/// when there is one, so a converged orbit costs residual evaluations only.
 #[allow(clippy::too_many_arguments)]
 fn polish_for_determinant<P: Pes>(
     coeff: &[f64],
@@ -375,6 +376,7 @@ fn polish_for_determinant<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
     tol: f64,
+    factor: Option<(crate::linalg::SymFactor, usize)>,
 ) -> Result<galerkin::NewtonOut, SiError> {
     galerkin::newton_cc_floor(
         coeff,
@@ -387,6 +389,7 @@ fn polish_for_determinant<P: Pes>(
         DETERMINANT_POLISH * tol,
         dealias_m(k),
         Some(tol),
+        factor,
     )
 }
 
@@ -412,6 +415,7 @@ fn converge_cosines<P: Pes>(
         let solved = galerkin::newton_cc(&lifted, k, beta, masses, motion, pes, counter, tol, m)?;
         newton.extend(solved.iterates);
         coeff = solved.coeff;
+        let factor = solved.factor;
         let (kinetic, _) = spectral::kinetic_integrals(&coeff, k, d, beta, masses);
         let action =
             galerkin::potential_integral(&coeff, k, beta, pes, counter, e_ts, m)? + kinetic;
@@ -422,8 +426,9 @@ fn converge_cosines<P: Pes>(
         );
         if let Some(p) = prev {
             if (action - p).abs() <= tol {
-                let polished =
-                    polish_for_determinant(&coeff, k, beta, masses, motion, pes, counter, tol)?;
+                let polished = polish_for_determinant(
+                    &coeff, k, beta, masses, motion, pes, counter, tol, factor,
+                )?;
                 newton.extend(polished.iterates);
                 return Ok((polished.coeff, k, newton));
             }
@@ -435,7 +440,7 @@ fn converge_cosines<P: Pes>(
                 eprintln!("cosines {k}: two-grid action change {change:.2e} against {tol:.1e}");
                 if change <= tol {
                     let polished = polish_for_determinant(
-                        &corrected, wide, beta, masses, motion, pes, counter, tol,
+                        &corrected, wide, beta, masses, motion, pes, counter, tol, None,
                     )?;
                     newton.extend(polished.iterates);
                     return Ok((polished.coeff, wide, newton));
