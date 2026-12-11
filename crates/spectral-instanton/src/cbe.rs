@@ -908,6 +908,9 @@ pub fn spectral_kappa_seeded<P: Pes>(
     let beta = 1.0 / (KB_DEFAULT * temperature);
     let tol = tolerance.unwrap_or_else(action_tolerance);
     pes.set_phase(Phase::Orbit);
+    // The same cosine acceptance as the uniform route, so both routes give
+    // the same orbit from the same saddle.
+    let _two_grid = TwoGridScope::new(&spectrum);
     let orbit_seed = match seed {
         Some((coeff, k, t_from)) => orbit::OrbitSeed::OrbitAt {
             coeff,

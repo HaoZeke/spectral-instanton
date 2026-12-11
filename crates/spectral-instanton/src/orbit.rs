@@ -263,29 +263,27 @@ fn lift(coeff: &[f64], k_count: usize, d: usize, k_new: usize) -> Vec<f64> {
     out
 }
 
-/// Bits of the curvature bound for the two-grid acceptance in
-/// [`converge_cosines`], or zero when the test is off. See
-/// [`set_two_grid_curvature`].
-static TWO_GRID_CURVATURE_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    /// Curvature bound for the two-grid acceptance in [`converge_cosines`],
+    /// or `None` when the test is off. Per thread, so a solve on one thread
+    /// never changes the acceptance of a solve on another. See
+    /// [`set_two_grid_curvature`].
+    static TWO_GRID_CURVATURE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
 
 /// Accept a cosine count from a second-order estimate instead of solving the
-/// orbit again at twice the count, or turn the test off with `None`.
+/// orbit again at twice the count, or turn the test off with `None`, for
+/// solves on the calling thread.
 ///
 /// `bound` is an upper bound on the magnitude of the mass-weighted Hessian
 /// eigenvalues along the orbit, in the solver's atomic units. Off by default.
 pub fn set_two_grid_curvature(bound: Option<f64>) {
-    let bits = match bound {
-        Some(value) if value.is_finite() && value > 0.0 => value.to_bits(),
-        _ => 0,
-    };
-    TWO_GRID_CURVATURE_BITS.store(bits, std::sync::atomic::Ordering::Relaxed);
+    let bound = bound.filter(|value| value.is_finite() && *value > 0.0);
+    TWO_GRID_CURVATURE.with(|cell| cell.set(bound));
 }
 
 fn two_grid_curvature() -> Option<f64> {
-    match TWO_GRID_CURVATURE_BITS.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => None,
-        bits => Some(f64::from_bits(bits)),
-    }
+    TWO_GRID_CURVATURE.with(|cell| cell.get())
 }
 
 /// Second-order change of the action when a `k`-cosine orbit is extended to
@@ -1696,7 +1694,7 @@ fn sqrt_rung_spacing() -> bool {
 pub const INTERMEDIATE_RUNG_FACTOR: f64 = 10.0;
 
 static RUNG_FACTOR_BITS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0x4024000000000000);
+    std::sync::atomic::AtomicU64::new(INTERMEDIATE_RUNG_FACTOR.to_bits());
 
 /// Multiple of the action tolerance to which the intermediate rungs of a
 /// saddle-seeded continuation are converged. Default
