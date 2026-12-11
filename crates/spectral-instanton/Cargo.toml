@@ -7,7 +7,6 @@ description = "Spectral instanton: cosine Galerkin orbit and Hill fluctuation ra
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/lode-org/spectral-instanton"
-homepage = "https://github.com/lode-org/spectral-instanton"
 keywords = ["instanton", "tunnelling", "rate-theory", "chemistry", "spectral"]
 categories = ["science", "mathematics", "command-line-utilities"]
 rust-version = "1.89"
