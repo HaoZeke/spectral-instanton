@@ -118,6 +118,8 @@ pub mod dissipative_hill;
 pub mod transmission_enclosure;
 pub mod isotope_transport;
 pub mod channel_operator;
+pub mod cci_channels;
+pub mod coherent_certificate;
 pub mod goal_acquisition;
 mod matched_molecule;
 mod matched_thermal;

@@ -1,0 +1,378 @@
+//! Response-enriched channels and the global coherent-channel enclosure on the
+//! CCI H₃ finite-difference CAP slab.
+//!
+//! The surface is the Minnesota POTLIB `cci` deposit served by potlibc,
+//! either directly (`--potlibc path/to/libpotlibc.so`, bohr and hartree) or
+//! through rgpot's potlibc engine (`--engine path/to/libpotlibc_engine.so`),
+//! with `POTLIBC_PLUGIN_DIR` naming the plugin directory. The archived full-grid reference
+//! `fd4-.08-8-4.5-.16-.03-481.json` supplies the collision energies and the
+//! reactant levels; `full` recomputes its transmissions.
+//!
+//! ```text
+//! si-cci-certificate --potlibc LIB --reference REF --out DIR full
+//! si-cci-certificate ... enriched 6:12 6:16 5:11
+//! si-cci-certificate ... inertia 6 12
+//! si-cci-certificate ... panels 6 12
+//! si-cci-certificate ... verify 6 12
+//! si-cci-certificate ... wing 6 12 30
+//! si-cci-certificate ... local 5
+//! si-cci-certificate ... hybrid 6 12 30 [--target 1e-7] [--all]
+//! si-cci-certificate ... thermal 6 12 30
+//! ```
+//!
+//! Energy loops run in parallel under rayon; `RAYON_NUM_THREADS=1` gives the
+//! single-thread timings.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use clap::{Parser, Subcommand};
+use rayon::prelude::*;
+use serde::Deserialize;
+use serde_json::json;
+
+use spectral_instanton::cci_channels::{
+    cci_potlibc::{Potlibc, RgpotPotlib}, full_slab, local_closed_check, wing_direct, ChannelBasis, Hybrid, SlabDomain, SlabParams,
+    WeightedModel, H_MASS,
+};
+use spectral_instanton::coherent_certificate::{panel_cover, thermal_enclosure, verified_inertia, ThermalModel};
+
+const TEMPERATURES: [f64; 6] = [172.0, 180.0, 200.0, 250.0, 300.0, 340.0];
+
+#[derive(Parser)]
+#[command(about = "CCI H3 response-enriched channels and coherent enclosure")]
+struct Cli {
+    /// libpotlibc.so, called directly in bohr and hartree.
+    #[arg(long, required_unless_present = "engine")]
+    potlibc: Option<PathBuf>,
+    /// rgpot potlibc engine library (`libpotlibc_engine.so`), used instead of
+    /// `--potlibc`.
+    #[arg(long, conflicts_with = "potlibc")]
+    engine: Option<PathBuf>,
+    /// Archived full-grid reference JSON.
+    #[arg(long)]
+    reference: PathBuf,
+    /// Output directory for JSON records.
+    #[arg(long, default_value = ".")]
+    out: PathBuf,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Repeat the full-grid transmissions and rates.
+    Full,
+    /// Reduced transmissions and rates for `m:k` pairs.
+    Enriched { pairs: Vec<String> },
+    /// Weighted inertia at 17 energies with bisected gamma.
+    Inertia { m: usize, k: usize },
+    /// Dyadic energy panels over the whole interval.
+    Panels { m: usize, k: usize },
+    /// Directed-rounding inertia of the hybrid J at eight energies.
+    Verify { m: usize, k: usize, cut: usize },
+    /// QR wing recursion against direct elimination at eight energies.
+    Wing { m: usize, k: usize, cut: usize },
+    /// Local closed-channel Schur certificate on every slice.
+    Local { m: usize },
+    /// Hybrid primal-dual enclosure of the full discrete transmission.
+    Hybrid {
+        m: usize,
+        k: usize,
+        cut: usize,
+        #[arg(long, default_value_t = 1e-7)]
+        target: f64,
+        /// All 481 energies instead of eight.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Thermal rate intervals from a `hybrid --all` record.
+    Thermal { m: usize, k: usize, cut: usize },
+}
+
+#[derive(Deserialize)]
+struct Reference {
+    energies: Vec<f64>,
+    levels: Vec<f64>,
+    p: Vec<f64>,
+    rates: Vec<f64>,
+}
+
+const SAMPLE: [usize; 8] = [0, 15, 50, 100, 150, 250, 350, 480];
+
+fn write(out: &Path, name: &str, value: &serde_json::Value) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(out)?;
+    let path = out.join(name);
+    std::fs::write(&path, serde_json::to_string_pretty(value)?)?;
+    eprintln!("wrote {}", path.display());
+    Ok(())
+}
+
+fn thermal(r: &Reference) -> ThermalModel {
+    ThermalModel {
+        energies: r.energies.clone(),
+        levels: r.levels.clone(),
+        mass: H_MASS,
+    }
+}
+
+fn rates(r: &Reference, p: &[f64]) -> Result<Vec<f64>, Box<dyn std::error::Error>> {
+    let w = thermal(r).weights(&TEMPERATURES)?;
+    Ok(w.iter().map(|row| row.iter().zip(p).map(|(a, b)| a * b).sum()).collect())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    faer::set_global_parallelism(faer::Par::Seq);
+    let cli = Cli::parse();
+    let reference: Reference = serde_json::from_str(&std::fs::read_to_string(&cli.reference)?)?;
+    let es = &reference.energies;
+    let t0 = Instant::now();
+    let domain = if let Some(lib) = &cli.engine {
+        let mut pes = RgpotPotlib::open(lib, "cci")?;
+        SlabDomain::new(SlabParams::cci_reference(), |x, y| pes.skewed(x, y))?
+    } else {
+        let lib = cli.potlibc.as_ref().ok_or("--potlibc or --engine")?;
+        let mut pes = Potlibc::open(lib, "cci")?;
+        SlabDomain::new(SlabParams::cci_reference(), |x, y| pes.skewed(x, y))?
+    };
+    let domain_seconds = t0.elapsed().as_secs_f64();
+    eprintln!(
+        "domain: {} slices, {} points, {:.3} s, threads {}",
+        domain.slices.len(),
+        domain.dof(),
+        domain_seconds,
+        rayon::current_num_threads()
+    );
+    let ref_rates = &reference.rates;
+    match cli.cmd {
+        Cmd::Full => {
+            let full = full_slab(&domain);
+            let s = Instant::now();
+            let p: Vec<f64> = es.par_iter().map(|&e| full.eval(e)).collect();
+            let sec = s.elapsed().as_secs_f64();
+            let r = rates(&reference, &p)?;
+            let max_p = p
+                .iter()
+                .zip(&reference.p)
+                .map(|(a, b)| (a - b).abs() / b.abs().max(1e-300))
+                .fold(0.0, f64::max);
+            let max_rate = r.iter().zip(ref_rates).map(|(a, b)| (a / b - 1.0).abs()).fold(0.0, f64::max);
+            write(
+                &cli.out,
+                "full.json",
+                &json!({"dof": domain.dof(), "lead": full.lead_dim(), "center": full.center_dim(),
+                    "seconds": sec, "threads": rayon::current_num_threads(), "rates": r,
+                    "max_relative_p_vs_archive": max_p, "max_relative_rate_vs_archive": max_rate, "p": p}),
+            )?;
+        }
+        Cmd::Enriched { pairs } => {
+            let mut rows = Vec::new();
+            for pair in pairs {
+                let (m, k) = pair.split_once(':').ok_or("pairs are m:k")?;
+                let (m, k): (usize, usize) = (m.parse()?, k.parse()?);
+                let s = Instant::now();
+                let basis = ChannelBasis::build(&domain, m, k, es[0])?;
+                let red = basis.reduced(&domain);
+                let setup = s.elapsed().as_secs_f64();
+                let s = Instant::now();
+                let p: Vec<f64> = es.par_iter().map(|&e| red.eval(e)).collect();
+                let sec = s.elapsed().as_secs_f64();
+                let r = rates(&reference, &p)?;
+                let w = thermal(&reference).weights(&TEMPERATURES)?;
+                let werr = w
+                    .iter()
+                    .map(|row| {
+                        let num: f64 = row.iter().zip(p.iter().zip(&reference.p)).map(|(a, (x, y))| a * (x - y).abs()).sum();
+                        let den: f64 = row.iter().zip(&reference.p).map(|(a, y)| a * y).sum();
+                        num / den
+                    })
+                    .fold(0.0, f64::max);
+                let err = r.iter().zip(ref_rates).map(|(a, b)| (a / b - 1.0).abs()).fold(0.0, f64::max);
+                let row = json!({"m": m, "k": k, "lead": red.lead_dim(), "center": red.center_dim(),
+                    "setup": setup, "seconds": sec, "total": setup + sec, "rates": r,
+                    "max_relative": err, "max_weighted_spectrum_error": werr,
+                    "threads": rayon::current_num_threads()});
+                eprintln!("{row}");
+                rows.push(row);
+            }
+            write(&cli.out, "enriched.json", &json!(rows))?;
+        }
+        Cmd::Inertia { m, k } => {
+            let basis = ChannelBasis::build(&domain, m, k, es[0])?;
+            let model = WeightedModel::new(&domain, &basis)?;
+            let (lo, hi) = (es[0], es[es.len() - 1]);
+            let grid: Vec<f64> = (0..17).map(|i| lo + (hi - lo) * i as f64 / 16.0).collect();
+            let rows: Vec<_> = grid.par_iter().map(|&e| model.test(e, 12)).collect();
+            for r in &rows {
+                eprintln!("{r:?}");
+            }
+            write(
+                &cli.out,
+                &format!("inertia-{m}-{k}-weighted.json"),
+                &json!({"p": model.p, "floor": model.floor, "rows": rows}),
+            )?;
+        }
+        Cmd::Panels { m, k } => {
+            let basis = ChannelBasis::build(&domain, m, k, es[0])?;
+            let model = WeightedModel::new(&domain, &basis)?;
+            let (lo, hi) = (es[0], es[es.len() - 1]);
+            let gamma = 0.5 * (model.floor - hi);
+            let s = Instant::now();
+            let cover = panel_cover(lo, hi, 40_000, |c, h| model.panel_test(c, h, gamma))?;
+            let sec = s.elapsed().as_secs_f64();
+            let covered: f64 = cover.panels.iter().map(|p| p.hi - p.lo).sum();
+            let widths: Vec<f64> = cover.panels.iter().map(|p| p.hi - p.lo).collect();
+            write(
+                &cli.out,
+                "energy-panels.json",
+                &json!({"gamma": gamma, "tests": cover.tests, "factorizations": 2 * cover.tests,
+                    "accepted": cover.panels.len(), "failed": cover.failed, "seconds": sec,
+                    "coverage": covered / (hi - lo),
+                    "min_panel": widths.iter().copied().fold(f64::INFINITY, f64::min),
+                    "max_panel": widths.iter().copied().fold(0.0, f64::max),
+                    "panels": cover.panels}),
+            )?;
+        }
+        Cmd::Verify { m, k, cut } => {
+            let basis = ChannelBasis::build(&domain, m, k, es[0])?;
+            let hy = Hybrid::new(&domain, &basis, cut)?;
+            let rows: Vec<_> = SAMPLE
+                .par_iter()
+                .map(|&j| -> Result<serde_json::Value, String> {
+                    let e = es[j];
+                    let (sigma, _) = hy.wing(e).map_err(|x| x.to_string())?;
+                    let (gamma, _) = hy.gap(e, &sigma).ok_or("no gap")?;
+                    let jm = hy.j_matrix(e, &sigma, gamma);
+                    let s = Instant::now();
+                    let v = verified_inertia(&jm).map_err(|x| x.to_string())?;
+                    Ok(json!({"energy": e, "gamma": gamma, "p": hy.p, "verified": v.exact && v.negative_lower == hy.p,
+                        "shift": v.shift, "residual_minus": v.residual_minus, "residual_plus": v.residual_plus,
+                        "negative_lower": v.negative_lower, "positive_lower": v.positive_lower,
+                        "min_pivot": v.minus.min_pivot.min(v.plus.min_pivot),
+                        "growth": v.minus.growth.max(v.plus.growth), "seconds": s.elapsed().as_secs_f64()}))
+                })
+                .collect::<Result<_, _>>()?;
+            write(&cli.out, "represented-inertia.json", &json!(rows))?;
+        }
+        Cmd::Wing { m, k, cut } => {
+            let basis = ChannelBasis::build(&domain, m, k, es[0])?;
+            let hy = Hybrid::new(&domain, &basis, cut)?;
+            let mut rows = Vec::new();
+            for &j in &SAMPLE {
+                let e = es[j];
+                let s = Instant::now();
+                let (sd, fd) = wing_direct(&hy, e)?;
+                let direct = s.elapsed().as_secs_f64();
+                let s = Instant::now();
+                let (sq, fr) = hy.wing(e)?;
+                let qr = s.elapsed().as_secs_f64();
+                let n = sd.nrows();
+                let (mut ds, mut ns, mut df, mut nf) = (0.0, 0.0, 0.0, 0.0);
+                for a in 0..n {
+                    for b in 0..n {
+                        let d = sd[(a, b)] - sq[(a, b)];
+                        ds += d.re * d.re + d.im * d.im;
+                        ns += sd[(a, b)].re.powi(2) + sd[(a, b)].im.powi(2);
+                        let g: f64 = (0..fr.ncols()).map(|c| fr[(a, c)] * fr[(b, c)]).sum();
+                        df += (g - fd[(a, b)]).powi(2);
+                        nf += fd[(a, b)].powi(2);
+                    }
+                }
+                rows.push(json!({"energy": e, "direct_seconds": direct, "qr_seconds": qr,
+                    "selfenergy_rel": (ds / ns).sqrt(), "flux_rel": (df / nf).sqrt(), "ports": n}));
+                eprintln!("{}", rows.last().unwrap());
+            }
+            write(&cli.out, "optical-wing.json", &json!(rows))?;
+        }
+        Cmd::Local { m } => {
+            let nx = domain.nx() as isize;
+            let (lo, hi) = (es[0], es[es.len() - 1]);
+            let mut rows = Vec::new();
+            for k in [m + 2, m + 4, m + 6, m + 8, m + 11] {
+                let checks: Vec<_> = (0..=nx)
+                    .into_par_iter()
+                    .flat_map(|i| {
+                        (0..9)
+                            .map(|q| local_closed_check(&domain, i, m, k, lo, lo + (hi - lo) * q as f64 / 8.0))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let checks: Vec<_> = checks.into_iter().flatten().collect();
+                let rel = |f: &dyn Fn(&spectral_instanton::coherent_certificate::ClosedSchurCheck) -> f64| {
+                    checks.iter().map(|c| f(c) / c.sigma_norm.max(1e-300)).fold(0.0, f64::max)
+                };
+                let row = json!({"k": k, "max_local_rel_error": rel(&|c| c.error),
+                    "max_local_rel_bound": rel(&|c| c.bound),
+                    "max_residual_identity_error": rel(&|c| c.identity_defect),
+                    "max_signed_bound_violation": rel(&|c| c.loewner_violation)});
+                eprintln!("{row}");
+                rows.push(row);
+            }
+            write(&cli.out, "local_certificate.json", &json!(rows))?;
+        }
+        Cmd::Hybrid {
+            m,
+            k,
+            cut,
+            target,
+            all,
+        } => {
+            let basis = ChannelBasis::build(&domain, m, k, es[0])?;
+            let hy = Hybrid::new(&domain, &basis, cut)?;
+            eprintln!("hybrid p {} q {} ports {}", hy.p, hy.q, hy.bp.len());
+            let idx: Vec<usize> = if all { (0..es.len()).collect() } else { SAMPLE.to_vec() };
+            let s = Instant::now();
+            let rows: Vec<_> = idx
+                .par_iter()
+                .map(|&j| hy.solve(es[j], target).map(|r| (j, r)).map_err(|e| e.to_string()))
+                .collect::<Result<_, _>>()?;
+            let wall = s.elapsed().as_secs_f64();
+            let out: Vec<_> = rows
+                .iter()
+                .map(|(j, r)| {
+                    let truth = reference.p[*j];
+                    json!({"index": j, "row": r, "reference": truth,
+                        "enclosed": r.enclosure.lower <= truth && truth <= r.enclosure.upper,
+                        "relative_radius": (r.enclosure.upper - r.enclosure.center) / truth,
+                        "corrected_error": (r.enclosure.center - truth).abs() / truth})
+                })
+                .collect();
+            let enclosed = out.iter().filter(|r| r["enclosed"].as_bool() == Some(true)).count();
+            write(
+                &cli.out,
+                &format!("hybrid-{k}-{cut}{}.json", if all { "-all" } else { "" }),
+                &json!({"p": hy.p, "q": hy.q, "ports": hy.bp.len(), "wall_seconds": wall,
+                    "threads": rayon::current_num_threads(), "enclosed": enclosed, "n": out.len(), "rows": out}),
+            )?;
+        }
+        Cmd::Thermal { m, k, cut } => {
+            let path = cli.out.join(format!("hybrid-{k}-{cut}-all.json"));
+            let rec: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+            let rows = rec["rows"].as_array().ok_or("hybrid record has no rows")?;
+            let mut center = vec![0.0; es.len()];
+            let mut radius = vec![0.0; es.len()];
+            for r in rows {
+                let j = r["index"].as_u64().ok_or("index")? as usize;
+                let enc = &r["row"]["enclosure"];
+                let c = enc["center"].as_f64().ok_or("center")?;
+                center[j] = c;
+                radius[j] = enc["upper"].as_f64().ok_or("upper")? - c;
+            }
+            let basis = ChannelBasis::build(&domain, m, k, es[0])?;
+            let red = basis.reduced(&domain);
+            let s = Instant::now();
+            let p0: Vec<f64> = es.par_iter().map(|&e| red.eval(e)).collect();
+            let fast = s.elapsed().as_secs_f64();
+            let t = thermal_enclosure(&thermal(&reference), &TEMPERATURES, &p0, &center, &radius)?;
+            let exact = rates(&reference, &reference.p)?;
+            let rows: Vec<_> = t
+                .iter()
+                .zip(&exact)
+                .map(|(r, x)| json!({"row": r, "reference": x, "reference_in_interval": r.lower <= *x && *x <= r.upper,
+                    "true_relative_error": (r.original - x).abs() / x}))
+                .collect();
+            write(&cli.out, "thermal-enclosure.json", &json!({"original_seconds": fast, "rows": rows}))?;
+        }
+    }
+    Ok(())
+}
