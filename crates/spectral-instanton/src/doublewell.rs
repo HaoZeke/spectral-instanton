@@ -2105,7 +2105,7 @@ mod tests {
         assert!(gap < 5.0e-9, "CBE 300 K pre-CODATA gap {gap}");
         assert_eq!(got.instanton.k_count, 16);
         assert_eq!(got.nq, 128);
-        // 2,262 before the determinant polish, plus its one residual sweep.
+        // 2,262 before the determinant convergence, plus its one residual sweep.
         assert_eq!(got.calls.gradient, 2_295);
         assert_eq!(got.calls.hessian, 1_746);
         assert_eq!(full.forces, 2_295);

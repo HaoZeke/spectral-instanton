@@ -2190,7 +2190,7 @@ mod tests {
             at_150.log_kappa, at_150.bar
         );
         assert!(
-            // 20,426 before the determinant polish, plus its one residual sweep.
+            // 20,426 before the determinant convergence, plus its one residual sweep.
             rate_forces_150 <= 20_459,
             "150 K rate used {rate_forces_150} forces"
         );
