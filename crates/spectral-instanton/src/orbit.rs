@@ -346,6 +346,8 @@ fn two_grid_action_change<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
     curvature: f64,
+    motion: crate::spectral::ExternalMotion,
+    tol: f64,
 ) -> Result<Option<TwoGridEstimate>, SiError> {
     let d = masses.len();
     let wide = match k.checked_mul(2) {
@@ -367,6 +369,12 @@ fn two_grid_action_change<P: Pes>(
         false,
         dealias_m(wide),
     )?;
+    // A lift within tolerance is already a fixed point of the wide-grid
+    // Newton test. A kinetic correction here can introduce a tail larger
+    // than the trimming threshold and double the next predictor for no gain.
+    let (q, rank) =
+        galerkin::rigid_generators(&lifted, wide, beta, masses, dealias_m(wide), motion)?;
+    let (_, norm) = galerkin::projected_residual(&g.residual, wide, d, &q, rank, masses)?;
     let mut change = 0.0;
     for j in k..wide {
         let stiffness = 0.5 * beta * ((omega * j as f64).powi(2) - curvature);
@@ -374,7 +382,9 @@ fn two_grid_action_change<P: Pes>(
         for a in 0..d {
             let r = g.residual[j * d + a];
             change += r * r / (masses[a] * stiffness);
-            lifted[j * d + a] -= r / (masses[a] * kinetic);
+            if norm >= tol {
+                lifted[j * d + a] -= r / (masses[a] * kinetic);
+            }
         }
     }
     let change = 0.5 * change;
@@ -472,20 +482,23 @@ fn converge_cosines<P: Pes>(
     loop {
         let m = dealias_m(k);
         let lifted = lift(&coeff, coeff.len() / d, d, k);
-        let solved = galerkin::newton_cc_chord(
-            &lifted,
-            k,
-            beta,
-            masses,
-            motion,
-            pes,
-            counter,
-            tol,
-            m,
-            None,
-            m,
-            lifted_residual.take(),
-        )?;
+        let solved = match lifted_residual.take() {
+            Some(residual) => galerkin::newton_cc_chord(
+                &lifted,
+                k,
+                beta,
+                masses,
+                motion,
+                pes,
+                counter,
+                tol,
+                m,
+                None,
+                m,
+                Some(residual),
+            )?,
+            None => galerkin::newton_cc(&lifted, k, beta, masses, motion, pes, counter, tol, m)?,
+        };
         newton.extend(solved.iterates);
         coeff = solved.coeff;
         let (kinetic, _) = spectral::kinetic_integrals(&coeff, k, d, beta, masses);
@@ -510,9 +523,9 @@ fn converge_cosines<P: Pes>(
             }
         }
         if let Some(curvature) = two_grid_curvature() {
-            if let Some(estimate) =
-                two_grid_action_change(&coeff, k, beta, masses, pes, counter, curvature)?
-            {
+            if let Some(estimate) = two_grid_action_change(
+                &coeff, k, beta, masses, pes, counter, curvature, motion, tol,
+            )? {
                 let change = estimate.change;
                 eprintln!("cosines {k}: two-grid action change {change:.2e} against {tol:.1e}");
                 lifted_residual = Some(estimate.lifted_residual);
