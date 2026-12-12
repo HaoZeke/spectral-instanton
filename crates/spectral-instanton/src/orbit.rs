@@ -722,8 +722,8 @@ struct ContinuationParams<'a, P> {
     e_ts: f64,
     tol: f64,
     require_index: bool,
-    /// Only the requested period supplies a fluctuation determinant.
-    final_period: bool,
+    /// Accuracy requirement at the far end of this continuation interval.
+    endpoint: OrbitTarget,
     /// Crossover period of a saddle-seeded continuation, for the predictor.
     crossover: Option<f64>,
 }
@@ -776,7 +776,7 @@ fn continue_in_beta<P: Pes>(
         e_ts,
         tol,
         require_index,
-        final_period,
+        endpoint,
         crossover,
     } = params;
     let d = masses.len();
@@ -831,8 +831,8 @@ fn continue_in_beta<P: Pes>(
             ConvergenceCriteria {
                 e_ts,
                 tol,
-                target: if final_period && target == beta1 {
-                    OrbitTarget::Continued
+                target: if target == beta1 {
+                    endpoint
                 } else {
                     OrbitTarget::Predictor
                 },
@@ -885,6 +885,8 @@ fn continue_in_beta<P: Pes>(
 enum OrbitTarget {
     /// Carry a compact basis to the next period.
     Predictor,
+    /// A variational orbit at the caller's action tolerance.
+    Action,
     /// Retain the compact basis and refine for the final determinant.
     Continued,
     /// A saddle or stored orbit at this period keeps the full accepted grid.
@@ -927,14 +929,22 @@ fn converge_then_index<P: Pes>(
     // all refer to the orbit that supplies the fluctuations.
     let (mut kept, kk) = match goal {
         OrbitTarget::Direct => (corrected, kc),
-        OrbitTarget::Predictor | OrbitTarget::Continued => {
+        OrbitTarget::Predictor | OrbitTarget::Action | OrbitTarget::Continued => {
             trim_tail(&corrected, kc, masses, target, 0.5 * tol)
         }
     };
     if kk < kc {
         eprintln!("continuation: carrying {kk} cosines instead of {kc}");
     }
-    if !matches!(goal, OrbitTarget::Predictor) {
+    // An action solve on two explicitly converged grids has already met
+    // the requested tolerance. An estimated extension still needs a solve
+    // on its retained grid even when the caller only requests the orbit.
+    let refine = match goal {
+        OrbitTarget::Predictor => false,
+        OrbitTarget::Action => lifted_residual.is_some(),
+        OrbitTarget::Continued | OrbitTarget::Direct => true,
+    };
+    if refine {
         // The diagonal correction estimates which modes to retain. If the
         // full lift survives, solve the coupled equations from its measured
         // residual. Trimming changes the projection and invalidates it.
@@ -1310,9 +1320,18 @@ fn instanton_seed_beta_counted<P: Pes>(
     Ok(seed_beta)
 }
 
+#[derive(Clone, Copy)]
+enum SaddleGoal {
+    /// Resolve every orbit with the specified variational tolerance.
+    Orbit,
+    /// Use intermediate orbits as predictors and refine the final determinant.
+    Rate,
+}
+
 /// Saddle data, target period, and tolerance shared by the index-one search
 /// and the search that reports whatever index it reaches.
 struct SaddleContinuation<'a> {
+    goal: SaddleGoal,
     x_ts: &'a [f64],
     e_ts: f64,
     rayleigh: f64,
@@ -1336,6 +1355,7 @@ fn find_instanton_any_index<P: Pes>(
     require_index: bool,
 ) -> Result<Instanton, SiError> {
     let SaddleContinuation {
+        goal,
         x_ts,
         e_ts,
         rayleigh,
@@ -1368,9 +1388,10 @@ fn find_instanton_any_index<P: Pes>(
         x_ts, e_ts, rayleigh, mode, masses, motion, seed_beta, pes, counter, tol,
     )?;
     if seed_beta < beta {
-        // Every rung before the last only seeds the predictor of the next;
-        // the last rung converges the orbit at `beta` to `tol` on its own.
-        let rung_tol = tol * intermediate_rung_factor();
+        let (rung_tol, endpoint) = match goal {
+            SaddleGoal::Orbit => (tol, OrbitTarget::Action),
+            SaddleGoal::Rate => (tol * intermediate_rung_factor(), OrbitTarget::Continued),
+        };
         let rungs = intermediate_rung_count().max(1);
         let sqrt_spacing = sqrt_rung_spacing();
         let rung_beta = |j: usize| -> f64 {
@@ -1412,7 +1433,11 @@ fn find_instanton_any_index<P: Pes>(
                     e_ts,
                     tol: if j == rungs { tol } else { rung_tol },
                     require_index,
-                    final_period: j == rungs,
+                    endpoint: if j == rungs {
+                        endpoint
+                    } else {
+                        OrbitTarget::Predictor
+                    },
                     crossover: Some(beta_c),
                 },
             )?;
@@ -1432,6 +1457,10 @@ fn find_instanton_any_index<P: Pes>(
 }
 
 /// Index-one cosine orbit at `beta`, and `dc/dbeta`.
+///
+/// This variational solve uses the specified action tolerance at every
+/// period. Use [`solve_orbit`] to prepare a fluctuation determinant with
+/// its tighter final residual and less expensive intermediate predictors.
 ///
 /// Below the crossover the orbit is not started at the requested period.
 /// The seed period is halved until it is below the crossover. A halving that
@@ -1458,6 +1487,7 @@ pub fn find_instanton<P: Pes>(
 ) -> Result<Instanton, SiError> {
     let orbit = find_instanton_any_index(
         SaddleContinuation {
+            goal: SaddleGoal::Orbit,
             x_ts,
             e_ts,
             rayleigh,
@@ -1529,7 +1559,8 @@ pub struct OrbitFrame<'a> {
     pub motion: crate::spectral::ExternalMotion,
 }
 
-/// One orbit solve on whatever surface the potential's phase selects.
+/// Orbit for a rate calculation on the surface selected by the potential's
+/// phase. The final index and tangent use the determinant-refined geometry.
 pub fn solve_orbit<P: Pes>(
     seed: &OrbitSeed,
     frame: &OrbitFrame,
@@ -1546,8 +1577,21 @@ pub fn solve_orbit<P: Pes>(
             x_ts,
             rayleigh,
             mode,
-        } => find_instanton(
-            x_ts, e_ts, rayleigh, mode, masses, motion, beta, pes, counter, tol,
+        } => find_instanton_any_index(
+            SaddleContinuation {
+                goal: SaddleGoal::Rate,
+                x_ts,
+                e_ts,
+                rayleigh,
+                mode,
+                masses,
+                motion,
+                beta,
+                tol,
+            },
+            pes,
+            counter,
+            true,
         ),
         OrbitSeed::Orbit { coeff, k } => {
             find_instanton_from(coeff, k, beta, masses, motion, e_ts, pes, counter, tol)
@@ -1704,6 +1748,7 @@ pub(crate) fn solve_orbit_any_index<P: Pes>(
                     eprintln!("direct solve failed ({e}); continuing in beta from half beta");
                     find_instanton_any_index(
                         SaddleContinuation {
+                            goal: SaddleGoal::Rate,
                             x_ts,
                             e_ts,
                             rayleigh,
@@ -1865,7 +1910,7 @@ static RUNG_FACTOR_BITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(INTERMEDIATE_RUNG_FACTOR.to_bits());
 
 /// Multiple of the action tolerance to which the intermediate rungs of a
-/// saddle-seeded continuation are converged. Default
+/// saddle-seeded rate calculation are converged. Default
 /// [`INTERMEDIATE_RUNG_FACTOR`]; 1 converges every rung to the final
 /// tolerance. The last rung always converges to the final tolerance.
 pub fn set_intermediate_rung_factor(factor: f64) {
@@ -2160,7 +2205,7 @@ pub fn find_instanton_continue<P: Pes>(
             e_ts,
             tol,
             require_index,
-            final_period: true,
+            endpoint: OrbitTarget::Continued,
             crossover: None,
         },
     )?;
