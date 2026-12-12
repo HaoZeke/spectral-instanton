@@ -314,6 +314,12 @@ fn two_grid_curvature() -> Option<f64> {
     TWO_GRID_CURVATURE.with(|cell| cell.get())
 }
 
+struct TwoGridEstimate {
+    change: f64,
+    corrected: Vec<f64>,
+    lifted_residual: Vec<f64>,
+}
+
 /// Second-order change of the action when a `k`-cosine orbit is extended to
 /// `2k` cosines, without solving at `2k`.
 ///
@@ -340,7 +346,7 @@ fn two_grid_action_change<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
     curvature: f64,
-) -> Result<Option<(f64, Vec<f64>, usize)>, SiError> {
+) -> Result<Option<TwoGridEstimate>, SiError> {
     let d = masses.len();
     let wide = match k.checked_mul(2) {
         Some(wide) if wide <= COSINE_LIMIT => wide,
@@ -377,7 +383,11 @@ fn two_grid_action_change<P: Pes>(
             "the two-grid action estimate was not finite",
         ));
     }
-    Ok(Some((change, lifted, wide)))
+    Ok(Some(TwoGridEstimate {
+        change,
+        corrected: lifted,
+        lifted_residual: g.residual,
+    }))
 }
 
 /// Fraction of the action's residual target an accepted orbit is taken to
@@ -402,9 +412,15 @@ fn determinant_step<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
     tol: f64,
+    goal: OrbitTarget,
+    initial_residual: Option<Vec<f64>>,
 ) -> Result<galerkin::NewtonOut, SiError> {
-    // The correction starts close to stationarity. Use K intervals to
-    // propose the chord step and 2K intervals to test its actual residual.
+    // Use the full Jacobian for a direct solve. A continued orbit is
+    // already close enough to try a coarser chord step first.
+    let chord_m = match goal {
+        OrbitTarget::Continued => k.max(2),
+        _ => dealias_m(k),
+    };
     let converged = galerkin::newton_cc_chord(
         coeff,
         k,
@@ -416,7 +432,8 @@ fn determinant_step<P: Pes>(
         DETERMINANT_RESIDUAL_FRACTION * tol,
         dealias_m(k),
         Some(tol),
-        k.max(2),
+        chord_m,
+        initial_residual,
     )?;
     eprintln!(
         "determinant convergence at {k} cosines: {} steps [calls g={} h={}]",
@@ -425,6 +442,14 @@ fn determinant_step<P: Pes>(
         counter.hessian
     );
     Ok(converged)
+}
+
+struct AcceptedCosines {
+    coeff: Vec<f64>,
+    k_count: usize,
+    newton: Vec<NewtonIterate>,
+    /// Residual at the uncorrected lift, with its added modes all zero.
+    lifted_residual: Option<Vec<f64>>,
 }
 
 fn converge_cosines<P: Pes>(
@@ -437,16 +462,30 @@ fn converge_cosines<P: Pes>(
     counter: &mut CallCounter,
     e_ts: f64,
     tol: f64,
-) -> Result<(Vec<f64>, usize, Vec<NewtonIterate>), SiError> {
+) -> Result<AcceptedCosines, SiError> {
     let d = masses.len();
     let mut prev: Option<f64> = None;
+    let mut lifted_residual = None;
     let mut k = k_in;
     let mut coeff = coeff_in.to_vec();
     let mut newton = Vec::new();
     loop {
         let m = dealias_m(k);
         let lifted = lift(&coeff, coeff.len() / d, d, k);
-        let solved = galerkin::newton_cc(&lifted, k, beta, masses, motion, pes, counter, tol, m)?;
+        let solved = galerkin::newton_cc_chord(
+            &lifted,
+            k,
+            beta,
+            masses,
+            motion,
+            pes,
+            counter,
+            tol,
+            m,
+            None,
+            m,
+            lifted_residual.take(),
+        )?;
         newton.extend(solved.iterates);
         coeff = solved.coeff;
         let (kinetic, _) = spectral::kinetic_integrals(&coeff, k, d, beta, masses);
@@ -462,16 +501,28 @@ fn converge_cosines<P: Pes>(
         );
         if let Some(p) = prev {
             if (action - p).abs() <= tol {
-                return Ok((coeff, k, newton));
+                return Ok(AcceptedCosines {
+                    coeff,
+                    k_count: k,
+                    newton,
+                    lifted_residual: None,
+                });
             }
         }
         if let Some(curvature) = two_grid_curvature() {
-            if let Some((change, corrected, wide)) =
+            if let Some(estimate) =
                 two_grid_action_change(&coeff, k, beta, masses, pes, counter, curvature)?
             {
+                let change = estimate.change;
                 eprintln!("cosines {k}: two-grid action change {change:.2e} against {tol:.1e}");
+                lifted_residual = Some(estimate.lifted_residual);
                 if change <= tol {
-                    return Ok((corrected, wide, newton));
+                    return Ok(AcceptedCosines {
+                        coeff: estimate.corrected,
+                        k_count: 2 * k,
+                        newton,
+                        lifted_residual,
+                    });
                 }
             }
         }
@@ -849,7 +900,12 @@ fn converge_then_index<P: Pes>(
         tol,
         target: goal,
     } = criteria;
-    let (corrected, kc, mut newton) = converge_cosines(
+    let AcceptedCosines {
+        coeff: corrected,
+        k_count: kc,
+        mut newton,
+        lifted_residual,
+    } = converge_cosines(
         predicted, k, target, masses, motion, pes, counter, e_ts, tol,
     )?;
     // The two-grid action change is quadratic in the missing modes. A
@@ -866,7 +922,25 @@ fn converge_then_index<P: Pes>(
         eprintln!("continuation: carrying {kk} cosines instead of {kc}");
     }
     if !matches!(goal, OrbitTarget::Predictor) {
-        let refined = determinant_step(&kept, kk, target, masses, motion, pes, counter, tol)?;
+        // The diagonal correction estimates which modes to retain. If the
+        // full lift survives, solve the coupled equations from its measured
+        // residual. Trimming changes the projection and invalidates it.
+        let initial_residual = lifted_residual.filter(|_| kk == kc);
+        if initial_residual.is_some() {
+            kept[kk / 2 * masses.len()..].fill(0.0);
+        }
+        let refined = determinant_step(
+            &kept,
+            kk,
+            target,
+            masses,
+            motion,
+            pes,
+            counter,
+            tol,
+            goal,
+            initial_residual,
+        )?;
         kept = refined.coeff;
         newton.extend(refined.iterates);
     }
@@ -2039,8 +2113,12 @@ pub fn find_instanton_continue<P: Pes>(
         ));
     }
     eprintln!("continuation seed: {k} cosines at beta {beta_from:.5e}, target beta {beta_to:.5e}");
-    let (corrected, kc, mut newton) =
-        converge_cosines(coeff, k, beta_from, masses, motion, pes, counter, e_ts, tol)?;
+    let AcceptedCosines {
+        coeff: corrected,
+        k_count: kc,
+        mut newton,
+        ..
+    } = converge_cosines(coeff, k, beta_from, masses, motion, pes, counter, e_ts, tol)?;
     let (index, tangent) =
         index_and_tangent(&corrected, kc, beta_from, masses, motion, pes, counter)?;
     if index != 1 && require_index {

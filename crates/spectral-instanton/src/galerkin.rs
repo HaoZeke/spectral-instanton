@@ -2415,6 +2415,7 @@ pub fn newton_cc_floor<P: Pes>(
         m,
         floor_below,
         m,
+        None,
     )
 }
 
@@ -2434,6 +2435,7 @@ pub(crate) fn newton_cc_chord<P: Pes>(
     m: usize,
     floor_below: Option<f64>,
     mut chord_m: usize,
+    initial_residual: Option<Vec<f64>>,
 ) -> Result<NewtonOut, SiError> {
     let at_floor = |gmax: f64| floor_below.is_some_and(|floor| gmax < floor);
     if !tol.is_finite() || tol <= 0.0 {
@@ -2443,9 +2445,15 @@ pub(crate) fn newton_cc_chord<P: Pes>(
     }
     let d = masses.len();
     let mut coeff = coeff_in.to_vec();
-    let g0 = galerkin_cc(&coeff, k_count, beta, masses, pes, counter, false, m)?;
+    // A two-grid estimate samples the uncorrected lift on this very grid.
+    // Reuse that residual only with the same coefficients and quadrature.
+    let g0 = match initial_residual {
+        Some(residual) if residual.len() == k_count * d => residual,
+        Some(_) => return Err(SiError::value("initial Galerkin residual length")),
+        None => galerkin_cc(&coeff, k_count, beta, masses, pes, counter, false, m)?.residual,
+    };
     let (mut q, mut rank) = rigid_generators(&coeff, k_count, beta, masses, m, motion)?;
-    let (mut r, mut gmax) = projected_residual(&g0.residual, k_count, d, &q, rank, masses)?;
+    let (mut r, mut gmax) = projected_residual(&g0, k_count, d, &q, rank, masses)?;
     let mut guard = 0;
     let mut iterates = Vec::new();
     // One cartesian sweep per cosine count. Later iterations reuse the factor
