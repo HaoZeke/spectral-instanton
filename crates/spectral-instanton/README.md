@@ -32,16 +32,32 @@ JSON/CSV schemas, rgpot/gpridge setup, and Python bindings, see
 
 ```rust
 use spectral_instanton::{
-    find_instanton, hill_log_ratio, action_tolerance, CallCounter, Pes,
+    action_tolerance, find_instanton, hill_log_ratio, CallCounter, ExternalMotion, Pes,
 };
 
-fn orbit<P: Pes>(pes: &mut P, x_ts: &[f64], e_ts: f64, h_ts: &[f64],
-                 mode: &[f64], masses: &[f64], beta: f64) {
+fn orbit<P: Pes>(
+    pes: &mut P,
+    x_ts: &[f64],
+    e_ts: f64,
+    rayleigh: f64,
+    mode: &[f64],
+    masses: &[f64],
+    beta: f64,
+) {
     let mut counter = CallCounter::default();
     let inst = find_instanton(
-        x_ts, e_ts, h_ts, mode, masses, beta, pes, &mut counter,
+        x_ts,
+        e_ts,
+        rayleigh,
+        mode,
+        masses,
+        ExternalMotion::None,
+        beta,
+        pes,
+        &mut counter,
         action_tolerance(),
-    ).unwrap();
+    )
+    .unwrap();
     let _kept = (inst.coeff, hill_log_ratio);
 }
 ```

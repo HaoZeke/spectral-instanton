@@ -23,23 +23,455 @@
 //! Energy loops run in parallel under rayon; `RAYON_NUM_THREADS=1` gives the
 //! single-thread timings.
 
+use std::ffi::{c_char, c_int, CString};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use rayon::prelude::*;
+use rgpot_core::engine::{EnginePotential, EngineRequest, PotlibcConfig};
 use serde::Deserialize;
 use serde_json::json;
+use twofloat::TwoFloat;
 
-use spectral_instanton::cci_channels::{
-    cci_potlibc::{CollinearCci, Potlibc, RgpotPotlib},
-    diatom_levels, full_slab, local_closed_check, FullSparse, LocalClosed, wing_direct,
-    ChannelBasis, Hybrid, SlabDomain, SlabParams, WeightedModel, H_MASS,
+use spectral_instanton::cap_slab_channels::{
+    diatom_levels, full_slab, local_closed_check, wing_direct, ChannelBasis, FullSparse, Hybrid,
+    LocalClosed, SlabDomain, SlabParams, WeightedModel,
 };
 use spectral_instanton::coherent_certificate::{
     clenshaw_curtis_rule, panel_cover, rule_rates, thermal_enclosure, verified_inertia,
     ThermalModel,
 };
+use spectral_instanton::units::{BOHR_TO_ANGSTROM, HARTREE_TO_EV};
+use spectral_instanton::SiError;
+
+/// Mass of the mass-scaled Jacobi coordinate of H + H₂ (electron masses).
+const H_MASS: f64 = 1.00782503223 * 1822.888486209;
+
+/// Archived CCI H₃ collinear slab geometry `fd4-.08-8-4.5-.16-.03`.
+fn cci_reference_slab() -> SlabParams {
+    let length = 8.0;
+    SlabParams {
+        dx: 0.08,
+        length,
+        cap_start: 4.5,
+        v_cut: 0.16,
+        cap_strength: 0.03,
+        mass: H_MASS,
+        wedge_slope: 3f64.sqrt(),
+        wedge_offset: 0.3,
+        y_stop: 3f64.sqrt() * length + 6.0,
+    }
+}
+
+/// Collinear H₃ Cartesian geometries (bohr) for skewed `(x, y)`, with
+/// `R₁₂ = (√2 y + √6 x)/2` and `R₂₃ = (√2 y − √6 x)/2` rounded once.
+fn collinear_bohr(xs: &[f64], ys: &[f64]) -> Vec<f64> {
+    let s2 = TwoFloat::from(2.0).sqrt();
+    let s6 = TwoFloat::from(6.0).sqrt();
+    let mut cart = Vec::with_capacity(9 * xs.len());
+    for (&x, &y) in xs.iter().zip(ys) {
+        let a = f64::from((s2 * y + s6 * x) / 2.0);
+        let b = f64::from((s2 * y - s6 * x) / 2.0);
+        cart.extend_from_slice(&[0.0, 0.0, 0.0, 0.0, 0.0, a, 0.0, 0.0, a + b]);
+    }
+    cart
+}
+
+/// Primary route: CCI H₃ via rgpot's potlibc engine using `rgpot_core::engine::PotlibcConfig`.
+struct RgpotPotlib {
+    engine: EnginePotential,
+}
+
+impl RgpotPotlib {
+    fn open(library: &Path, surface: &str) -> Result<Self, SiError> {
+        let config = PotlibcConfig::new(surface, 0)
+            .map_err(|e| SiError::value(format!("potlibc config({surface}): {e}")))?;
+        let engine = unsafe { EnginePotential::load(library, config.as_bytes()) }.map_err(|e| {
+            SiError::runtime(format!("load rgpot engine {}: {e}", library.display()))
+        })?;
+        Ok(Self { engine })
+    }
+
+    fn skewed(&mut self, xs: &[f64], ys: &[f64]) -> Result<Vec<f64>, SiError> {
+        let cart: Vec<f64> = collinear_bohr(xs, ys)
+            .iter()
+            .map(|v| v * BOHR_TO_ANGSTROM)
+            .collect();
+        let z = [1i32, 1, 1];
+        let cell = [100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 100.0];
+        let n = xs.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let boxes: Vec<f64> = (0..n).flat_map(|_| cell).collect();
+        match self.engine.force_batch(&z, &cart, &boxes) {
+            Ok(ev) => Ok(ev.iter().map(|r| r.energy / HARTREE_TO_EV).collect()),
+            Err(_) => cart
+                .chunks_exact(9)
+                .map(|g| {
+                    let req = EngineRequest {
+                        positions: g,
+                        atomic_numbers: &z,
+                        box_matrix: &cell,
+                    };
+                    self.engine
+                        .force(&req)
+                        .map(|r| r.energy / HARTREE_TO_EV)
+                        .map_err(|e| SiError::runtime(format!("rgpot engine: {e}")))
+                })
+                .collect(),
+        }
+    }
+}
+
+type PotlibcCreate = unsafe extern "C" fn(*const c_char, *mut *mut std::ffi::c_void) -> c_int;
+type PotlibcDestroy = unsafe extern "C" fn(*mut std::ffi::c_void);
+type PotlibcEvaluate =
+    unsafe extern "C" fn(*mut std::ffi::c_void, usize, *const f64, *mut f64, *mut f64) -> c_int;
+type PotlibcHvp =
+    unsafe extern "C" fn(*mut std::ffi::c_void, usize, *const f64, *const f64, *mut f64) -> c_int;
+type PotlibcGradientJet = unsafe extern "C" fn(
+    *mut std::ffi::c_void,
+    usize,
+    usize,
+    *const f64,
+    *const f64,
+    *mut f64,
+    *mut JetReport,
+) -> c_int;
+
+/// `POTLIBC_ERROR_UNSUPPORTED` in `potlibc_status`.
+const POTLIBC_ERROR_UNSUPPORTED: c_int = 10;
+
+/// `potlibc_jet_report`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct JetReport {
+    operations: i64,
+    scale: f64,
+}
+
+/// Optional direct `libpotlibc.so` parity and derivative adapter (kept private to this benchmark driver).
+struct Potlibc {
+    _lib: libloading::Library,
+    handle: *mut std::ffi::c_void,
+    destroy: PotlibcDestroy,
+    evaluate: PotlibcEvaluate,
+    hvp: Option<PotlibcHvp>,
+    gradient_jet: Option<PotlibcGradientJet>,
+}
+
+// Calls on one handle never overlap: every method takes `&mut self`.
+unsafe impl Send for Potlibc {}
+
+impl Potlibc {
+    fn open(library: &Path, surface: &str) -> Result<Self, SiError> {
+        let lib = unsafe { libloading::Library::new(library) }
+            .map_err(|e| SiError::runtime(format!("open {}: {e}", library.display())))?;
+        let create: PotlibcCreate = *unsafe { lib.get::<PotlibcCreate>(b"potlibc_create\0") }
+            .map_err(|e| SiError::runtime(format!("potlibc_create: {e}")))?;
+        let destroy: PotlibcDestroy =
+            *unsafe { lib.get::<PotlibcDestroy>(b"potlibc_destroy\0") }
+                .map_err(|e| SiError::runtime(format!("potlibc_destroy: {e}")))?;
+        let evaluate: PotlibcEvaluate =
+            *unsafe { lib.get::<PotlibcEvaluate>(b"potlibc_evaluate\0") }
+                .map_err(|e| SiError::runtime(format!("potlibc_evaluate: {e}")))?;
+        let hvp: Option<PotlibcHvp> =
+            unsafe { lib.get::<PotlibcHvp>(b"potlibc_hessian_vector_product\0") }
+                .ok()
+                .map(|f| *f);
+        let gradient_jet: Option<PotlibcGradientJet> =
+            unsafe { lib.get::<PotlibcGradientJet>(b"potlibc_gradient_jet\0") }
+                .ok()
+                .map(|f| *f);
+        let id = CString::new(surface).map_err(|_| SiError::value("surface id has a NUL"))?;
+        let mut handle = std::ptr::null_mut();
+        let status = unsafe { create(id.as_ptr(), &mut handle) };
+        if status != 0 || handle.is_null() {
+            return Err(SiError::runtime(format!(
+                "potlibc_create({surface}) status {status}"
+            )));
+        }
+        Ok(Self {
+            _lib: lib,
+            handle,
+            destroy,
+            evaluate,
+            hvp,
+            gradient_jet,
+        })
+    }
+
+    fn energies(&mut self, x: &[f64], atoms: usize) -> Result<Vec<f64>, SiError> {
+        let count = x.len() / (3 * atoms);
+        let mut e = vec![0.0; count];
+        if count == 0 {
+            return Ok(e);
+        }
+        let status = unsafe {
+            (self.evaluate)(
+                self.handle,
+                count,
+                x.as_ptr(),
+                e.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(SiError::runtime(format!(
+                "potlibc_evaluate status {status}"
+            )));
+        }
+        Ok(e)
+    }
+
+    fn energies_forces(
+        &mut self,
+        x: &[f64],
+        atoms: usize,
+    ) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+        let count = x.len() / (3 * atoms);
+        let mut e = vec![0.0; count];
+        let mut f = vec![0.0; x.len()];
+        if count == 0 {
+            return Ok((e, f));
+        }
+        let status = unsafe {
+            (self.evaluate)(
+                self.handle,
+                count,
+                x.as_ptr(),
+                e.as_mut_ptr(),
+                f.as_mut_ptr(),
+            )
+        };
+        if status != 0 {
+            return Err(SiError::runtime(format!(
+                "potlibc_evaluate status {status}"
+            )));
+        }
+        Ok((e, f))
+    }
+
+    fn hessian_products(
+        &mut self,
+        x: &[f64],
+        direction: &[f64],
+        atoms: usize,
+    ) -> Result<Vec<f64>, SiError> {
+        let hvp = self
+            .hvp
+            .ok_or_else(|| SiError::runtime("potlibc_hessian_vector_product is missing"))?;
+        let count = x.len() / (3 * atoms);
+        let mut out = vec![0.0; x.len()];
+        if count == 0 {
+            return Ok(out);
+        }
+        let status = unsafe {
+            hvp(
+                self.handle,
+                count,
+                x.as_ptr(),
+                direction.as_ptr(),
+                out.as_mut_ptr(),
+            )
+        };
+        if status != 0 {
+            return Err(SiError::runtime(format!(
+                "potlibc_hessian_vector_product status {status}"
+            )));
+        }
+        Ok(out)
+    }
+
+    fn gradient_jet(
+        &mut self,
+        x: &[f64],
+        direction: &[f64],
+        atoms: usize,
+        order: usize,
+    ) -> Result<(Vec<f64>, JetReport), SiError> {
+        let jet_fn = self.gradient_jet.ok_or(SiError::NoDirectional)?;
+        let count = x.len() / (3 * atoms);
+        let mut out = vec![0.0; order * x.len()];
+        let mut report = JetReport::default();
+        let status = unsafe {
+            jet_fn(
+                self.handle,
+                count,
+                order,
+                x.as_ptr(),
+                direction.as_ptr(),
+                out.as_mut_ptr(),
+                &mut report,
+            )
+        };
+        match status {
+            0 => Ok((out, report)),
+            POTLIBC_ERROR_UNSUPPORTED => Err(SiError::NoDirectional),
+            _ => Err(SiError::runtime(format!(
+                "potlibc_gradient_jet status {status}"
+            ))),
+        }
+    }
+
+    fn skewed_jet(&mut self, q: &[f64], deriv: u8) -> Result<SkewedJet, SiError> {
+        let n = q.len() / 2;
+        let xs: Vec<f64> = (0..n).map(|i| q[2 * i]).collect();
+        let ys: Vec<f64> = (0..n).map(|i| q[2 * i + 1]).collect();
+        let cart = collinear_bohr(&xs, &ys);
+        let jac = SKEW_JACOBIAN;
+        let (energy, force) = self.energies_forces(&cart, 3)?;
+        let gradient = (deriv >= 1).then(|| {
+            (0..n)
+                .flat_map(|i| {
+                    let fz = [force[9 * i + 2], force[9 * i + 5], force[9 * i + 8]];
+                    jac.map(|row| -(row[0] * fz[0] + row[1] * fz[1] + row[2] * fz[2]))
+                })
+                .collect::<Vec<f64>>()
+        });
+        let hessian = if deriv >= 2 {
+            let mut h = vec![0.0; 4 * n];
+            for (col, row) in jac.iter().enumerate() {
+                let dir: Vec<f64> = (0..n)
+                    .flat_map(|_| [0.0, 0.0, row[0], 0.0, 0.0, row[1], 0.0, 0.0, row[2]])
+                    .collect();
+                let hd = self.hessian_products(&cart, &dir, 3)?;
+                for i in 0..n {
+                    let hz = [hd[9 * i + 2], hd[9 * i + 5], hd[9 * i + 8]];
+                    for (r, jr) in jac.iter().enumerate() {
+                        h[4 * i + 2 * r + col] = jr[0] * hz[0] + jr[1] * hz[1] + jr[2] * hz[2];
+                    }
+                }
+            }
+            Some(h)
+        } else {
+            None
+        };
+        Ok(SkewedJet {
+            energy,
+            gradient,
+            hessian,
+        })
+    }
+
+    fn skewed(&mut self, xs: &[f64], ys: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.energies(&collinear_bohr(xs, ys), 3)
+    }
+}
+
+impl Drop for Potlibc {
+    fn drop(&mut self) {
+        unsafe { (self.destroy)(self.handle) };
+    }
+}
+
+/// `∂X/∂(x, y)` of the collinear geometry, nonzero along the axis only:
+/// rows are `x` and `y`, columns atoms 1 to 3.
+const SKEW_JACOBIAN: [[f64; 3]; 2] = [
+    [0.0, 1.224_744_871_391_589, 0.0],
+    [
+        0.0,
+        std::f64::consts::FRAC_1_SQRT_2,
+        std::f64::consts::SQRT_2,
+    ],
+];
+
+#[derive(Debug, Clone)]
+struct SkewedJet {
+    energy: Vec<f64>,
+    gradient: Option<Vec<f64>>,
+    hessian: Option<Vec<f64>>,
+}
+
+/// Collinear CCI H₃ surface in skewed coordinates as a [`spectral_instanton::Pes`].
+struct CollinearCci {
+    pot: Potlibc,
+}
+
+impl CollinearCci {
+    fn lift(x: &[f64], v: &[f64]) -> Result<(Vec<f64>, [f64; 9]), SiError> {
+        if x.len() != 2 || v.len() != 2 {
+            return Err(SiError::value(
+                "the collinear CCI surface has two coordinates",
+            ));
+        }
+        let mut dir = [0.0; 9];
+        for atom in 0..3 {
+            dir[3 * atom + 2] = SKEW_JACOBIAN[0][atom] * v[0] + SKEW_JACOBIAN[1][atom] * v[1];
+        }
+        Ok((collinear_bohr(&x[..1], &x[1..]), dir))
+    }
+}
+
+impl spectral_instanton::Pes for CollinearCci {
+    fn evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> spectral_instanton::PesDeriv {
+        self.try_evaluate(xs, n_geom, n_dof, deriv)
+            .expect("potlibc collinear CCI evaluation")
+    }
+
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        _n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<spectral_instanton::PesDeriv, SiError> {
+        if n_dof != 2 {
+            return Err(SiError::value(
+                "the collinear CCI surface has two coordinates",
+            ));
+        }
+        let jet = self.pot.skewed_jet(xs, deriv)?;
+        Ok(spectral_instanton::PesDeriv {
+            energy: jet.energy,
+            gradient: jet.gradient,
+            hessian: jet.hessian,
+        })
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        let (cart, dir) = Self::lift(x, v)?;
+        let hd = self.pot.hessian_products(&cart, &dir, 3)?;
+        Ok(SKEW_JACOBIAN
+            .iter()
+            .map(|row| (0..3).map(|atom| row[atom] * hd[3 * atom + 2]).sum())
+            .collect())
+    }
+
+    fn directional(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+    ) -> Result<spectral_instanton::DirectionalProduct, SiError> {
+        let (cart, dir) = Self::lift(x, v)?;
+        let (jet, report) = self.pot.gradient_jet(&cart, &dir, 3, 3)?;
+        let project = |k: usize| -> Vec<f64> {
+            SKEW_JACOBIAN
+                .iter()
+                .map(|row| {
+                    (0..3)
+                        .map(|atom| row[atom] * jet[9 * k + 3 * atom + 2])
+                        .sum()
+                })
+                .collect()
+        };
+        Ok(spectral_instanton::DirectionalProduct {
+            value: project(0),
+            cubic: project(1),
+            quartic: project(2),
+            ops: u64::try_from(report.operations.max(0)).unwrap_or(u64::MAX),
+            scale: report.scale,
+        })
+    }
+}
 
 const TEMPERATURES: [f64; 6] = [172.0, 180.0, 200.0, 250.0, 300.0, 340.0];
 
@@ -250,11 +682,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     let domain = if let Some(lib) = &cli.engine {
         let mut pes = RgpotPotlib::open(lib, "cci")?;
-        SlabDomain::new(SlabParams::cci_reference(), |x, y| pes.skewed(x, y))?
+        SlabDomain::new(cci_reference_slab(), |x, y| pes.skewed(x, y))?
     } else {
         let lib = cli.potlibc.as_ref().ok_or("--potlibc or --engine")?;
         let mut pes = Potlibc::open(lib, "cci")?;
-        SlabDomain::new(SlabParams::cci_reference(), |x, y| pes.skewed(x, y))?
+        SlabDomain::new(cci_reference_slab(), |x, y| pes.skewed(x, y))?
     };
     let domain_seconds = t0.elapsed().as_secs_f64();
     eprintln!(

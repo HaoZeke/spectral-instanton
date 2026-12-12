@@ -1,6 +1,6 @@
 //! Passive optical locality, nested wing majorants, nearest-pole quadrature,
 //! Cayley–Stein absorption, and signed separator-flux window enclosures for
-//! coherent-channel instanton (CCI) certificates.
+//! coherent-channel scattering certificates.
 //!
 //! Each construction here is model-free and pairs with [`crate::coherent_certificate`]:
 //!

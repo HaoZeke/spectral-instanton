@@ -1397,11 +1397,12 @@ dependencies = [
 
 [[package]]
 name = "rgpot-core"
-version = "3.7.0"
-source = "git+https://github.com/OmniPotentRPC/rgpot?rev=d8b35c25402a56c2f0cd9ccb3c0d95693be7723d#d8b35c25402a56c2f0cd9ccb3c0d95693be7723d"
+version = "3.9.0"
+source = "git+https://github.com/OmniPotentRPC/rgpot?rev=1740711953f1ee4fa2fa5f43090aba76117773ec#1740711953f1ee4fa2fa5f43090aba76117773ec"
 dependencies = [
  "dlpk",
  "eindir-core",
+ "libc",
  "libloading",
  "maryada 0.1.2",
 ]
@@ -1573,7 +1574,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "spectral-instanton"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "capnp",
  "capnpc",
