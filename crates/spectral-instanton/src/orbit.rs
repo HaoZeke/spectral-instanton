@@ -422,7 +422,9 @@ fn determinant_step<P: Pes>(
     counter: &mut CallCounter,
     tol: f64,
 ) -> Result<galerkin::NewtonOut, SiError> {
-    let converged = galerkin::newton_cc_floor(
+    // The correction starts close to stationarity. Use K intervals to
+    // propose the chord step and 2K intervals to test its actual residual.
+    let converged = galerkin::newton_cc_chord(
         coeff,
         k,
         beta,
@@ -433,6 +435,7 @@ fn determinant_step<P: Pes>(
         DETERMINANT_RESIDUAL_FRACTION * tol,
         dealias_m(k),
         Some(tol),
+        k.max(2),
     )?;
     eprintln!(
         "determinant convergence at {k} cosines: {} steps [calls g={} h={}]",

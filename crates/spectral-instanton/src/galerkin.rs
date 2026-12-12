@@ -2403,6 +2403,38 @@ pub fn newton_cc_floor<P: Pes>(
     m: usize,
     floor_below: Option<f64>,
 ) -> Result<NewtonOut, SiError> {
+    newton_cc_chord(
+        coeff_in,
+        k_count,
+        beta,
+        masses,
+        motion,
+        pes,
+        counter,
+        tol,
+        m,
+        floor_below,
+        m,
+    )
+}
+
+/// Try a cheaper curvature grid for the initial chord factor. All residuals,
+/// rigid generators and acceptance decisions use the full quadrature. A
+/// singular factor, rejected step or slow contraction restores the full grid.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn newton_cc_chord<P: Pes>(
+    coeff_in: &[f64],
+    k_count: usize,
+    beta: f64,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+    m: usize,
+    floor_below: Option<f64>,
+    mut chord_m: usize,
+) -> Result<NewtonOut, SiError> {
     let at_floor = |gmax: f64| floor_below.is_some_and(|floor| gmax < floor);
     if !tol.is_finite() || tol <= 0.0 {
         return Err(SiError::value(
@@ -2437,9 +2469,18 @@ pub fn newton_cc_floor<P: Pes>(
             cached = None;
         }
         if cached.is_none() {
-            let matrix =
-                bordered_matrix(&coeff, m, k_count, d, beta, masses, &q, rank, pes, counter)?;
-            cached = Some((crate::linalg::factor_symmetric(&matrix, n + rank)?, rank));
+            let matrix = bordered_matrix(
+                &coeff, chord_m, k_count, d, beta, masses, &q, rank, pes, counter,
+            )?;
+            let factor = match crate::linalg::factor_symmetric(&matrix, n + rank) {
+                Ok(factor) => factor,
+                Err(_) if chord_m != m => {
+                    chord_m = m;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            cached = Some((factor, rank));
             model = secant.then_some(matrix);
             cache_is_fresh = true;
         }
@@ -2502,6 +2543,12 @@ pub fn newton_cc_floor<P: Pes>(
         // its next Jacobian differs from the one that failed.
         let relearns = pes.curvature_without_surface_calls();
         let Some((trial, r_trial, q_trial, rank_trial, g_trial)) = accepted else {
+            if chord_m != m {
+                chord_m = m;
+                cached = None;
+                model = None;
+                continue;
+            }
             if cache_is_fresh && at_floor(gmax) {
                 break;
             }
@@ -2514,6 +2561,11 @@ pub fn newton_cc_floor<P: Pes>(
             model = None;
             continue;
         };
+        if chord_m != m && g_trial > HALVING * gmax {
+            chord_m = m;
+            cached = None;
+            model = None;
+        }
         // The accepted pair (s, y) updates the coefficient block of the
         // bordered model; the rigid border is kept as built.
         // On a learning surrogate the secant switch keeps the surrogate's
