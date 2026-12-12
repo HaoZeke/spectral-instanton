@@ -2004,6 +2004,63 @@ fn cosine_pair_block(
     block
 }
 
+/// Cartesian Hessians of the latest bordered orbit Jacobian on this thread.
+struct OrbitHessians {
+    coeff: Vec<f64>,
+    k_count: usize,
+    beta: f64,
+    m: usize,
+    columns: Vec<f64>,
+}
+
+thread_local! {
+    static LATEST_ORBIT_HESSIANS: std::cell::RefCell<Option<OrbitHessians>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Forget the Hessians kept by the latest bordered orbit Jacobian.
+pub(crate) fn clear_orbit_hessians() {
+    LATEST_ORBIT_HESSIANS.with(|slot| slot.borrow_mut().take());
+}
+
+/// The Hessians the latest bordered orbit Jacobian measured, when that
+/// Jacobian was taken on exactly this orbit: `m` and the unsymmetrised
+/// products at the `m + 1` half-period nodes `τ_t = β t / (2m)`, laid out
+/// as `[(t d + row) d + column]`. Any other orbit, basis, or period gives
+/// `None`; the comparison is bitwise.
+pub(crate) fn latest_orbit_hessians(
+    coeff: &[f64],
+    k_count: usize,
+    beta: f64,
+) -> Option<(usize, Vec<f64>)> {
+    LATEST_ORBIT_HESSIANS.with(|slot| {
+        let slot = slot.borrow();
+        let kept = slot.as_ref()?;
+        let same = kept.k_count == k_count
+            && kept.beta.to_bits() == beta.to_bits()
+            && kept.coeff.len() == coeff.len()
+            && kept
+                .coeff
+                .iter()
+                .zip(coeff)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+        same.then(|| (kept.m, kept.columns.clone()))
+    })
+}
+
+/// The latest measured Hessians when they sit on the `m + 1` nodes of this
+/// grid at this period, whatever orbit they were measured on.
+fn carried_orbit_hessians(m: usize, d: usize, beta: f64) -> Option<Vec<f64>> {
+    LATEST_ORBIT_HESSIANS.with(|slot| {
+        let slot = slot.borrow();
+        let kept = slot.as_ref()?;
+        let fits = kept.m == m
+            && kept.columns.len() == (m + 1) * d * d
+            && kept.beta.to_bits() == beta.to_bits();
+        fits.then(|| kept.columns.clone())
+    })
+}
+
 /// Galerkin Jacobian from one directional product per cartesian direction,
 /// bordered with the rigid generators and factored once.
 fn bordered_matrix<P: Pes>(
@@ -2018,8 +2075,7 @@ fn bordered_matrix<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
 ) -> Result<Vec<f64>, SiError> {
-    let n = k_count * d;
-    let (theta, _, weights) = cc_grid(m, beta)?;
+    let (theta, _, _) = cc_grid(m, beta)?;
     let nodes = theta.len();
     let x = crate::dct::cc_synthesize(coeff, k_count, d, m)?;
     let mut columns = vec![0.0; nodes * d * d];
@@ -2037,7 +2093,33 @@ fn bordered_matrix<P: Pes>(
             }
         }
     }
-    let mut jac = cosine_pair_block(&theta, &weights, &columns, d, k_count);
+    LATEST_ORBIT_HESSIANS.with(|slot| {
+        *slot.borrow_mut() = Some(OrbitHessians {
+            coeff: coeff.to_vec(),
+            k_count,
+            beta,
+            m,
+            columns: columns.clone(),
+        });
+    });
+    bordered_from_columns(&columns, m, k_count, d, beta, masses, q, rank)
+}
+
+/// Bordered Galerkin Jacobian assembled from Hessians at the phase nodes.
+#[allow(clippy::too_many_arguments)]
+fn bordered_from_columns(
+    columns: &[f64],
+    m: usize,
+    k_count: usize,
+    d: usize,
+    beta: f64,
+    masses: &[f64],
+    q: &[f64],
+    rank: usize,
+) -> Result<Vec<f64>, SiError> {
+    let n = k_count * d;
+    let (theta, _, weights) = cc_grid(m, beta)?;
+    let mut jac = cosine_pair_block(&theta, &weights, columns, d, k_count);
     let omega = 2.0 * PI / beta;
     for k in 1..k_count {
         let fac = (omega * k as f64).powi(2) * (beta / 2.0);
@@ -2305,6 +2387,25 @@ pub fn bordered_negatives<P: Pes>(
 /// [`newton_cc`]. Off by default.
 static SECANT_JACOBIAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Process-wide switch for [`set_chord_hessian_carry`]. Off by default.
+static HESSIAN_CARRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Let a chord Newton assemble its first factor from the Hessians the
+/// previous solve measured on the same nodes at the same period, instead of
+/// measuring them again.
+///
+/// A chord iteration needs a Jacobian that contracts, not the Jacobian of the
+/// current orbit, and the stop is still the true residual: a stale factor
+/// costs gradient passes and never accuracy. The step that refines an
+/// accepted orbit before its determinant is read starts within the action
+/// tolerance of the orbit whose Hessians the last Newton solve measured, on
+/// the same nodes, so it does not need a sweep of its own. A carried factor
+/// whose step is rejected, or contracts by less than a half, is replaced by a
+/// measured one. Off by default.
+pub fn set_chord_hessian_carry(enabled: bool) {
+    HESSIAN_CARRY.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Update the factored orbit Jacobian after every accepted Newton step with
 /// Bofill's symmetric secant update (`rgmin::secant`) from the step and its
 /// residual change, instead of reusing it unchanged until a step fails.
@@ -2350,6 +2451,40 @@ pub fn newton_cc_floor<P: Pes>(
     m: usize,
     floor_below: Option<f64>,
 ) -> Result<NewtonOut, SiError> {
+    newton_cc_chord(
+        coeff_in,
+        k_count,
+        beta,
+        masses,
+        motion,
+        pes,
+        counter,
+        tol,
+        m,
+        floor_below,
+        m,
+        None,
+    )
+}
+
+/// Try a cheaper curvature grid for the initial chord factor. All residuals,
+/// rigid generators and acceptance decisions use the full quadrature. A
+/// singular factor, rejected step or slow contraction restores the full grid.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn newton_cc_chord<P: Pes>(
+    coeff_in: &[f64],
+    k_count: usize,
+    beta: f64,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+    m: usize,
+    floor_below: Option<f64>,
+    mut chord_m: usize,
+    initial_residual: Option<Vec<f64>>,
+) -> Result<NewtonOut, SiError> {
     let at_floor = |gmax: f64| floor_below.is_some_and(|floor| gmax < floor);
     if !tol.is_finite() || tol <= 0.0 {
         return Err(SiError::value(
@@ -2358,9 +2493,15 @@ pub fn newton_cc_floor<P: Pes>(
     }
     let d = masses.len();
     let mut coeff = coeff_in.to_vec();
-    let g0 = galerkin_cc(&coeff, k_count, beta, masses, pes, counter, false, m)?;
+    // A two-grid estimate samples the uncorrected lift on this very grid.
+    // Reuse that residual only with the same coefficients and quadrature.
+    let g0 = match initial_residual {
+        Some(residual) if residual.len() == k_count * d => residual,
+        Some(_) => return Err(SiError::value("initial Galerkin residual length")),
+        None => galerkin_cc(&coeff, k_count, beta, masses, pes, counter, false, m)?.residual,
+    };
     let (mut q, mut rank) = rigid_generators(&coeff, k_count, beta, masses, m, motion)?;
-    let (mut r, mut gmax) = projected_residual(&g0.residual, k_count, d, &q, rank, masses)?;
+    let (mut r, mut gmax) = projected_residual(&g0, k_count, d, &q, rank, masses)?;
     let mut guard = 0;
     let mut iterates = Vec::new();
     // One cartesian sweep per cosine count. Later iterations reuse the factor
@@ -2369,6 +2510,9 @@ pub fn newton_cc_floor<P: Pes>(
     let mut cached: Option<(crate::linalg::SymFactor, usize)> = None;
     let mut cache_is_fresh = false;
     let secant = SECANT_JACOBIAN.load(std::sync::atomic::Ordering::Relaxed);
+    // Hessians of the previous solve may supply the first factor, once.
+    let mut carry = HESSIAN_CARRY.load(std::sync::atomic::Ordering::Relaxed);
+    let mut carried = false;
     // The bordered matrix behind `cached`, kept for the secant update.
     let mut model: Option<Vec<f64>> = None;
     while gmax >= tol {
@@ -2384,11 +2528,45 @@ pub fn newton_cc_floor<P: Pes>(
             cached = None;
         }
         if cached.is_none() {
-            let matrix =
-                bordered_matrix(&coeff, m, k_count, d, beta, masses, &q, rank, pes, counter)?;
-            cached = Some((crate::linalg::factor_symmetric(&matrix, n + rank)?, rank));
-            model = secant.then_some(matrix);
-            cache_is_fresh = true;
+            let stale = if carry {
+                carried_orbit_hessians(chord_m, d, beta)
+            } else {
+                None
+            };
+            carry = false;
+            let carried_factor = match stale {
+                Some(columns) => {
+                    let matrix = bordered_from_columns(
+                        &columns, chord_m, k_count, d, beta, masses, &q, rank,
+                    )?;
+                    crate::linalg::factor_symmetric(&matrix, n + rank)
+                        .ok()
+                        .map(|factor| (factor, matrix))
+                }
+                None => None,
+            };
+            if let Some((factor, matrix)) = carried_factor {
+                cached = Some((factor, rank));
+                model = secant.then_some(matrix);
+                cache_is_fresh = false;
+                carried = true;
+            } else {
+                let matrix = bordered_matrix(
+                    &coeff, chord_m, k_count, d, beta, masses, &q, rank, pes, counter,
+                )?;
+                let factor = match crate::linalg::factor_symmetric(&matrix, n + rank) {
+                    Ok(factor) => factor,
+                    Err(_) if chord_m != m => {
+                        chord_m = m;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                cached = Some((factor, rank));
+                model = secant.then_some(matrix);
+                cache_is_fresh = true;
+                carried = false;
+            }
         }
         let mut rhs = vec![0.0; n + rank];
         for i in 0..n {
@@ -2449,6 +2627,19 @@ pub fn newton_cc_floor<P: Pes>(
         // its next Jacobian differs from the one that failed.
         let relearns = pes.curvature_without_surface_calls();
         let Some((trial, r_trial, q_trial, rank_trial, g_trial)) = accepted else {
+            if carried {
+                // Measure on the current orbit before giving up the grid.
+                carried = false;
+                cached = None;
+                model = None;
+                continue;
+            }
+            if chord_m != m {
+                chord_m = m;
+                cached = None;
+                model = None;
+                continue;
+            }
             if cache_is_fresh && at_floor(gmax) {
                 break;
             }
@@ -2461,6 +2652,15 @@ pub fn newton_cc_floor<P: Pes>(
             model = None;
             continue;
         };
+        if carried && g_trial > HALVING * gmax {
+            carried = false;
+            cached = None;
+            model = None;
+        } else if chord_m != m && g_trial > HALVING * gmax {
+            chord_m = m;
+            cached = None;
+            model = None;
+        }
         // The accepted pair (s, y) updates the coefficient block of the
         // bordered model; the rigid border is kept as built.
         // On a learning surrogate the secant switch keeps the surrogate's

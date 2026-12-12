@@ -1,7 +1,8 @@
 # Parity
 
-Python reference: `code/si/src` (now `scripts/si/src` of the paper repository `HaoZeke/spectral_instanton_jcp`) at develop
-`f3d89957261229909eb3720ae1305c6c7648a8fa`.
+The [Python reference](https://github.com/HaoZeke/spectral_instanton_repro/tree/v1.0.0/scripts/si/src)
+contains the numerical routines for these comparisons. The original dumps
+use the source tree at `f3d89957261229909eb3720ae1305c6c7648a8fa`.
 
 The dumps were made with that tree, NumPy 1.26.4, and SciPy 1.14.1.
 CBE uses `build/libcbe.so` (built from `cbe-surface/` via `--features cbe-surface`, using the i-PI 3.3.1 analytic gradient).
@@ -54,7 +55,7 @@ assigning a fixed tolerance. A serial Netlib release run printed:
 CBE also checks the saddle energy, the first Hessian row, cosine count 16,
 Hill modes 18, 128 samples, and the call counts 724 / 532 / 226.
 The double well checks Hill modes 95 and 512 samples.
-The double-well digits are the closed cotangent pair sum in `scripts/si/src/hill.py` of the paper repository.
+The double-well digits are the closed cotangent pair sum in `scripts/si/src/hill.py` of the reproducibility package.
 The previous integral tail locked phi2 `0.26041669386977417`, and splittings
 `3.8614452178148835e-04`, `4.3923529745923037e-08`, `3.0445190882813316e-02`,
 `2.2732417000682176e-01` at V0 = 1, 2, 0.5, 0.25.

@@ -63,10 +63,10 @@ fn orbit<P: Pes>(
 ```
 
 `DoubleWell` is the quartic `V0 (x^2/x0^2 - 1)^2`. `spectral_splitting`
-scores the kink the way `run_doublewell.py` of the paper repository does.
+scores the kink the way `run_doublewell.py` of the reproducibility package does.
 
 `CbePes::open` loads `cbe_eval` from the i-PI 3.3.1 CH4+H library.
-`spectral_kappa` is the analytic-gradient path of `bench_cbe_fast.py` in the paper repository.
+`spectral_kappa` is the analytic-gradient path of `bench_cbe_fast.py` in the reproducibility package.
 The Fortran common block is not re-entrant.
 
 ## Cold checkpoint

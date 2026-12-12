@@ -77,8 +77,9 @@ through both, and the two record sets agree:
 
 - `--engine`: rgpot's potlibc engine, the rgpot route, and the primary record
   set. It wraps the same plugin and converts through Å and eV. The engine is
-  `engines/potlibc_engine.c` from rgpot branch `feat/units-constants-r5` at
-  `2afb093e`, which reaches rgpot `main` through rgpot PR #311. Records:
+  `engines/potlibc_engine.c` from rgpot `develop` at `1740711`, the revision
+  the crate pins `rgpot-core` to. Built from that revision, it reproduces
+  every recorded number bit for bit. Records:
   [`rust-rgpot/`](cci-coherent-certificate/rust-rgpot/).
 - `--potlibc`: potlibc's C ABI directly, in bohr and hartree. Records:
   [`rust/`](cci-coherent-certificate/rust/).
@@ -123,9 +124,9 @@ cd ..
 
 # rgpot's potlibc engine (one C file against potlibc)
 git clone https://github.com/OmniPotentRPC/rgpot && cd rgpot
-git checkout 2afb093e
+git checkout 1740711953f1ee4fa2fa5f43090aba76117773ec
 gcc -O2 -fPIC -shared -DRGPOT_ENGINE_BUILD \
-  -DRGPOT_ENGINE_PROJECT_VERSION='"2afb093e"' \
+  -DRGPOT_ENGINE_PROJECT_VERSION='"1740711"' \
   -Iengines -ICppCore -Iinclude -I../potlibc/include \
   engines/potlibc_engine.c -L"$POTLIBC_PLUGIN_DIR" \
   -Wl,-rpath,"$POTLIBC_PLUGIN_DIR" -lpotlibc -lpthread -o libpotlibc_engine.so

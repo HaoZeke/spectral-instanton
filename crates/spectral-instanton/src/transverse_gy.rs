@@ -1349,19 +1349,16 @@ fn mat_t_mul_sq(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
 
 struct QrSpectrum {
     modes: Vec<(f64, bool, bool)>,
-    decoupled: bool,
 }
 
-/// Extract cluster eigenvalues from one converged Periodic Orthogonal Iteration
-/// state `(q_cur, q_end, r_list)`, partitioning clusters solely where `Q_overlap`
-/// off-diagonal blocks are decoupled within machine precision (`<= n2 * sqrt(eps)`)
-/// and where `s_max - s_min` fits safely inside binary64 without overflow.
+/// Return the spectrum only when orthogonal iteration has separated
+/// directions whose growth factors cannot safely share a dense product.
 fn extract_periodic_qr_spectrum(
     q_cur: &[f64],
     q_end: &[f64],
     r_list: &[Vec<f64>],
     n2: usize,
-) -> Result<QrSpectrum, SiError> {
+) -> Result<Option<QrSpectrum>, SiError> {
     let q_overlap = mat_t_mul_sq(q_cur, q_end, n2);
     let mut diag_sums = vec![0.0; n2];
     for r_k in r_list {
@@ -1376,16 +1373,11 @@ fn extract_periodic_qr_spectrum(
         }
     }
 
-    // Rayleigh-Ritz / Stewart (2001) subspace perturbation: off-diagonal coupling
-    // sin(theta) <= 2d * sqrt(eps_mach) guarantees O(sin^2(theta)) = O(eps_mach)
-    // block-Schur eigenvalue accuracy.
-    let decouple_tol = (n2 as f64) * f64::EPSILON.sqrt();
-    // Overflow-prevention cluster split: keep exp(s_hi - s_lo) within half the
-    // binary64 exponent range (0.5 * MAX_EXP * ln 2) so dgeev on `prod` never
-    // overflows. This never forces convergence: `fully_decoupled` below still
-    // rejects any split where off-diagonal coupling exceeds `decouple_tol`.
-    let safe_span = 0.5 * f64::MAX_EXP as f64 * std::f64::consts::LN_2;
-
+    // A common rescaling prevents overflow but cannot preserve a contracting
+    // multiplier mixed with an expanding one. Reserve half the significand
+    // for the dense eigensolve. Only the overlap determines subspace cuts.
+    let decouple_tol = n2 as f64 * f64::EPSILON.sqrt();
+    let safe_span = -0.5 * f64::EPSILON.ln();
     let mut cuts = vec![0usize];
     let mut cluster_start = 0usize;
     for cut in 1..n2 {
@@ -1405,31 +1397,19 @@ fn extract_periodic_qr_spectrum(
                 }
             }
         }
-        let s_hi = diag_sums[cluster_start..cut]
-            .iter()
-            .copied()
-            .fold(f64::NEG_INFINITY, f64::max);
-        let s_lo = diag_sums[cluster_start..cut]
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min);
-        if off_max <= decouple_tol || (s_hi - s_lo) >= safe_span {
+        if off_max <= decouple_tol {
             cuts.push(cut);
             cluster_start = cut;
         }
     }
     cuts.push(n2);
 
-    let mut fully_decoupled = true;
     for win in cuts.windows(2) {
-        let a = win[0];
-        let b = win[1];
-        for i in a..b {
-            for j in 0..n2 {
-                if (j < a || j >= b) && q_overlap[i * n2 + j].abs() > decouple_tol {
-                    fully_decoupled = false;
-                }
-            }
+        let cluster = &diag_sums[win[0]..win[1]];
+        let hi = cluster.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let lo = cluster.iter().copied().fold(f64::INFINITY, f64::min);
+        if hi - lo >= safe_span {
+            return Ok(None);
         }
     }
 
@@ -1474,10 +1454,7 @@ fn extract_periodic_qr_spectrum(
             }
         }
     }
-    Ok(QrSpectrum {
-        modes: eigs_out,
-        decoupled: fully_decoupled,
-    })
+    Ok(Some(QrSpectrum { modes: eigs_out }))
 }
 
 /// Run Periodic Orthogonal Iteration at fixed `substeps` until the decoupled
@@ -1553,9 +1530,7 @@ where
     }
 
     let mut prev_sorted: Option<Vec<f64>> = None;
-    let mut sweep = 0usize;
-    loop {
-        sweep += 1;
+    for _ in 0..max_sweeps {
         let mut q = q_cur.clone();
         let mut r_list = Vec::with_capacity(blocks.len());
         for blk in &blocks {
@@ -1574,8 +1549,13 @@ where
         q_cur = q_end;
 
         // Sort eigenvalues descending in ln|mu|; extract candidate hyperbolic exponents.
+        let Some(spec) = spec else {
+            // The orthogonal basis advances even when the spectrum is unresolved.
+            // Compare only consecutive, resolved sweeps.
+            prev_sorted = None;
+            continue;
+        };
         let mut sorted = spec.modes;
-        let decoupled = spec.decoupled;
         sorted.sort_by(|a, b| b.0.total_cmp(&a.0));
         let vals: Vec<f64> = sorted.iter().map(|x| x.0).collect();
 
@@ -1588,47 +1568,43 @@ where
             .chain(&sorted[(d_perp + 2)..])
             .any(|x| x.1 || x.2);
 
-        if decoupled {
-            if let Some(prev) = &prev_sorted {
-                let mut shift = 0.0_f64;
-                for (a, b) in vals.iter().zip(prev) {
-                    let diff = (a - b).abs();
-                    if !diff.is_finite() {
-                        return Err(SiError::NonFinite {
-                            quantity: std::borrow::Cow::Borrowed("periodic exponent shift"),
-                        });
-                    }
-                    if diff > shift {
-                        shift = diff;
-                    }
+        if let Some(prev) = &prev_sorted {
+            let mut shift = 0.0_f64;
+            for (a, b) in vals.iter().zip(prev) {
+                let diff = (a - b).abs();
+                if !diff.is_finite() {
+                    return Err(SiError::NonFinite {
+                        quantity: std::borrow::Cow::Borrowed("periodic exponent shift"),
+                    });
                 }
-                if shift <= conv_tol {
-                    if outer_complex {
-                        return Err(SiError::runtime(format!(
+                if diff > shift {
+                    shift = diff;
+                }
+            }
+            if shift <= conv_tol {
+                if outer_complex {
+                    return Err(SiError::runtime(format!(
                             "multi-dimensional transverse monodromy has a complex transverse pair: sorted={sorted:?}"
                         )));
-                    }
-                    let mut exps: Vec<f64> = vals[..d_perp].to_vec();
-                    // Sort ascending to match ascending saddle_modes order.
-                    exps.sort_by(|a, b| a.total_cmp(b));
-                    for &u in &exps {
-                        if u <= 0.0 || !u.is_finite() {
-                            return Err(SiError::runtime(format!(
-                                "non-positive transverse stability exponent {u:.3e} in d >= 3"
-                            )));
-                        }
-                    }
-                    return Ok((exps, dt / substeps as f64, shift));
                 }
+                let mut exps: Vec<f64> = vals[..d_perp].to_vec();
+                // Sort ascending to match ascending saddle_modes order.
+                exps.sort_by(|a, b| a.total_cmp(b));
+                for &u in &exps {
+                    if u <= 0.0 || !u.is_finite() {
+                        return Err(SiError::runtime(format!(
+                            "non-positive transverse stability exponent {u:.3e} in d >= 3"
+                        )));
+                    }
+                }
+                return Ok((exps, dt / substeps as f64, shift));
             }
         }
         prev_sorted = Some(vals);
-        if sweep >= max_sweeps {
-            return Err(SiError::runtime(format!(
-                "periodic QR did not decouple/converge within max_sweeps={max_sweeps}"
-            )));
-        }
     }
+    Err(SiError::runtime(format!(
+        "periodic QR did not decouple/converge within max_sweeps={max_sweeps}"
+    )))
 }
 
 struct PeriodicQrModes {
@@ -2122,6 +2098,26 @@ mod tests {
                 }
             }
             Ok(DirectionalProduct::quadratic(val.to_vec(), 24, scale))
+        }
+    }
+
+    #[test]
+    fn periodic_qr_separates_resolved_directions_before_multiplying() {
+        let identity = [1.0, 0.0, 0.0, 1.0];
+        let mixed = [0.8, -0.6, 0.6, 0.8];
+        let factors = vec![vec![5.0_f64.exp(), 0.0, 0.0, (-5.0_f64).exp()]; 10];
+        let first = super::extract_periodic_qr_spectrum(&identity, &mixed, &factors, 2)
+            .expect("nonsingular QR factors");
+        assert!(
+            first.is_none(),
+            "strongly mixed expanding and contracting modes"
+        );
+        let separated = super::extract_periodic_qr_spectrum(&identity, &identity, &factors, 2)
+            .expect("separate subspaces")
+            .expect("resolved spectrum");
+        assert_eq!(separated.modes.len(), 2);
+        for (mode, expected) in separated.modes.iter().zip([50.0, -50.0]) {
+            assert!((mode.0 - expected).abs() <= 100.0 * f64::EPSILON);
         }
     }
 

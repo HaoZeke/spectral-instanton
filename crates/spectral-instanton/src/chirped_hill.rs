@@ -53,9 +53,8 @@ pub trait PointSurface {
 /// motivated by D. Goswami and W. S. Warren, J. Chem. Phys. 99, 4509 (1993)
 /// (doi:10.1063/1.466050), D. Goswami and W. S. Warren, Phys. Rev. A 50, 5190
 /// (1994) (doi:10.1103/PhysRevA.50.5190), and D. Goswami, Phys. Rep. 374, 385
-/// (2003) (doi:10.1016/S0370-1573(02)00480-5), where a deformed-cosine phase
-/// map `u ↦ θ(u) = u − (δ_1/π) sin(π u) − (δ_2 / 2π) sin(2π u)` is composed
-/// with a hyperbolic sinh/tanh time-frequency sweep `θ ↦ τ(θ)`.
+/// (2003) (doi:10.1016/S0370-1573(02)00480-5). The specific harmonic
+/// deformation followed by a sinh map is a numerical choice for this grid.
 #[derive(Clone, Copy, Debug)]
 pub enum ChirpSchedule {
     /// Uniform map `τ(u) = T_half · u`, `J(u) = T_half`.
@@ -81,9 +80,10 @@ pub enum ChirpSchedule {
     },
     /// Three-harmonic Goswami deformed-cosine + hyperbolic sinh chirp:
     /// `u ∈ [0, 1] ↦ θ(u) = u − (δ_1/π) sin(π u) − (δ_2 / 2π) sin(2π u) − (δ_3 / 3π) sin(3π u)`
-    /// followed by `θ ↦ τ(θ) = T_half · sinh(α θ) / sinh(α)`, providing independent
-    /// control of core slope `θ'(0) = 1 − δ_1 − δ_2 − δ_3`, wing slope
-    /// `θ'(1) = 1 + δ_1 − δ_2 + δ_3`, and mid-transit slope `θ'(1/2) = 1 + δ_2 + δ_3`.
+    /// followed by `θ ↦ τ(θ) = T_half · sinh(α θ) / sinh(α)`. The phase has
+    /// core slope `θ'(0) = 1 − δ_1 − δ_2 − δ_3`, wing slope
+    /// `θ'(1) = 1 + δ_1 − δ_2 + δ_3`, and mid-transit slope `θ'(1/2) = 1 + δ_2`.
+    /// Varying δ_1 and δ_3 at fixed sum changes the shape between these points.
     DeformedCosineSinh3 {
         half_period: f64,
         alpha: f64,
@@ -93,10 +93,24 @@ pub enum ChirpSchedule {
     },
 }
 
-/// Solve `sinh(α) / α = target` for `α ≥ 0` via Newton iteration.
+/// Invert `sinh(α) / α` on the schedule interval `0 ≤ α ≤ 50`.
+/// Targets outside its range select the closest endpoint. At zero the
+/// ratio is defined by continuity. A NaN target propagates to validation.
 pub fn solve_sinh_over_alpha(target: f64) -> f64 {
-    if !(target.is_finite() && target > 1.0 + 1e-12) {
+    if target.is_nan() {
+        return f64::NAN;
+    }
+    if target <= 1.0 {
         return 0.0;
+    }
+    if target >= 50.0_f64.sinh() / 50.0 {
+        return 50.0;
+    }
+    // Revert 1 + α²/6 + α⁴/120 + α⁶/5040. Near one the residual in
+    // Newton's equation rounds to zero while α is still poorly resolved.
+    let t = target - 1.0;
+    if t <= 1e-5 {
+        return (6.0 * t).sqrt() * (1.0 + t * (-3.0 / 20.0 + t * (321.0 / 5600.0)));
     }
     let mut alpha = (2.0 * target).ln();
     alpha += alpha.max(1.0).ln();
@@ -120,7 +134,8 @@ pub fn solve_sinh_over_alpha(target: f64) -> f64 {
 impl ChirpSchedule {
     /// Construct a Goswami `DeformedCosineSinh` schedule whose chirp parameter `α_G`
     /// is automatically matched to the instanton barrier-core width
-    /// `τ_core = π √3 / ω_ref` so that `J(0) = τ_core` at any `half_period`.
+    /// `τ_core = π √3 / ω_ref` where attainable. Otherwise the closest
+    /// slope uses the endpoint of the allowed α interval, as in [`solve_sinh_over_alpha`].
     pub fn goswami(
         half_period: f64,
         omega_ref: f64,
@@ -155,7 +170,7 @@ impl ChirpSchedule {
     }
 
     /// Construct a 3-harmonic Goswami `DeformedCosineSinh3` schedule matched to
-    /// the instanton barrier-core width `J(0) = τ_core = π √3 / ω_ref`.
+    /// the requested `J(0) = π √3 / ω_ref` within the range of [`solve_sinh_over_alpha`].
     pub fn goswami_harmonic3(
         half_period: f64,
         omega_ref: f64,
@@ -193,7 +208,7 @@ impl ChirpSchedule {
     }
 
     /// Construct an undeformed `BarrierSinh` schedule (`δ_1 = δ_2 = 0`) matched
-    /// to the same instanton barrier-core width `J(0) = τ_core = π √3 / ω_ref`.
+    /// to `J(0) = π √3 / ω_ref` within the range of [`solve_sinh_over_alpha`].
     pub fn barrier_sinh_matched(half_period: f64, omega_ref: f64) -> Result<Self, SaddleError> {
         if !(half_period.is_finite()
             && half_period > 0.0
@@ -2185,6 +2200,25 @@ pub fn goswami_factor_two_moment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hyperbolic_match_resolves_small_exponents_and_saturates_at_both_ends() {
+        let t = f64::EPSILON;
+        let small = solve_sinh_over_alpha(1.0 + t);
+        assert!(small > 0.0);
+        assert!((small / (6.0 * t).sqrt() - 1.0).abs() <= t);
+        for target in [1.000001, 1.0001, 1.01, 2.0, 100.0, 1.0e18] {
+            let a = solve_sinh_over_alpha(target);
+            assert!((a.sinh() / (a * target) - 1.0).abs() < 32.0 * t);
+        }
+        assert_eq!(solve_sinh_over_alpha(1.0), 0.0);
+        assert_eq!(solve_sinh_over_alpha(f64::INFINITY), 50.0);
+        assert!(solve_sinh_over_alpha(f64::NAN).is_nan());
+        let short = ChirpSchedule::goswami(1.0, 1.0, 0.25, 0.05).unwrap();
+        assert_eq!(short.jacobian(0.0), 0.7);
+        let (_, mid, _) = ChirpSchedule::deformed_cosine_phase3(0.5, 0.2, 0.1, 0.3);
+        assert!((mid - 1.1).abs() < 2.0 * t);
+    }
 
     #[test]
     fn chirped_cosine_hill_matches_cubic_bounce_gelfand_yaglom_and_spectrum() {

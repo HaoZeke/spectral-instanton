@@ -4,6 +4,23 @@ The notes are built from `newsfragments/` with towncrier.
 
 <!-- towncrier release notes start -->
 
+## spectral-instanton 0.13.0 (2026-12-12)
+
+### Features
+
+- Add `set_chord_hessian_carry`: a chord Newton then builds its first factor from the Hessians the previous solve measured on the same nodes at the same period. The refinement that precedes the determinant needs no sweep of its own, and a carried factor whose step is rejected or contracts by less than a half is replaced by a measured one. On H + CH4 at 150 K a rate calculation makes 1,170 fewer Hessian products (36,329 gradient equivalents instead of 39,710); with `set_root_predictor`, `set_orbit_secant_jacobian` and `set_hill_interpolation` it takes 21,122 instead of 24,503, and 100 K takes 42,538 instead of 49,247. `ln κ` stays within the stated bar. Off by default.
+- Add `set_root_predictor`: a saddle-seeded continuation then steps the odd cosines of each rung along their tangent in `sqrt(β − β_c)` instead of in `β`, since past the crossover the bounce amplitude grows as that root and a `β`-linear step overshoots it by `(u₁ + u₀) / (2u₀)`. On H + CH4 the first rung at 150 K takes 9 Newton steps instead of 30 (27,492 gradient equivalents instead of 37,919; 22,884 with `set_hill_interpolation`), and 100 K takes 55,895 instead of 100,708. `ln κ` stays within the stated bar. Off by default.
+- The Hill stage of `uniform_ln_kappa_refined` now takes the Cartesian Hessians that the bordered Jacobian of the final orbit index measured on the same orbit, and measures only the remaining Hill nodes. On H + CH4 at 150 K this removes 2,322 Hessian-vector products (37,919 gradient equivalents instead of 42,563), and with `set_hill_interpolation` the Hill stage needs no new Hessians (33,311). `ln κ` moves at rounding level. An orbit that is corrected after its index is taken, as at 300 K, is unaffected. `set_hill_hessian_reuse(false)` restores the previous measurement.
+
+### Fixes
+
+- The tests that enter a `BlasThreadScope` now hold the lock of the H + CH4 tests. The scope changes the BLAS thread count of the whole process, and a factorization running on another test thread at that moment returned a wrong determinant, which failed `cbe_rates_keep_the_100_and_150_kelvin_certificates` in about one full run in eight. The scope's documentation now states that it must not be entered while another thread is inside BLAS.
+
+### Changed
+
+- A rate calculation that continues from a seed period no longer refines the seed orbit for a determinant. The seed only starts the continuation, so it is carried as a predictor and the determinant refinement is left to the last rung. A solve that starts at the requested period is unchanged.
+
+
 ## spectral-instanton 0.12.0 (2026-12-11)
 
 ### Features

@@ -33248,6 +33248,120 @@ mod tests {
         }
     }
 
+    /// A collinear three-atom saddle on the linear triatomic surface.
+    ///
+    /// The rigid count is three translations and two rotations, leaving four
+    /// internal modes on the nine-coordinate saddle. The axial principal
+    /// moment vanishes while the two transverse moments equal `360_000`, so
+    /// the rank-2 log inertia equals `2 ln 360_000` and the cold rate keeps
+    /// a finite `ln kappa` and rotational partition.
+    #[test]
+    fn collinear_triatomic_cold_rate_keeps_five_rigid_modes_and_a_finite_partition(
+    ) -> Result<(), SiError> {
+        let heavy = 20_000.0;
+        let light = crate::doublewell::AMU_IN_ELECTRON_MASSES * 1.007_825_03;
+        let atom_masses = [heavy, light, heavy];
+        let masses = cartesian_masses(&atom_masses);
+        let half_span = 3.0_f64;
+        let x_ts = vec![-half_span, 0.0, 0.0, 0.0, 0.0, 0.0, half_span, 0.0, 0.0];
+        let expected_moment = 2.0 * heavy * half_span * half_span;
+        let expected_log_inertia = 2.0 * expected_moment.ln();
+
+        let model = rotor_model(&x_ts, &masses)?;
+        assert_eq!(model.kind, RotorKind::Linear);
+        assert_eq!(model.rotations(), 2);
+        assert!(
+            model.log_inertia.is_finite(),
+            "rotational factor {}",
+            model.log_inertia
+        );
+        let axes = model.generator_axes();
+        assert_eq!(axes.len(), 2);
+        for axis in axes {
+            let norm_sq = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+            assert!((norm_sq - 1.0).abs() <= 1.0e-12, "unit axis {axis:?}");
+            assert!(
+                axis[0].abs() <= 1.0e-12,
+                "axial component in generator {axis:?}"
+            );
+        }
+        let axis_dot = axes[0][0] * axes[1][0] + axes[0][1] * axes[1][1] + axes[0][2] * axes[1][2];
+        assert!(
+            axis_dot.abs() <= 1.0e-12,
+            "non-orthogonal rotation axes {axes:?}"
+        );
+
+        let inertia = spectral::inertia_tensor(&x_ts, &atom_masses);
+        let (values, _) = linalg::eigh(&inertia, 3)?;
+        assert!(values[0] <= values[1] && values[1] <= values[2]);
+        let floor = inertia_roundoff_floor(expected_moment)?;
+        assert!(
+            values[0].abs() <= floor,
+            "axial moment {} floor {floor}",
+            values[0]
+        );
+        assert!(
+            (values[1] - expected_moment).abs() <= floor
+                && (values[2] - expected_moment).abs() <= floor,
+            "transverse moments ({}, {}) expected {expected_moment} floor {floor}",
+            values[1],
+            values[2]
+        );
+        assert!(
+            (model.log_inertia - expected_log_inertia).abs()
+                <= 16.0 * f64::EPSILON * expected_log_inertia.abs(),
+            "rank-2 log inertia {} expected {expected_log_inertia}",
+            model.log_inertia
+        );
+        let det3 = spectral::log_abs_det3(&inertia);
+        assert!(
+            matches!(det3, Err(SiError::SingularDeterminant { .. })),
+            "3x3 log determinant of a collinear inertia tensor must be singular, got {det3:?}"
+        );
+
+        let mut pes = LinearTriatomic::new();
+        let e_ts = pes.evaluate(&x_ts, 1, 9, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: true,
+            periodic: false,
+        };
+        assert!(spectral::molecule_is_linear(&x_ts, &masses)?);
+        let rigid = system_rigid_modes(&system)?;
+        assert_eq!(
+            (rigid.translations, rigid.rotations, rigid.count()),
+            (3, 2, 5)
+        );
+        let (eckart_q, _, _) = spectral::eckart_basis(&x_ts, &masses)?;
+        assert_eq!(eckart_q.len() / x_ts.len(), 5);
+        let saddle = saddle_for_system(&mut pes, &system)?;
+        assert_eq!(saddle.values.len(), 4);
+        assert_eq!(
+            saddle.values.iter().filter(|value| **value < 0.0).count(),
+            1
+        );
+        assert_eq!(
+            saddle.values.iter().filter(|value| **value > 0.0).count(),
+            3
+        );
+
+        let beta = 1.0 / (spectral::KB_DEFAULT * 150.0);
+        let mut options = ColdOptions::default();
+        options.certify.strict = true;
+        let rate = cold_ln_kappa_with_options(&mut pes, &system, beta, options)?;
+        assert!(rate.log_kappa.is_finite(), "ln kappa {}", rate.log_kappa);
+        assert!(
+            rate.log_rot.is_finite(),
+            "rotational partition {}",
+            rate.log_rot
+        );
+        assert!(rate.bar.is_finite() && rate.bar >= 0.0, "bar {}", rate.bar);
+        assert_certified(&rate, 1);
+        Ok(())
+    }
+
     #[test]
     fn collinear_triatomic_cold_rate_is_orientation_invariant() -> Result<(), SiError> {
         let heavy = 20_000.0;

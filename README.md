@@ -5,12 +5,12 @@ reaction rates. It represents the instanton orbit as a dealiased cosine
 series in imaginary time, solves for it with Newton's method, and scores
 the fluctuations around it with a Hill determinant. The result is `ln κ`,
 the logarithm of the ratio of the instanton rate to quantum harmonic
-transition-state theory, with a stopping bar on every number it reports.
+transition-state theory. A separate numerical estimate describes convergence
+of the orbit and fluctuation determinant.
 
-The repository holds two Rust crates. The manuscript that describes the
-method, its records and the scripts that produced them are kept in a
-separate paper repository, `HaoZeke/spectral_instanton_jcp`, which pins
-the revision of this repository its records came from.
+The [reproducibility package](https://github.com/HaoZeke/spectral_instanton_repro)
+maps the measured results to solver tags and contains the Python references,
+the Snakemake workflow and the record checksums.
 
 | Path | What it is |
 |---|---|
@@ -115,8 +115,7 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
 - [Changelog](CHANGELOG.md).
 - [`crates/generic-pes-rate`](crates/generic-pes-rate/README.md): the
   bead-space companion crate.
-- The paper repository `HaoZeke/spectral_instanton_jcp`: building the
-  manuscript and regenerating its records.
+- [Reproduce the benchmark tables and figures](https://github.com/HaoZeke/spectral_instanton_repro).
 
 ## Tests
 
