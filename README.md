@@ -7,7 +7,9 @@ This repository contains the numerical source releases for the comparison of cos
 
 ## Versions
 
-Use `jcp-2026.2` for the corrected solver. The terminal orbit is refined on its retained grid before computing its index and tangent. A chord step uses a coarser curvature grid, while the residual is checked on the full grid. The periodic QR calculation separates expanding from contracting directions before multiplying ill-conditioned blocks. Reported numerical estimates remain conditional on the convergence and conditioning checks of each calculation.
+Use `jcp-2026.3` for the methane benchmark with curvature interpolation, continuation in the square root of the distance from crossover, secant updates and reuse of the chord Hessians. These options are disabled by default. The chord step can reuse a factor built from Hessians on the same grid at the same period. Convergence is checked with the residual evaluated on the current orbit.
+
+Use `jcp-2026.2` for the three-temperature refinement benchmark. The terminal orbit is refined on its retained grid before computing its index and tangent. A chord step uses a coarser curvature grid, while the residual is checked on the full grid. The periodic QR calculation separates expanding from contracting directions before multiplying ill-conditioned blocks. Reported numerical estimates remain conditional on the convergence and conditioning checks of each calculation.
 
 Use `jcp-2026.1` to reproduce the original call profiles, `v0.11.0` for the single-core comparison and `v0.7.0` for the reference ring ladder. The independent replay in the workflow records both nominal and matched inverse temperatures for the coupled double well. A timing and its accuracy belong to the same solver, input and hardware configuration.
 
