@@ -1,10 +1,25 @@
 # Spectral instanton
 
-Tag `jcp-2026.1` contains the solver and reference tests for this version of the tunneling-factor calculations by Rohit Goswami. The [reproducibility package](https://github.com/HaoZeke/spectral_instanton_repro) maps each benchmark to its version. The current call-count comparison uses `jcp-2026.1`.
+This repository contains the numerical source releases for the comparison of cosine instantons, Hill determinants and ring polymers. The [reproduction workflow](https://github.com/HaoZeke/spectral_instanton_repro) maps each calculation to a tag and supplies the numerical records.
 
-* [spectral-instanton](crates/spectral-instanton) approximates a periodic orbit with cosines and evaluates fluctuations with a Hill determinant.
-* [generic-pes-rate](crates/generic-pes-rate) supplies a companion implementation in bead coordinates.
+* [spectral-instanton](crates/spectral-instanton) represents a periodic orbit with cosines and evaluates fluctuations with a Hill determinant.
+* [generic-pes-rate](crates/generic-pes-rate) implements an independent calculation in bead coordinates.
 
-The two crates have separate Cargo lockfiles. Build on Linux with Rust, CMake, BLAS and LAPACK. The reference checks also use NumPy, SciPy and mpmath. From either crate directory run `cargo test --release --locked`. For the methane surface use the Fortran sources and instructions in the reproducibility package. Historical versions refer to a locally built shared library. Compiled libraries are excluded from these source snapshots.
+## Versions
 
-All Rust and Fortran code, test fixtures and dependency manifests are retained from the corresponding solver tag. The release tree contains only the two crates, their checks, licenses and release metadata. Documentation links point to the numerical workflow. The [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE) license applies at your option, subject to the notices in the third-party sources.
+Use `jcp-2026.2` for the corrected solver. The terminal orbit is refined on its retained grid before computing its index and tangent. A chord step uses a coarser curvature grid, while the residual is checked on the full grid. The periodic QR calculation separates expanding from contracting directions before multiplying ill-conditioned blocks. Reported numerical estimates remain conditional on the convergence and conditioning checks of each calculation.
+
+Use `jcp-2026.1` to reproduce the original call profiles, `v0.11.0` for the single-core comparison and `v0.7.0` for the reference ring ladder. The independent replay in the workflow records both nominal and matched inverse temperatures for the coupled double well. A timing and its accuracy belong to the same solver, input and hardware configuration.
+
+## Build and check
+
+Each crate has its own Cargo lockfile. On Linux, supply a Rust toolchain, C and Fortran compilers, CMake, BLAS and LAPACK. The reference checks also use NumPy, SciPy and mpmath. The methane feature builds the bundled surface. From `crates/spectral-instanton` run
+
+```console
+cargo build --locked --release --all-targets --features cbe-surface
+cargo test --locked --release --features cbe-surface
+```
+
+From `crates/generic-pes-rate` run `cargo test --locked --release`. Consult the crate documentation for optional external potential libraries. No compiled shared objects are distributed.
+
+The [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE) license applies at your option, subject to the notices in the third-party sources. The Corchado--Bravo--Espinosa-García surface includes its [upstream notice](crates/spectral-instanton/cbe-surface/pot/license_MIT.txt).
