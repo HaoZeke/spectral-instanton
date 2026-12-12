@@ -739,6 +739,7 @@ fn from_saddle<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
     tol: f64,
+    target: OrbitTarget,
 ) -> Result<CosineSolve, SiError> {
     eprintln!("from saddle at beta {beta:.5e}");
     let amp = bracket_amplitude(x_ts, mode, masses, beta, rayleigh, pes, counter, tol)?;
@@ -751,11 +752,7 @@ fn from_saddle<P: Pes>(
         motion,
         pes,
         counter,
-        ConvergenceCriteria {
-            e_ts,
-            tol,
-            target: OrbitTarget::Direct,
-        },
+        ConvergenceCriteria { e_ts, tol, target },
     )
 }
 
@@ -1064,6 +1061,7 @@ fn orbit_from_saddle<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
     tol: f64,
+    target: OrbitTarget,
 ) -> Result<Instanton, SiError> {
     let CosineSolve {
         coeff,
@@ -1072,7 +1070,7 @@ fn orbit_from_saddle<P: Pes>(
         tangent,
         newton,
     } = from_saddle(
-        x_ts, e_ts, rayleigh, mode, masses, motion, beta, pes, counter, tol,
+        x_ts, e_ts, rayleigh, mode, masses, motion, beta, pes, counter, tol, target,
     )?;
     if index != 1 {
         let found = usize::try_from(index)
@@ -1384,8 +1382,25 @@ fn find_instanton_any_index<P: Pes>(
     let seed_beta =
         instanton_seed_beta_counted(x_ts, rayleigh, mode, masses, beta, pes, counter, tol)?;
     eprintln!("crossover beta {beta_c:.5e}; seed beta {seed_beta:.5e}; target beta {beta:.5e}");
+    // A seed below the requested period only starts the continuation: its
+    // determinant is never read, so a rate calculation carries it as a
+    // predictor and leaves the determinant refinement to the last rung.
+    let seed_target = match goal {
+        SaddleGoal::Rate if seed_beta < beta => OrbitTarget::Predictor,
+        _ => OrbitTarget::Direct,
+    };
     let mut orbit = orbit_from_saddle(
-        x_ts, e_ts, rayleigh, mode, masses, motion, seed_beta, pes, counter, tol,
+        x_ts,
+        e_ts,
+        rayleigh,
+        mode,
+        masses,
+        motion,
+        seed_beta,
+        pes,
+        counter,
+        tol,
+        seed_target,
     )?;
     if seed_beta < beta {
         let (rung_tol, endpoint) = match goal {
@@ -1727,7 +1742,17 @@ pub(crate) fn solve_orbit_any_index<P: Pes>(
             // The direct solve first, whatever its index; when it fails, the
             // continuation from half beta, which on a surrogate costs nothing.
             match from_saddle(
-                x_ts, e_ts, rayleigh, mode, masses, motion, beta, pes, counter, tol,
+                x_ts,
+                e_ts,
+                rayleigh,
+                mode,
+                masses,
+                motion,
+                beta,
+                pes,
+                counter,
+                tol,
+                OrbitTarget::Direct,
             ) {
                 Ok(CosineSolve {
                     coeff,
