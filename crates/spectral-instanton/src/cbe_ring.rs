@@ -599,10 +599,12 @@ pub fn ring_rung(
     ))
 }
 
-/// Interval for `ln κ(∞)` from the even-power tail of a doubling ladder.
+/// Conditional extrapolation interval for `ln κ(∞)` on a doubling ladder.
 ///
-/// The tail after the last difference `D` is `D r / (1 − r)`, with `r`
-/// between `1/4` and the last observed ratio of successive differences.
+/// Each endpoint sums the geometric tail `D r / (1 − r)` from the final
+/// difference `D`. Enclosure requires every subsequent difference ratio
+/// to lie between `1/4` and the last observed ratio. A contracting final
+/// step alone cannot establish this assumption.
 pub fn even_power_bracket(log_kappa: &[f64]) -> Result<(f64, f64, f64), SiError> {
     let n = log_kappa.len();
     if n < 3 {
