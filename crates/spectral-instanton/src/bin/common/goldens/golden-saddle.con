@@ -1,0 +1,22 @@
+refined saddle E=-123.4567890123 Ha
+{"con_spec_minor":1,"con_spec_version":3,"units":{"energy":"eV","length":"angstrom","mass":"amu"}}
+18.123456789012344 20.0 1.23456789e-7
+90.0 90.0 90.0
+
+
+4
+2 1 1 1
+1.007825 14.0067 15.9999 28.0855
+H
+Coordinates of Component 1
+0.1 -0.0 1e-12 7 0
+1.2345678901234567 -3.141592653589793 12.0 0 2
+N
+Coordinates of Component 2
+9.8 1.007825 14.0067 0 1
+O
+Coordinates of Component 3
+1e-8 90.0 28.0855 7 3
+Si
+Coordinates of Component 4
+7.5 8.5 9.5 0 4

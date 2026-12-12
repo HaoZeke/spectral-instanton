@@ -1,0 +1,25 @@
+[package]
+name = "generic-pes-rate"
+version = "0.1.0"
+edition = "2021"
+authors = ["Rohit Goswami <rgoswami@ieee.org>"]
+description = "Finite-bead ring-polymer instanton rate for a caller-supplied potential"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/lode-org/spectral-instanton"
+homepage = "https://github.com/lode-org/spectral-instanton"
+keywords = ["instanton", "ring-polymer", "tunnelling", "rate-theory", "chemistry"]
+categories = ["science", "mathematics"]
+rust-version = "1.89"
+# Git-pinned dependencies cannot be published to crates.io.
+publish = false
+
+[dependencies]
+gauss-jacobi-quad = { git = "https://github.com/HaoZeke/GaussJacobiQuad.git", rev = "eb7c8b713da5f25cb151b96e07fdf0d1c20e51ec", default-features = false, features = ["spectral"] }
+ndarray = "0.17"
+rgsaddle = { git = "https://github.com/OmniPotentRPC/rgsaddle", rev = "436858cb2c07147a0647feb33318166aa5705992", default-features = false, features = ["faer"] }
+# Rev pin for rgsaddle 436858cb2c07147a0647feb33318166aa5705992 (feat/el15 merge, OmniPotentRPC/rgsaddle PR 229).
+rustfft = "6.2"
+
+[lib]
+path = "src/lib.rs"

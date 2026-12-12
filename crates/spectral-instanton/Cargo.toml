@@ -1,0 +1,195 @@
+[package]
+name = "spectral-instanton"
+version = "0.4.4"
+edition = "2021"
+authors = ["Rohit Goswami <rgoswami@ieee.org>"]
+description = "Spectral instanton: cosine Galerkin orbit and Hill fluctuation ratio"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/lode-org/spectral-instanton"
+homepage = "https://github.com/lode-org/spectral-instanton"
+keywords = ["instanton", "tunnelling", "rate-theory", "chemistry", "spectral"]
+categories = ["science", "mathematics", "command-line-utilities"]
+rust-version = "1.89"
+# Git-pinned dependencies cannot be published to crates.io.
+publish = false
+
+[dependencies]
+dlpk = { version = "0.1.5", features = ["ndarray"] }
+eindir-core = { version = "0.6.0", git = "https://github.com/HaoZeke/eindir.git", rev = "f3c42130bb389ba6cd6e4cfdc8b2e182f4a764e9", features = ["capi"] }
+gauss-jacobi-quad = { git = "https://github.com/HaoZeke/GaussJacobiQuad.git", rev = "eb7c8b713da5f25cb151b96e07fdf0d1c20e51ec", default-features = false, features = ["spectral"] }
+lapack = "0.19"
+libc = "0.2"
+libm = "=0.2.16"
+libloading = "0.8"
+rayon = "1.12.0"
+# 81f0a09 is linkcell main, package 0.4.3, with the Hilbert partition.
+linkcell = { version = "=0.4.3", git = "https://github.com/d-SEAMS/linkcell", rev = "81f0a09ad6ddff943eeff7d646911f3be06a2101", default-features = false }
+minimage = { version = "=0.2.3", default-features = false, features = ["capi"] }
+# minimage stays on 0.2.3, which satisfies linkcell's 0.2 requirement.
+# b36fec64 is readcon-core 0.25.1 (CON spec v4 + ReadCon.capnp).
+readcon-core = { git = "https://github.com/lode-org/readcon-core.git", rev = "b36fec64344dc30e434dcc0afda2c3d36e30d9a3", default-features = false }
+# IEEE 1788.1 binary64 intervals with exact directed rounding; 0.2 needs rustc 1.89.
+maryada = "=0.2.1"
+ndarray = "0.17"
+# 205bb303 is rgmin develop on 0.7.0 with the public secant updates.
+rgmin = { version = "=0.7.0", git = "https://github.com/OmniPotentRPC/rgmin", rev = "205bb30342bb9e6284fd34cc6c4ebe6f09c6f4d1", default-features = false }
+# 597e48a3 is public rgmin develop with the restarted flexible GMRES kit,
+# used for rgmin::krylov and chirp AAA pole fits. The optimizers stay on the rgmin pin above.
+rgmin-krylov = { package = "rgmin", version = "=0.8.0", git = "https://github.com/OmniPotentRPC/rgmin", rev = "597e48a36d81477b64d12068787f8c357c0982de", default-features = false }
+# Multidimensional Laplace / INLA CCD / PSIS / Slice+Bridge quadrature (rgmin::laplace_quad).
+rgmin-laplace = { package = "rgmin", version = "=1.1.1", git = "https://github.com/OmniPotentRPC/rgmin", tag = "v1.1.1", default-features = false }
+rgsaddle = { git = "https://github.com/OmniPotentRPC/rgsaddle", rev = "436858cb2c07147a0647feb33318166aa5705992", default-features = false, features = ["faer"] }
+# Rev pin for rgsaddle 436858cb2c07147a0647feb33318166aa5705992 (feat/el15 merge, OmniPotentRPC/rgsaddle PR 229).
+rgpot-core = { git = "https://github.com/OmniPotentRPC/rgpot", rev = "d8b35c25402a56c2f0cd9ccb3c0d95693be7723d", default-features = false, features = ["engine"] }
+rustfft = "6.2"
+twofloat = "0.8.4"
+clap = { version = "4.6.9", features = ["derive"] }
+capnp = { version = "0.20", optional = true }
+sha2 = "0.10"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.1"
+csv = "1.4.0"
+pyo3 = { version = "0.30.1", features = ["extension-module"], optional = true }
+# LGPL-3.0-or-later through GMP and MPFR. The `default = []` build uses
+# the `f64` path. `certify-mpfr` links `rug`.
+rug = { version = "1.30.0", default-features = false, features = ["float"], optional = true }
+
+[build-dependencies]
+capnpc = { version = "0.20", optional = true }
+
+# rgsaddle's crates.io eindir-core 0.6.0 and this crate's eindir-core git pin
+# must resolve to one revision so the C ABI is linked once.
+[patch.crates-io]
+eindir-core = { git = "https://github.com/HaoZeke/eindir.git", rev = "f3c42130bb389ba6cd6e4cfdc8b2e182f4a764e9" }
+
+[features]
+default = []
+con = []
+capnp-wire = ["dep:capnp", "dep:capnpc"]
+# MPFR intervals for the CoupledWell Chebyshev HVP. Pulls in LGPL-3.0-or-later
+# rug. Building it needs m4, make, and a C compiler for gmp-mpfr-sys.
+certify-mpfr = ["dep:rug"]
+# Named adapters for an rgpot CPMD evaluator and a gpridge GP mean.
+rgpot = []
+gpridge = []
+# Real-line Kemble rate from an instanton family, refused unless its
+# log-density is unimodal on the sampled energies. Opt-in.
+thimble = []
+rayon = []
+openmp = []
+mpi = []
+dlpack = []
+cuda = []
+hpc = ["rayon", "openmp", "mpi", "dlpack", "cuda", "capnp-wire"]
+pyo3 = ["dep:pyo3"]
+# Build the H + CH4 (CBE) surface library into OUT_DIR with python3 and
+# gfortran, from the potential sources in the repository checkout. Tests that
+# need that surface are ignored without it.
+cbe-surface = []
+
+[lib]
+name = "spectral_instanton"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "spectral-instanton"
+path = "src/bin/spectral-instanton.rs"
+
+[[bin]]
+name = "si-gpridge-cbe"
+path = "src/bin/si_gpridge_cbe.rs"
+required-features = ["gpridge"]
+
+[[bin]]
+name = "si-gpridge-local"
+path = "src/bin/si_gpridge_local.rs"
+required-features = ["gpridge"]
+
+[[bin]]
+name = "si-gpridge-cpmd"
+path = "src/bin/si_gpridge_cpmd.rs"
+required-features = ["con", "gpridge"]
+
+[[bin]]
+name = "si-cpmd-point"
+path = "src/bin/si_cpmd_point.rs"
+required-features = ["con"]
+
+[[bin]]
+name = "si-same-host"
+path = "src/bin/si_same_host.rs"
+
+[[bin]]
+name = "si-kink-kappa"
+path = "src/bin/si_kink_kappa.rs"
+
+[[bin]]
+name = "si-prefactor-hill"
+path = "src/bin/si_prefactor_hill.rs"
+
+[[bin]]
+name = "si-anharm-table"
+path = "src/bin/si_anharm_table.rs"
+
+[[bin]]
+name = "si-quantum-eckart"
+path = "src/bin/si_quantum_eckart.rs"
+
+[[bin]]
+name = "si-rpipc-scoreboard"
+path = "src/bin/si_rpipc_scoreboard.rs"
+
+[[bin]]
+name = "si-net-saddle"
+path = "src/bin/si_net_saddle.rs"
+
+[[bin]]
+name = "si-goswami-factor"
+path = "src/bin/si_goswami_factor.rs"
+
+[[bin]]
+name = "si-uniform-crossover"
+path = "src/bin/si_uniform_crossover.rs"
+
+[[bin]]
+name = "si-morse-index"
+path = "src/bin/si_morse_index.rs"
+
+[[bin]]
+name = "si-hill-oracle"
+path = "src/bin/si_hill_oracle.rs"
+
+[[bin]]
+name = "si-malonaldehyde-rgpot"
+path = "src/bin/si_malonaldehyde_rgpot.rs"
+required-features = ["con"]
+
+[[bin]]
+name = "si-acc1x"
+path = "src/bin/si_acc1x.rs"
+
+[[bin]]
+name = "si-hpc-scaling"
+path = "src/bin/si_hpc_scaling.rs"
+required-features = ["capnp-wire"]
+
+[[test]]
+name = "nq_max_cli"
+path = "tests/nq_max_cli.rs"
+required-features = ["con", "gpridge"]
+
+[[example]]
+name = "gpridge_batch_hessian"
+path = "examples/gpridge_batch_hessian.rs"
+required-features = ["gpridge"]
+
+[[example]]
+name = "surface_rates"
+test = true
+crate-type = ["cdylib"]
+
+[dev-dependencies]
+serde_json = "1.0.154"

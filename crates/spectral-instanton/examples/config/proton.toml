@@ -1,0 +1,14 @@
+schema_version = 1
+temperatures = [150.0]
+strictness = "certified"
+kb_convention = "pre_codata"
+
+[system]
+name = "coupled proton-transfer toy"
+molecule = false
+
+[pes]
+kind = "proton"
+
+[output]
+format = "json"

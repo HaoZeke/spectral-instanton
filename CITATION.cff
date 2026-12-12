@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "Please cite the software and its accompanying benchmark data."
+type: software
+title: "spectral-instanton"
+version: "v0.4.4"
+license: [MIT, Apache-2.0]
+repository-code: "https://github.com/HaoZeke/spectral-instanton"
+authors:
+  - family-names: Goswami
+    given-names: Rohit
+    email: rgoswami@ieee.org
+    orcid: "https://orcid.org/0000-0002-2393-8056"
+    affiliation: "TurtleTech ehf., Reykjavik, Iceland"
+references:
+  - type: data
+    title: "Reproducibility package for dealiased and chirped cosine instantons"
+    doi: "10.5281/zenodo.25122920"
+    authors:
+      - family-names: Goswami
+        given-names: Rohit

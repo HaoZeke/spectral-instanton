@@ -1,0 +1,93 @@
+# spectral-instanton
+
+Rust port of the cosine instanton. The hot path does not call Python.
+v1 is serial: one core, and a threaded BLAS pinned to one thread, so a paper
+wall stays a serial wall. `Pes::evaluate` is the batch a device surface can
+own later (rsx, or CPMD through rgpot). The cosine Jacobian is the dense
+contraction in `galerkin`.
+
+Build with a system LAPACK and BLAS (`liblapack-dev` on Debian). The
+[installation page](../../docs/src/install.md) lists every prerequisite and
+the cargo features.
+
+```
+cargo test --release --test parity
+```
+
+The H + CH4 parity test is ignored unless the crate is built with
+`--features cbe-surface` (which needs `python3` and `gfortran`).
+
+For the configuration-driven `spectral-instanton rate|orbit|scan` CLI,
+JSON/CSV schemas, rgpot/gpridge setup, and Python bindings, see
+[QUICKSTART.md](QUICKSTART.md).
+
+## Calling it
+
+`Pes::evaluate` is Python `pes(xs, deriv)`.
+
+- `xs` is row-major `(n_geom, n_dof)`
+- `deriv` is 0, 1, or 2
+- the gradient is dV, not the force
+- the Hessian is `(n_geom, n_dof, n_dof)`
+
+```rust
+use spectral_instanton::{
+    find_instanton, hill_log_ratio, action_tolerance, CallCounter, Pes,
+};
+
+fn orbit<P: Pes>(pes: &mut P, x_ts: &[f64], e_ts: f64, h_ts: &[f64],
+                 mode: &[f64], masses: &[f64], beta: f64) {
+    let mut counter = CallCounter::default();
+    let inst = find_instanton(
+        x_ts, e_ts, h_ts, mode, masses, beta, pes, &mut counter,
+        action_tolerance(),
+    ).unwrap();
+    let _kept = (inst.coeff, hill_log_ratio);
+}
+```
+
+`DoubleWell` is the quartic `V0 (x^2/x0^2 - 1)^2`. `spectral_splitting`
+scores the kink the way `run_doublewell.py` of the reproducibility package does.
+
+`CbePes::open` loads `cbe_eval` from the i-PI 3.3.1 CH4+H library.
+`spectral_kappa` is the analytic-gradient path of `bench_cbe_fast.py` in the reproducibility package.
+The Fortran common block is not re-entrant.
+
+## Cold checkpoint
+
+`write_cold_ladder_checkpoint` replaces one SICD file with the finite rates
+of a ladder prefix. `read_cold_ladder_checkpoint` returns those rates and
+refuses a bad checksum, a different model digest, or a different system.
+
+`cold_ladder_checkpoint` writes an SICD file after every station, including
+a station that came back as an error. `cold_ladder_resume` returns those
+stored rows and solves the rest, then replaces the file again. The format,
+the version checksum, and the refusal rules are in
+`docs/measurements/cold-checkpoint.md`.
+
+## Stack
+
+`find_instanton` is the host. `newton_cc` takes the full bordered step and
+keeps a kinetic floor of one quarter. It does not call `rgmin` Newton.
+`cartesian_lbfgs_steps` is L-BFGS on Cartesian coordinates, off that wall.
+
+Periodic pairs are `linkcell::pairs_within`, then `Cell::dist2_shifted`
+on the image the row already carries. A bare difference is
+`Cell::displacement` after `to_restricted` and `reduce_tilts`.
+`RgpotForcePes` turns an rgpot force into deriv 0 and 1 by storing minus
+the force. deriv 2 is an analytic Hessian, the CBE difference, or
+`rgsaddle::sparse_hessian`. `PesBand` implements `BandSurface::eval`
+and does not climb or follow a minimum mode.
+
+The domain cut is the Hilbert running count from seams-core
+`0fc9ec493afa2ad9ea9f9307160c15674f964cf5`. This crate does not open an
+MPI communicator.
+
+`linkcell` is git `81f0a09` (0.4.3) and `minimage` is the crates.io
+release 0.2.3, which satisfies the `minimage` 0.2 requirement of
+`linkcell`; `Cargo.toml` holds the pins.
+
+## Licence
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.

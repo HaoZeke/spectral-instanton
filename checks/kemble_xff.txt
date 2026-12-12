@@ -1,0 +1,10 @@
+morse_hbar2_gap 0
+morse_hbar3_gap -15*a**2*hbar**2*(hbar - 1)/16
+parabolic_difference 0
+second_order_difference 0
+eckart_wkb_difference 0
+cubic_closed_difference 0
+wkb_cubic_coefficient 0.0147262155638
+closed_cubic_coefficient 0.0147262155637
+hbar3_cubic_coefficient 0.0294524311274
+kemble_xff_ok

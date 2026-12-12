@@ -1,0 +1,26 @@
+[build-system]
+requires = ["maturin>=1.10,<2"]
+build-backend = "maturin"
+
+[project]
+name = "spectral-instanton"
+version = "0.2.0"
+requires-python = ">=3.9"
+authors = [{ name = "Rohit Goswami", email = "rgoswami@ieee.org" }]
+readme = "README.md"
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+description = "Configuration-driven spectral instanton rates"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
+
+[project.urls]
+Repository = "https://github.com/lode-org/spectral-instanton"
+
+[tool.maturin]
+features = ["pyo3", "gpridge"]
+module-name = "spectral_instanton"

@@ -1,0 +1,75 @@
+/// Energy, gradient, and Hessian counts, matching `CallCounter` in spectral.py.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallCounter {
+    pub energy: u64,
+    pub gradient: u64,
+    pub hessian: u64,
+}
+
+impl CallCounter {
+    pub fn add(&mut self, n: usize, deriv: u8) {
+        let n = n as u64;
+        self.energy += n;
+        if deriv >= 1 {
+            self.gradient += n;
+        }
+        if deriv >= 2 {
+            self.hessian += n;
+        }
+    }
+}
+
+/// Physical evaluation rows by phase and requested derivative, for one rate calculation.
+#[derive(Clone, Debug, Default)]
+pub struct SurfaceLedger(std::sync::Arc<std::sync::Mutex<[[u64; 4]; 5]>>);
+
+impl SurfaceLedger {
+    pub(crate) fn record(&self, phase: crate::Phase, operation: usize, rows: usize) {
+        let phase = match phase {
+            crate::Phase::Saddle => 0,
+            crate::Phase::Orbit => 1,
+            crate::Phase::Hill => 2,
+            crate::Phase::Surrogate => 3,
+        };
+        self.add(phase, operation, rows);
+    }
+
+    fn add(&self, phase: usize, operation: usize, rows: usize) {
+        self.0.lock().expect("surface ledger")[phase][operation] += rows as u64;
+    }
+
+    pub fn gradient_row(&self, phase: crate::Phase) {
+        self.record(phase, 1, 1);
+    }
+
+    pub fn preparation_gradient_row(&self) {
+        self.add(4, 1, 1);
+    }
+
+    /// Energy, force and dense Hessian requests are disjoint. Directional jets
+    /// are reported separately because they do not invoke a gradient backend.
+    pub fn json(&self) -> String {
+        let rows = self.0.lock().expect("surface ledger");
+        let phases = [
+            "seed",
+            "optimization",
+            "rate",
+            "surrogate",
+            "path_preparation",
+        ];
+        let mut calls = Vec::new();
+        let mut operations = Vec::new();
+        let mut total = 0;
+        for (phase, &[energy, gradient, hessian, jet]) in phases.iter().zip(rows.iter()) {
+            let count = energy + gradient + hessian;
+            total += count;
+            calls.push(format!(r#""{phase}":{count}"#));
+            operations.push(format!(r#""{phase}":{{"energy_only":{energy},"energy_gradient":{gradient},"energy_gradient_hessian":{hessian},"directional_jet":{jet}}}"#));
+        }
+        format!(
+            r#"{{"scope":"job","boundary":"potential_geometry","surface_calls":{{{},"quadrature":0,"dynamics":0,"total":{total}}},"operations":{{{}}}}}"#,
+            calls.join(","),
+            operations.join(",")
+        )
+    }
+}

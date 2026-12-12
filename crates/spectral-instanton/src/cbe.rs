@@ -1,0 +1,2941 @@
+//! H + CH4 on the CBE surface (`cbe_eval` from the i-PI 3.3.1 driver).
+//!
+//! The gradient is the NDER=1 Cartesian gradient. `H v` is the forward-mode
+//! dual of that gradient along `v`, not a finite-difference probe.
+//!
+//! Every handle shares one loaded library image, and `cbe_init` runs POTLIB's
+//! `PREPOT`, which rescales Fortran COMMON-block constants in place. A second
+//! initialisation under a live handle therefore corrupts the surface of both.
+//! [`CbePes::open`] refuses with [`SiError::SurfaceInUse`] while another handle
+//! is live; dropping that handle unloads the library, so the next open starts
+//! from a fresh image.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::counter::CallCounter;
+use crate::error::SiError;
+use crate::hill::{self, action_tolerance};
+use crate::newton::NewtonIterate;
+use crate::orbit::{self, Instanton};
+use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::spectral::{self, KB_DEFAULT};
+
+#[cfg(test)]
+pub(crate) struct PoisonTolerantMutex<T>(std::sync::Mutex<T>);
+
+#[cfg(test)]
+impl<T> PoisonTolerantMutex<T> {
+    pub(crate) const fn new(value: T) -> Self {
+        Self(std::sync::Mutex::new(value))
+    }
+
+    pub(crate) fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, T>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+}
+
+#[cfg(test)]
+pub(crate) static CBE_TEST_LOCK: PoisonTolerantMutex<()> = PoisonTolerantMutex::new(());
+
+/// Holds [`CBE_TEST_LOCK`] for a test that opens libcbe, whose `prepot()`
+/// common block is not re-entrant. The lock only serialises the library,
+/// so a panic in another holder does not invalidate it.
+#[cfg(test)]
+pub(crate) fn cbe_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    CBE_TEST_LOCK.lock().expect("CBE test lock")
+}
+
+// Pending rgpot #190/#192: DALTON_IN_ELECTRON_MASSES is not exported by pinned rgpot d8b35c25.
+pub const AMU: f64 = 1822.8885;
+pub const HESS_STEP: f64 = 1e-5;
+
+/// Modes the CBE Hill ratio drops: the phase mode plus the free nonlinear rotor
+/// of H+CH4 (`ATOM_AMU.len()` atoms).
+pub const HILL_REMOVE: usize = spectral::rigid_modes(
+    spectral::ExternalMotion::Molecule { linear: false },
+    ATOM_AMU.len(),
+)
+.with_phase();
+const ATOM_AMU: [f64; 6] = [1.00794, 12.0107, 1.00794, 1.00794, 1.00794, 1.00794];
+
+pub fn masses() -> Vec<f64> {
+    let mut m = Vec::with_capacity(18);
+    for a in ATOM_AMU {
+        let au = a * AMU;
+        m.push(au);
+        m.push(au);
+        m.push(au);
+    }
+    m
+}
+
+type CbeJet = unsafe extern "C" fn(
+    i32,
+    *const f64,
+    *const f64,
+    *mut f64,
+    *mut f64,
+    *mut f64,
+    *mut i64,
+    *mut f64,
+);
+
+static LIVE: AtomicBool = AtomicBool::new(false);
+
+/// Environment variable naming the H + CH4 surface library.
+pub const CBE_LIBRARY_ENV: &str = "SPECTRAL_INSTANTON_CBE_LIB";
+
+/// The library the `cbe-surface` feature built, when that feature is on.
+const CBE_LIBRARY_BUILT: Option<&str> = option_env!("SPECTRAL_INSTANTON_CBE_BUILT");
+
+/// Find the H + CH4 surface library at run time.
+///
+/// The surface is not part of a default build. The first of these that
+/// exists is used:
+///
+/// 1. the path in the `SPECTRAL_INSTANTON_CBE_LIB` environment variable (if
+///    the variable is set and the file is missing, that is an error and
+///    nothing else is tried);
+/// 2. the library built by the `cbe-surface` cargo feature, when the crate
+///    was compiled with it and that build directory still exists;
+/// 3. `build/libcbe.so` under the working directory or any directory above
+///    it, which is where the repository's own build command puts it;
+/// 4. `libcbe.so` beside the running executable.
+///
+/// # Errors
+///
+/// A runtime error that lists the places searched and how to build the
+/// library.
+pub fn locate_cbe_library() -> Result<std::path::PathBuf, SiError> {
+    use std::path::PathBuf;
+    if let Some(named) = std::env::var_os(CBE_LIBRARY_ENV) {
+        let path = PathBuf::from(named);
+        return if path.is_file() {
+            Ok(path)
+        } else {
+            Err(SiError::runtime(format!(
+                "{CBE_LIBRARY_ENV} names {}, which is not a file",
+                path.display()
+            )))
+        };
+    }
+    if let Some(built) = CBE_LIBRARY_BUILT.map(PathBuf::from) {
+        if built.is_file() {
+            return Ok(built);
+        }
+    }
+    if let Ok(start) = std::env::current_dir() {
+        for directory in start.ancestors() {
+            let candidate = directory.join("build").join("libcbe.so");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    if let Some(beside) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|directory| directory.join("libcbe.so")))
+    {
+        if beside.is_file() {
+            return Ok(beside);
+        }
+    }
+    Err(SiError::runtime(format!(
+        "the H + CH4 surface library libcbe.so was not found. Set {CBE_LIBRARY_ENV} to its path, \
+         put it at build/libcbe.so under the working directory, or build the crate with \
+         `--features cbe-surface` (needs python3 and gfortran)"
+    )))
+}
+
+/// The process's claim on libcbe, released when the handle drops.
+struct Claim;
+
+impl Claim {
+    fn take() -> Result<Self, SiError> {
+        LIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Claim)
+            .map_err(|_| SiError::SurfaceInUse {
+                surface: std::borrow::Cow::Borrowed("libcbe"),
+            })
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        LIVE.store(false, Ordering::Release);
+    }
+}
+
+pub struct CbePes {
+    eval: unsafe extern "C" fn(i32, *const f64, *mut f64, *mut f64, i32),
+    hvp: unsafe extern "C" fn(i32, *const f64, *const f64, *mut f64, *mut i64, *mut f64),
+    jet: Option<CbeJet>,
+    ops: Cell<u64>,
+    scale: Cell<f64>,
+    _lib: libloading::Library,
+    // Declared after `_lib`, so the library unloads before the claim is released.
+    _claim: Claim,
+}
+
+impl CbePes {
+    /// Cartesian dimension required by this registered surface.
+    pub fn dimension(&self) -> usize {
+        masses().len()
+    }
+
+    /// Load and initialise the library [`locate_cbe_library`] finds.
+    ///
+    /// # Errors
+    ///
+    /// The lookup error when no library is found, otherwise as [`Self::open`].
+    pub fn open_located() -> Result<Self, SiError> {
+        Self::open(&locate_cbe_library()?)
+    }
+
+    /// Load and initialise libcbe at `path`.
+    ///
+    /// # Errors
+    ///
+    /// [`SiError::SurfaceInUse`] while another `CbePes` is live in this
+    /// process; a runtime error when the library or a symbol does not load.
+    pub fn open(path: &std::path::Path) -> Result<Self, SiError> {
+        let claim = Claim::take()?;
+        let lib = unsafe { libloading::Library::new(path) }
+            .map_err(|e| SiError::runtime(format!("libcbe: {e}")))?;
+        let init: libloading::Symbol<unsafe extern "C" fn()> = unsafe { lib.get(b"cbe_init\0") }
+            .map_err(|e| SiError::runtime(format!("cbe_init: {e}")))?;
+        let eval: libloading::Symbol<
+            unsafe extern "C" fn(i32, *const f64, *mut f64, *mut f64, i32),
+        > = unsafe { lib.get(b"cbe_eval\0") }
+            .map_err(|e| SiError::runtime(format!("cbe_eval: {e}")))?;
+        let hvp_init: libloading::Symbol<unsafe extern "C" fn()> =
+            unsafe { lib.get(b"cbe_hvp_init\0") }
+                .map_err(|e| SiError::runtime(format!("cbe_hvp_init: {e}")))?;
+        let hvp: libloading::Symbol<
+            unsafe extern "C" fn(i32, *const f64, *const f64, *mut f64, *mut i64, *mut f64),
+        > = unsafe { lib.get(b"cbe_hvp\0") }
+            .map_err(|e| SiError::runtime(format!("cbe_hvp: {e}")))?;
+        let jet = unsafe { lib.get::<CbeJet>(c"cbe_jet".to_bytes_with_nul()) }
+            .ok()
+            .map(|symbol| *symbol);
+        let fortran_flush = unsafe {
+            lib.get::<unsafe extern "C" fn(*const i32)>(c"_gfortran_flush_i4".to_bytes_with_nul())
+        }
+        .ok()
+        .map(|symbol| *symbol);
+        let init_fn = *init;
+        let hvp_init = *hvp_init;
+        let eval = *eval;
+        let hvp = *hvp;
+        unsafe {
+            let null = libc::open(
+                b"/dev/null\0".as_ptr() as *const libc::c_char,
+                libc::O_WRONLY,
+            );
+            let s1 = libc::dup(1);
+            let s2 = libc::dup(2);
+            libc::dup2(null, 1);
+            libc::dup2(null, 2);
+            init_fn();
+            hvp_init();
+            if let Some(flush) = fortran_flush {
+                let stdout_unit = 6_i32;
+                flush(&stdout_unit);
+            }
+            libc::fflush(std::ptr::null_mut());
+            libc::dup2(s1, 1);
+            libc::dup2(s2, 2);
+            libc::close(s1);
+            libc::close(s2);
+            libc::close(null);
+        }
+        Ok(Self {
+            eval,
+            hvp,
+            jet,
+            ops: Cell::new(0),
+            scale: Cell::new(0.0),
+            _lib: lib,
+            _claim: claim,
+        })
+    }
+
+    /// `H v` from the forward-mode jet of the analytic gradient.
+    ///
+    /// The roundoff bar is `ops * eps * scale`, with `ops` the dual
+    /// operations in the evaluation and `scale` the larger of `|H v|` and
+    /// `|g|`.
+    pub fn directional(&self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+        let width = 6 * 3;
+        if x.len() != v.len() || x.is_empty() || x.len() % width != 0 {
+            return Err(SiError::value("CBE product length"));
+        }
+        let n = x.len() / width;
+        let mut hv = vec![0.0; x.len()];
+        let mut cubic = vec![0.0; x.len()];
+        let mut quartic = vec![0.0; x.len()];
+        let mut ops = 0i64;
+        let mut scale = 0.0;
+        let Some(jet) = self.jet else {
+            let value = self.product(x, v)?;
+            return Ok(DirectionalProduct {
+                value,
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: self.ops.get(),
+                scale: self.scale.get(),
+            });
+        };
+        unsafe {
+            jet(
+                n as i32,
+                x.as_ptr(),
+                v.as_ptr(),
+                hv.as_mut_ptr(),
+                cubic.as_mut_ptr(),
+                quartic.as_mut_ptr(),
+                &mut ops,
+                &mut scale,
+            );
+        }
+        if ops < 0 {
+            return Err(SiError::runtime("CBE product operation count wrapped"));
+        }
+        let ops = ops as u64;
+        self.ops.set(ops);
+        self.scale.set(scale);
+        let product = DirectionalProduct {
+            value: hv,
+            cubic,
+            quartic,
+            ops,
+            scale,
+        };
+        static PRINTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !PRINTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let bar = product.roundoff();
+            eprintln!("hvp roundoff {ops} * eps * {scale:.6e} = {bar:.6e}");
+        }
+        Ok(product)
+    }
+
+    pub fn product(&self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        let width = 6 * 3;
+        if x.len() != v.len() || x.is_empty() || x.len() % width != 0 {
+            return Err(SiError::value("CBE product length"));
+        }
+        let mut value = vec![0.0; x.len()];
+        let mut ops = 0i64;
+        let mut scale = 0.0;
+        unsafe {
+            (self.hvp)(
+                (x.len() / width) as i32,
+                x.as_ptr(),
+                v.as_ptr(),
+                value.as_mut_ptr(),
+                &mut ops,
+                &mut scale,
+            );
+        }
+        if ops < 0 {
+            return Err(SiError::runtime("CBE product operation count wrapped"));
+        }
+        self.ops.set(ops as u64);
+        self.scale.set(scale);
+        Ok(value)
+    }
+
+    pub fn roundoff(&self) -> f64 {
+        self.ops.get() as f64 * f64::EPSILON * self.scale.get()
+    }
+
+    /// Why a batch of `n` geometries in `xs` cannot be passed to `cbe_eval`.
+    ///
+    /// The Fortran routine reads `18 n` values from `xs` and returns no
+    /// status, so a short buffer would be read past its end.
+    fn batch_shape(xs: &[f64], n: usize, n_dof: usize) -> Result<(), SiError> {
+        if n_dof != 18 {
+            return Err(SiError::value(format!(
+                "CBE is 18 Cartesian coordinates, not {n_dof}"
+            )));
+        }
+        match n.checked_mul(18) {
+            Some(cells) if cells == xs.len() && i32::try_from(n).is_ok() => Ok(()),
+            _ => Err(SiError::value(format!(
+                "CBE batch of {n} geometries needs {} coordinates, got {}",
+                n.saturating_mul(18),
+                xs.len()
+            ))),
+        }
+    }
+
+    fn eval_mode(&self, xs: &[f64], n: usize, mode: i32) -> (Vec<f64>, Vec<f64>) {
+        if let Err(refusal) = Self::batch_shape(xs, n, 18) {
+            panic!("{refusal}");
+        }
+        let mut e = vec![0.0; n];
+        let mut g = vec![0.0; n * 18];
+        unsafe {
+            (self.eval)(n as i32, xs.as_ptr(), e.as_mut_ptr(), g.as_mut_ptr(), mode);
+        }
+        (e, g)
+    }
+}
+
+impl Pes for CbePes {
+    fn spatial_dimension(&self) -> Option<usize> {
+        Some(3)
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        CbePes::product(self, x, v)
+    }
+
+    fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+        CbePes::directional(self, x, v)
+    }
+
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<PesDeriv, SiError> {
+        Self::batch_shape(xs, n_geom, n_dof)?;
+        Ok(self.evaluate(xs, n_geom, n_dof, deriv))
+    }
+
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        assert_eq!(n_dof, 18, "CBE is 18 Cartesian coordinates");
+        if deriv < 1 {
+            let (e, _) = self.eval_mode(xs, n_geom, 0);
+            return PesDeriv {
+                energy: e,
+                gradient: None,
+                hessian: None,
+            };
+        }
+        let (energy, gradient) = self.eval_mode(xs, n_geom, 1);
+        PesDeriv {
+            energy,
+            gradient: Some(gradient),
+            hessian: None,
+        }
+    }
+}
+
+pub struct CbeFactor {
+    pub instanton: Instanton,
+    pub kappa: f64,
+    pub log_kappa: f64,
+    pub action: f64,
+    pub phase: f64,
+    pub b_int: f64,
+    pub raw: f64,
+    /// Absolute third-order Hill tail retained by the selected mode window.
+    pub bar: f64,
+    pub modes: usize,
+    pub nq: usize,
+    pub calls: CallCounter,
+}
+
+/// Spectral tunneling factor at `temperature` kelvin, the path in bench_cbe_fast.py.
+/// Most negative mass-weighted curvature, and every vibrational eigenvalue.
+///
+/// Eckart translations and rotations are removed by projecting them out of
+/// the directional product, not by deleting the smallest eigenvalues of a
+/// partial spectrum. Lanczos that stops on an invariant subspace continues
+/// in the orthogonal complement until the vibrational space is spanned, so
+/// a degenerate pair orthogonal to the first axis is two eigenvalues.
+/// The Hessian is not stored.
+fn unstable_direction<P: Pes>(
+    pes: &mut P,
+    x: &[f64],
+    masses: &[f64],
+    motion: spectral::ExternalMotion,
+) -> Result<(Vec<f64>, Vec<f64>, u64), SiError> {
+    let modes = saddle_modes(pes, x, masses, motion)?;
+    Ok((modes.mode, modes.values, modes.products))
+}
+
+/// The saddle's vibrations from [`unstable_direction`]'s Lanczos, with the
+/// Ritz vectors kept.
+#[derive(Debug, Clone)]
+pub(crate) struct SaddleModes {
+    /// Cartesian unit vector along the most negative curvature.
+    pub mode: Vec<f64>,
+    /// Mass-weighted curvatures of the Eckart complement.
+    pub values: Vec<f64>,
+    /// Mass-weighted orthonormal eigenvectors, one per entry of `values`.
+    pub vectors: Vec<Vec<f64>>,
+    pub products: u64,
+    /// Weyl radius of `values` about the spectrum of the projected exact
+    /// Hessian: the surface's reported product roundoff, the measured coupling
+    /// between Lanczos blocks, and a backward-error allowance for the
+    /// arithmetic. `None` when the products carry no roundoff report.
+    pub enclosure: Option<f64>,
+}
+
+/// `γ_n = n u/(1 − n u)`, the relative bound of `n` rounded operations.
+pub(crate) fn rounding_gamma(operations: usize) -> Result<f64, SiError> {
+    let nu = operations as f64 * f64::EPSILON;
+    if !nu.is_finite() || nu >= 1.0 {
+        return Err(SiError::runtime(
+            "the rounding operation count is too large for γ_n",
+        ));
+    }
+    Ok(nu / (1.0 - nu))
+}
+
+/// `motion` asks for the Eckart projection of a free molecule, or for the
+/// three translations of a periodic cell. A coordinate count divisible by
+/// three is not that: a non-Cartesian surface has no rigid zero modes.
+pub(crate) fn saddle_modes<P: Pes>(
+    pes: &mut P,
+    x: &[f64],
+    masses: &[f64],
+    motion: spectral::ExternalMotion,
+) -> Result<SaddleModes, SiError> {
+    let d = x.len();
+    if d != masses.len() || d == 0 {
+        return Err(SiError::value("unstable direction length"));
+    }
+    let (q, _, _) = spectral::projection_basis(x, masses, motion)?;
+    let rank = if q.is_empty() { 0 } else { q.len() / d };
+    saddle_modes_locked(pes, x, masses, q, rank)
+}
+
+/// Vibrations of `x` with the rigid modes of `symmetry` removed.
+///
+/// A positive rotation count with three translations selects the Eckart
+/// kernel, whose width is those translations plus the rotations that clear
+/// the inertia floor, including the two rotations of a linear molecule.
+/// Any other translation count with a positive rotation count is
+/// [`SiError::Value`]: that kernel is three-dimensional. A translation-only
+/// symmetry removes that many Cartesian translations, whatever the total
+/// number of coordinates is.
+pub(crate) fn saddle_modes_for_symmetry<P: Pes>(
+    pes: &mut P,
+    x: &[f64],
+    masses: &[f64],
+    symmetry: crate::rigid::RigidSymmetry,
+) -> Result<SaddleModes, SiError> {
+    let d = x.len();
+    if d != masses.len() || d == 0 {
+        return Err(SiError::value("unstable direction length"));
+    }
+    let (eckart, rank) = if symmetry.rotations > 0 {
+        // The Eckart projector in this crate is the three-dimensional kernel.
+        // Two translations and one rotation are a planar rigid body, and
+        // that kernel is the wrong operator for them.
+        if symmetry.translations != 3 {
+            return Err(SiError::value(
+                "the Eckart kernel is a three-dimensional molecule",
+            ));
+        }
+        let (q, _, _) = spectral::eckart_basis(x, masses)?;
+        let rank = if q.is_empty() { 0 } else { q.len() / d };
+        (q, rank)
+    } else if symmetry.translations == 0 {
+        (Vec::new(), 0)
+    } else {
+        translation_lock(masses, symmetry.translations)?
+    };
+    saddle_modes_locked(pes, x, masses, eckart, rank)
+}
+
+fn saddle_modes_locked<P: Pes>(
+    pes: &mut P,
+    x: &[f64],
+    masses: &[f64],
+    eckart: Vec<f64>,
+    rank: usize,
+) -> Result<SaddleModes, SiError> {
+    let d = x.len();
+    let target = match d.checked_sub(rank) {
+        Some(target) if target > 0 => target,
+        _ => {
+            return Err(SiError::runtime(
+                "the Eckart projection left no vibrational direction",
+            ))
+        }
+    };
+    let mut locked: Vec<Vec<f64>> = Vec::new();
+    let mut spectrum = Vec::with_capacity(target);
+    let mut vectors: Vec<Vec<f64>> = Vec::with_capacity(target);
+    let mut best_value: Option<f64> = None;
+    let mut best_weighted = vec![0.0; d];
+    let mut products = 0u64;
+    let reported = pes.has_directional_second_derivative();
+    // A mass that is not finite and positive leaves the enclosure undefined.
+    let lightest = if masses.iter().all(|m| m.is_finite() && *m > 0.0) {
+        masses.iter().fold(f64::INFINITY, |a, m| a.min(*m))
+    } else {
+        f64::NAN
+    };
+    // Squared Frobenius norms: product error, block coupling and the Ritz blocks.
+    let mut product_error = 0.0_f64;
+    let mut coupling = 0.0_f64;
+    let mut blocks = 0.0_f64;
+    while locked.len() < target {
+        let start = vibrational_start(&locked, &eckart, rank, d)?;
+        let mut basis = vec![start];
+        let mut images: Vec<Vec<f64>> = Vec::new();
+        let remaining = target - locked.len();
+        loop {
+            let j = basis.len() - 1;
+            let mut physical = vec![0.0; d];
+            for atom in 0..d {
+                physical[atom] = basis[j][atom] / masses[atom].sqrt();
+            }
+            let product = if reported {
+                let jet = pes.directional(x, &physical)?;
+                // `roundoff` bounds every component of the physical product.
+                let column = jet.roundoff() / lightest.sqrt();
+                product_error += d as f64 * column * column;
+                jet.value
+            } else {
+                pes.product(x, &physical)?
+            };
+            products += 1;
+            let mut image = vec![0.0; d];
+            for atom in 0..d {
+                image[atom] = product[atom] / masses[atom].sqrt();
+            }
+            project_out(&mut image, &eckart, rank);
+            images.push(image.clone());
+            let alpha = dot(&basis[j], &image);
+            for (slot, value) in image.iter_mut().zip(&basis[j]) {
+                *slot -= alpha * value;
+            }
+            if j > 0 {
+                let beta = dot(&basis[j - 1], images[j].as_slice());
+                for (slot, value) in image.iter_mut().zip(&basis[j - 1]) {
+                    *slot -= beta * value;
+                }
+            }
+            let mut against = locked.clone();
+            against.extend(basis.iter().cloned());
+            crate::galerkin::reorthogonalize(&mut image, &against, &[])?;
+            project_out(&mut image, &eckart, rank);
+            let norm = dot(&image, &image).sqrt();
+            let roundoff = (d as f64) * f64::EPSILON * (1.0 + alpha.abs());
+            if !(norm > roundoff) || basis.len() == remaining {
+                break;
+            }
+            for value in &mut image {
+                *value /= norm;
+            }
+            basis.push(image);
+        }
+        let built = basis.len();
+        let mut gram = vec![0.0; built * built];
+        for j in 0..built {
+            for i in 0..built {
+                gram[i * built + j] = dot(&basis[i], &images[j]);
+            }
+        }
+        // `(I − Q Qᵀ) A Q` holds every coupling of this block to the rest of
+        // the complement.
+        for j in 0..built {
+            let mut residual = images[j].clone();
+            for (i, column) in basis.iter().enumerate() {
+                let c = gram[i * built + j];
+                for (slot, value) in residual.iter_mut().zip(column) {
+                    *slot -= c * value;
+                }
+            }
+            coupling += dot(&residual, &residual);
+        }
+        blocks += gram.iter().map(|g| g * g).sum::<f64>();
+        for i in 0..built {
+            for j in (i + 1)..built {
+                let mean = 0.5 * (gram[i * built + j] + gram[j * built + i]);
+                gram[i * built + j] = mean;
+                gram[j * built + i] = mean;
+            }
+        }
+        let (evals, vecs) = crate::linalg::eigh(&gram, built)?;
+        if best_value.is_none_or(|value| evals[0] < value) {
+            best_value = Some(evals[0]);
+            best_weighted.fill(0.0);
+            for row in 0..d {
+                let mut sum = 0.0;
+                for k in 0..built {
+                    sum += basis[k][row] * vecs[k * built];
+                }
+                best_weighted[row] = sum;
+            }
+        }
+        for col in 0..built {
+            let mut vector = vec![0.0; d];
+            for (k, column) in basis.iter().enumerate() {
+                for row in 0..d {
+                    vector[row] += column[row] * vecs[k * built + col];
+                }
+            }
+            vectors.push(vector);
+        }
+        spectrum.extend(evals);
+        locked.extend(basis);
+    }
+    if spectrum.len() != target {
+        return Err(SiError::runtime(
+            "the vibrational Lanczos subspaces did not cover the complement of Eckart",
+        ));
+    }
+    let mut cartesian = vec![0.0; d];
+    let mut norm = 0.0;
+    for atom in 0..d {
+        cartesian[atom] = best_weighted[atom] / masses[atom].sqrt();
+        norm += cartesian[atom] * cartesian[atom];
+    }
+    norm = norm.sqrt();
+    if !(norm > 0.0) {
+        return Err(SiError::runtime(
+            "the unstable mode has no Cartesian length",
+        ));
+    }
+    for value in &mut cartesian {
+        *value /= norm;
+    }
+    // The product error enters the Ritz blocks and the measured coupling
+    // alike; the off-diagonal coupling counts each pair from both sides. The
+    // dense eigensolver's backward error is taken as `target² u` of the
+    // block norm, beside the `2d` rounded operations of each inner product.
+    let enclosure = if reported {
+        let arithmetic =
+            rounding_gamma(2 * d + target * target + 8)? * (blocks.sqrt() + coupling.sqrt());
+        let radius = 2.0 * product_error.sqrt() + (2.0 * coupling).sqrt() + arithmetic;
+        radius.is_finite().then_some(radius)
+    } else {
+        None
+    };
+    Ok(SaddleModes {
+        mode: cartesian,
+        values: spectrum,
+        vectors,
+        products,
+        enclosure,
+    })
+}
+
+fn translation_lock(masses: &[f64], spatial: usize) -> Result<(Vec<f64>, usize), SiError> {
+    let d = masses.len();
+    if spatial == 0 || d % spatial != 0 {
+        return Err(SiError::value(
+            "a free molecule needs one coordinate block per atom",
+        ));
+    }
+    let atoms = d / spatial;
+    let mut columns = vec![vec![0.0; d]; spatial];
+    for axis in 0..spatial {
+        for atom in 0..atoms {
+            columns[axis][spatial * atom + axis] = masses[spatial * atom].sqrt();
+        }
+        for earlier in 0..axis {
+            let previous = columns[earlier].clone();
+            let coeff = previous
+                .iter()
+                .zip(&columns[axis])
+                .map(|(left, right)| left * right)
+                .sum::<f64>();
+            for (slot, value) in columns[axis].iter_mut().zip(&previous) {
+                *slot -= coeff * value;
+            }
+        }
+        let norm = columns[axis]
+            .iter()
+            .map(|value| value * value)
+            .sum::<f64>()
+            .sqrt();
+        if !norm.is_finite() || !(norm > 0.0) {
+            return Err(SiError::runtime(
+                "a translation generator has no mass-weighted length",
+            ));
+        }
+        for value in &mut columns[axis] {
+            *value /= norm;
+        }
+    }
+    let mut packed = vec![0.0; d * spatial];
+    for atom in 0..d {
+        for mode in 0..spatial {
+            packed[atom * spatial + mode] = columns[mode][atom];
+        }
+    }
+    Ok((packed, spatial))
+}
+
+fn vibrational_start(
+    locked: &[Vec<f64>],
+    eckart: &[f64],
+    rank: usize,
+    d: usize,
+) -> Result<Vec<f64>, SiError> {
+    for axis in 0..d {
+        let mut probe = vec![0.0; d];
+        probe[axis] = 1.0;
+        project_out(&mut probe, eckart, rank);
+        for column in locked {
+            let coeff = dot(column, &probe);
+            for (slot, value) in probe.iter_mut().zip(column) {
+                *slot -= coeff * value;
+            }
+        }
+        let norm = dot(&probe, &probe).sqrt();
+        let roundoff = ((locked.len() + rank) * d) as f64 * f64::EPSILON;
+        if norm > roundoff {
+            for value in &mut probe {
+                *value /= norm;
+            }
+            return Ok(probe);
+        }
+    }
+    Err(SiError::runtime(
+        "the vibrational complement is short of its dimension and every axis is already in the locked subspace",
+    ))
+}
+
+fn project_out(vector: &mut [f64], eckart: &[f64], rank: usize) {
+    let d = vector.len();
+    for mode in 0..rank {
+        let mut coeff = 0.0;
+        for atom in 0..d {
+            coeff += eckart[atom * rank + mode] * vector[atom];
+        }
+        for atom in 0..d {
+            vector[atom] -= coeff * eckart[atom * rank + mode];
+        }
+    }
+}
+
+fn dot(left: &[f64], right: &[f64]) -> f64 {
+    left.iter().zip(right).map(|(a, b)| a * b).sum()
+}
+
+/// Unstable curvature and the stable vibrations, multiplicity included.
+///
+/// `spectrum` is already the complement of the Eckart projection. The most
+/// negative entry is the reaction coordinate. Every other entry is a stable
+/// vibration: a degenerate pair is two of them, and neither is dropped to
+/// make up an Eckart count.
+fn partition_vibrations(spectrum: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+    if spectrum.is_empty() {
+        return Err(SiError::runtime("the saddle spectrum has no vibration"));
+    }
+    let mut vib = spectrum.to_vec();
+    vib.sort_by(|left, right| left.total_cmp(right));
+    let unstable = vib[0];
+    if !(unstable < 0.0) {
+        return Err(SiError::runtime(
+            "the saddle spectrum has no negative curvature",
+        ));
+    }
+    let scale = spectrum
+        .iter()
+        .fold(0.0_f64, |acc, value| acc.max(value.abs()));
+    let rounding = (spectrum.len() as f64) * f64::EPSILON * scale;
+    let mut stable = Vec::with_capacity(vib.len() - 1);
+    for frequency2 in vib.iter().skip(1) {
+        if !(*frequency2 > rounding) {
+            return Err(SiError::runtime(format!(
+                "a mode {frequency2:.6e} left after the Eckart projection is not a stable vibration; rounding {rounding:.6e}"
+            )));
+        }
+        stable.push(*frequency2);
+    }
+    Ok((unstable, stable))
+}
+
+pub fn spectral_kappa<P: Pes>(
+    pes: &mut P,
+    x_ts: &[f64],
+    e_ts: f64,
+    temperature: f64,
+) -> Result<CbeFactor, SiError> {
+    spectral_kappa_from(pes, x_ts, e_ts, temperature, None)
+}
+
+/// The same factor, with the fluctuation grid started at `nq_start` samples
+/// instead of `fluctuation_nq`. A grid too coarse for the Hill window is
+/// doubled as before, so a small start only saves Hessians when it passes.
+pub fn spectral_kappa_from<P: Pes>(
+    pes: &mut P,
+    x_ts: &[f64],
+    e_ts: f64,
+    temperature: f64,
+    nq_start: Option<usize>,
+) -> Result<CbeFactor, SiError> {
+    spectral_kappa_seeded(pes, x_ts, e_ts, temperature, nq_start, None, 0, None)
+}
+
+/// The same factor, with the orbit continued in beta from `seed`: a converged
+/// orbit's coefficients, its cosine count and its temperature in kelvin.
+/// Without a seed the orbit starts from the saddle.
+pub fn spectral_kappa_seeded<P: Pes>(
+    pes: &mut P,
+    x_ts: &[f64],
+    e_ts: f64,
+    temperature: f64,
+    nq_start: Option<usize>,
+    seed: Option<(&[f64], usize, f64)>,
+    surrogate_passes: usize,
+    tolerance: Option<f64>,
+) -> Result<CbeFactor, SiError> {
+    let masses = masses();
+    let mut counter = CallCounter::default();
+    pes.set_phase(Phase::Saddle);
+    let (mode, spectrum, _) = unstable_direction(
+        pes,
+        x_ts,
+        &masses,
+        spectral::ExternalMotion::Molecule { linear: false },
+    )?;
+    let curvature = pes.directional(x_ts, &mode)?;
+    if curvature.value.len() != mode.len() {
+        return Err(SiError::value("the saddle product does not match the mode"));
+    }
+    let mut rayleigh = 0.0;
+    for (component, slope) in mode.iter().zip(&curvature.value) {
+        rayleigh += component * slope;
+    }
+    let beta = 1.0 / (KB_DEFAULT * temperature);
+    let tol = tolerance.unwrap_or_else(action_tolerance);
+    pes.set_phase(Phase::Orbit);
+    let orbit_seed = match seed {
+        Some((coeff, k, t_from)) => orbit::OrbitSeed::OrbitAt {
+            coeff,
+            k,
+            beta_from: 1.0 / (KB_DEFAULT * t_from),
+        },
+        None => orbit::OrbitSeed::Saddle {
+            x_ts,
+            rayleigh,
+            mode: &mode,
+        },
+    };
+    let inst = if surrogate_passes == 0 {
+        orbit::solve_orbit(
+            &orbit_seed,
+            &orbit::OrbitFrame {
+                masses: &masses,
+                motion: spectral::ExternalMotion::Molecule { linear: false },
+            },
+            e_ts,
+            beta,
+            pes,
+            &mut counter,
+            tol,
+        )?
+    } else {
+        let (surrogate, gmax) = orbit::surrogate_orbit(
+            &orbit_seed,
+            &masses,
+            spectral::ExternalMotion::Molecule { linear: false },
+            e_ts,
+            beta,
+            pes,
+            &mut counter,
+            tol,
+            surrogate_passes,
+            |_, _, _| {},
+        )?;
+        if gmax <= tol {
+            surrogate
+        } else {
+            // Above tolerance the surrogate is not certified. The direct
+            // solve certifies the orbit it returns.
+            orbit::solve_orbit(
+                &orbit::OrbitSeed::Orbit {
+                    coeff: &surrogate.coeff,
+                    k: surrogate.k_count,
+                },
+                &orbit::OrbitFrame {
+                    masses: &masses,
+                    motion: spectral::ExternalMotion::Molecule { linear: false },
+                },
+                e_ts,
+                beta,
+                pes,
+                &mut counter,
+                tol,
+            )?
+        }
+    };
+    let found =
+        usize::try_from(inst.index).map_err(|_| SiError::runtime("the orbit index is negative"))?;
+    if found != 1 {
+        return Err(SiError::index(1, found));
+    }
+    let mut nq = nq_start.unwrap_or_else(|| orbit::fluctuation_nq(inst.k_count));
+    pes.set_phase(Phase::Hill);
+    let scored = loop {
+        match score_at(
+            pes,
+            &inst.coeff,
+            inst.k_count,
+            beta,
+            &masses,
+            x_ts,
+            e_ts,
+            &spectrum,
+            &mut counter,
+            nq,
+        ) {
+            Ok(s) => break s,
+            Err(SiError::Coarse(_)) => {
+                nq *= 2;
+                if nq > 1 << 20 {
+                    return Err(SiError::coarse("CBE window did not fit"));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    Ok(CbeFactor {
+        instanton: inst,
+        kappa: scored.kappa,
+        log_kappa: scored.log_kappa,
+        action: scored.action,
+        phase: scored.phase,
+        b_int: scored.b_int,
+        raw: scored.raw,
+        bar: scored.bar,
+        modes: scored.modes,
+        nq,
+        calls: counter,
+    })
+}
+
+/// Full ln kappa on CBE: the cosine orbit, the kink prefactor, the phase,
+/// the stable saddle vibrations, and the rotational piece of the molecular factor.
+#[derive(Debug, Clone)]
+pub struct CbeLnKappa {
+    /// Uniform cosine coefficients, ordered by mode then coordinate.
+    pub coeff: Vec<f64>,
+    pub k_count: usize,
+    pub log_kappa: f64,
+    pub bar: f64,
+    pub forces: u64,
+    pub hvps: u64,
+    pub products: u64,
+    pub nodes: usize,
+    pub d: usize,
+    pub action: f64,
+    pub log_det: f64,
+    /// `½ ln(2π B)`.
+    pub phase: f64,
+    pub log_rot: f64,
+    pub log_2sinh: f64,
+    /// Gradients spent in the orbit Newton, including the amplitude scan.
+    pub orbit_forces: u64,
+    /// Directional products in the orbit Newton.
+    pub orbit_hvps: u64,
+    /// Lanczos products that built the saddle vibration spectrum.
+    pub saddle_hvps: u64,
+    /// Products used to evaluate the unstable-mode Rayleigh quotient.
+    pub rayleigh_hvps: u64,
+    /// Directional products on the single Hill grid.
+    pub hill_final_hvps: u64,
+    /// Newton steps of the orbit solve, in the order taken. Diagnostics only:
+    /// no field above reads this record.
+    pub newton: Vec<NewtonIterate>,
+}
+
+impl CbeLnKappa {
+    /// The per-iteration Newton record of the orbit solve.
+    pub fn newton_history(&self) -> &[NewtonIterate] {
+        &self.newton
+    }
+}
+
+/// Full CBE rate assembled on one prescribed uniform Hill grid.
+#[derive(Debug, Clone)]
+pub struct CbeHillGrid {
+    pub log_kappa: f64,
+    pub bar: f64,
+    pub action: f64,
+    pub log_det: f64,
+    pub phase: f64,
+    pub modes: usize,
+    pub nodes: usize,
+    pub energy_evaluations: u64,
+    pub hvps: u64,
+}
+
+/// Score a converged CBE orbit on exactly `nodes` uniform times.
+///
+/// This is the fixed-grid counterpart of [`spectral_kappa_seeded`]. It does
+/// not alter or re-solve the orbit, so a sequence of calls isolates the Hill
+/// quadrature tail from orbit convergence.
+pub fn cbe_hill_grid<P: Pes>(
+    pes: &mut P,
+    x_ts: &[f64],
+    e_ts: f64,
+    temperature: f64,
+    coeff: &[f64],
+    k_count: usize,
+    nodes: usize,
+) -> Result<CbeHillGrid, SiError> {
+    let masses = masses();
+    if x_ts.len() != masses.len() || coeff.len() != k_count * masses.len() {
+        return Err(SiError::value(
+            "the fixed CBE Hill grid does not match the orbit",
+        ));
+    }
+    let mut counter = CallCounter::default();
+    pes.set_phase(Phase::Saddle);
+    let (_, spectrum, saddle_hvps) = unstable_direction(
+        pes,
+        x_ts,
+        &masses,
+        spectral::ExternalMotion::Molecule { linear: false },
+    )?;
+    let beta = 1.0 / (KB_DEFAULT * temperature);
+    pes.set_phase(Phase::Hill);
+    let scored = score_at(
+        pes,
+        coeff,
+        k_count,
+        beta,
+        &masses,
+        x_ts,
+        e_ts,
+        &spectrum,
+        &mut counter,
+        nodes,
+    )?;
+    let hill_hvps = (nodes / 2 + 1) as u64 * masses.len() as u64;
+    let hvps = saddle_hvps
+        .checked_add(hill_hvps)
+        .ok_or_else(|| SiError::runtime("fixed CBE Hill product count overflowed"))?;
+    Ok(CbeHillGrid {
+        log_kappa: scored.log_kappa,
+        bar: scored.bar,
+        action: scored.action,
+        log_det: scored.raw,
+        phase: scored.phase,
+        modes: scored.modes,
+        nodes,
+        energy_evaluations: counter.energy,
+        hvps,
+    })
+}
+
+pub fn cbe_ln_kappa<P: Pes>(
+    pes: &mut P,
+    x_ts: &[f64],
+    e_ts: f64,
+    temperature: f64,
+) -> Result<CbeLnKappa, SiError> {
+    uniform_ln_kappa(
+        pes,
+        &crate::ColdSystem {
+            masses: &masses(),
+            x_ts,
+            e_ts,
+            molecule: true,
+            periodic: false,
+        },
+        temperature,
+    )
+}
+
+/// Unchirped cosine orbit and bordered Hill fluctuation ratio.
+/// A fixed environment has only the imaginary-time phase zero mode.
+pub fn uniform_ln_kappa<P: Pes>(
+    pes: &mut P,
+    system: &crate::ColdSystem<'_>,
+    temperature: f64,
+) -> Result<CbeLnKappa, SiError> {
+    uniform_ln_kappa_with_orbit(pes, system, temperature, |_, _| Ok(()))
+}
+
+/// Observe the unchirped path before evaluating its Hill determinant.
+pub fn uniform_ln_kappa_with_orbit<P: Pes>(
+    pes: &mut P,
+    system: &crate::ColdSystem<'_>,
+    temperature: f64,
+    observe: impl FnOnce(&[f64], usize) -> Result<(), SiError>,
+) -> Result<CbeLnKappa, SiError> {
+    uniform_ln_kappa_refined(pes, system, temperature, 0, None, observe)
+}
+
+/// Solve at a requested cosine floor, optionally starting from a measured even orbit.
+/// Process-wide switch for the two-grid cosine acceptance of the uniform
+/// route. Off by default.
+static TWO_GRID_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Let [`uniform_ln_kappa_refined`] accept a cosine count by the second-order
+/// estimate of `orbit::set_two_grid_curvature` instead of solving again at
+/// twice the count.
+pub fn set_uniform_two_grid(enabled: bool) {
+    TWO_GRID_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Measure the refined route's fluctuation Hessians on coarser nested grids
+/// and interpolate them in the cosine basis of the orbit. Off by default.
+static HILL_INTERPOLATION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Let [`uniform_ln_kappa_refined`] measure its fluctuation Hessians on an
+/// eighth, a quarter or half of its Hill grid when the Hill log-determinant
+/// interpolated from two nested grids agrees to a quarter of the ln κ target;
+/// otherwise it measures every node, as when this is off.
+pub fn set_hill_interpolation(enabled: bool) {
+    HILL_INTERPOLATION.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Sets the orbit's curvature bound for one solve and clears it on drop.
+struct TwoGridScope;
+
+impl TwoGridScope {
+    /// Twice the largest saddle eigenvalue magnitude bounds the curvature
+    /// along the orbit.
+    const MARGIN: f64 = 2.0;
+
+    fn new(spectrum: &[f64]) -> Self {
+        if TWO_GRID_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+            let largest = spectrum.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+            orbit::set_two_grid_curvature(Some(Self::MARGIN * largest));
+        }
+        TwoGridScope
+    }
+}
+
+impl Drop for TwoGridScope {
+    fn drop(&mut self) {
+        orbit::set_two_grid_curvature(None);
+    }
+}
+
+pub fn uniform_ln_kappa_refined<P: Pes>(
+    pes: &mut P,
+    system: &crate::ColdSystem<'_>,
+    temperature: f64,
+    minimum_cosines: usize,
+    seed: Option<(&[f64], usize)>,
+    observe: impl FnOnce(&[f64], usize) -> Result<(), SiError>,
+) -> Result<CbeLnKappa, SiError> {
+    if minimum_cosines > orbit::COSINE_LIMIT {
+        return Err(SiError::value("requested orbit exceeds the cosine limit"));
+    }
+    let crate::ColdSystem {
+        masses, x_ts, e_ts, ..
+    } = *system;
+    let d = masses.len();
+    if x_ts.len() != d {
+        return Err(SiError::value("saddle and mass dimensions disagree"));
+    }
+    // A declared plane or periodic cell is not the three-dimensional frame
+    // this entry counts. Removing that count reaches a non-finite log-det.
+    if let Some(spatial) = pes.spatial_dimension() {
+        if spatial != 3 {
+            let surface_periodic = pes.periodic();
+            if system.periodic != surface_periodic || (system.molecule && !system.periodic) {
+                return Err(SiError::FrameMismatch {
+                    molecule: system.molecule,
+                    periodic: system.periodic,
+                    surface_periodic,
+                });
+            }
+            if surface_periodic || spatial == 2 {
+                return Err(SiError::runtime(
+                    "a uniform rate has no sector for a declared plane or periodic cell",
+                ));
+            }
+        }
+    }
+    // `cold::system_motion` gives `periodic` precedence over `molecule` when
+    // both flags are set, matching `spectral::external_motion` and the cold
+    // rate path.
+    let motion = crate::cold::system_motion(system)?;
+    let n_remove = if matches!(motion, spectral::ExternalMotion::None) {
+        1
+    } else {
+        let atoms = spectral::cartesian_atoms(d).ok_or_else(|| {
+            SiError::value("Cartesian rigid modes require three coordinates per atom")
+        })?;
+        spectral::rigid_modes(motion, atoms).with_phase()
+    };
+    let mut counter = CallCounter::default();
+    pes.set_phase(Phase::Saddle);
+    let (mode, spectrum, saddle_products) = unstable_direction(pes, x_ts, masses, motion)?;
+    let mut rayleigh_calls = CallCounter::default();
+    let curvature = pes.product(x_ts, &mode)?;
+    rayleigh_calls.add(1, 2);
+    if curvature.len() != mode.len() {
+        return Err(SiError::value("the saddle product does not match the mode"));
+    }
+    let mut rayleigh = 0.0;
+    for (component, slope) in mode.iter().zip(&curvature) {
+        rayleigh += component * slope;
+    }
+    let beta = 1.0 / (KB_DEFAULT * temperature);
+    let tol = action_tolerance();
+    let log_2sinh = saddle_log_2sinh(&spectrum, beta)?;
+    pes.set_phase(Phase::Orbit);
+    // The two-grid acceptance needs a curvature bound along the orbit. The
+    // saddle spectrum is the one at hand; the factor covers geometries whose
+    // curvature exceeds it. The caller enables the test.
+    let _two_grid = TwoGridScope::new(&spectrum);
+    let frame = orbit::OrbitFrame { masses, motion };
+    let correct = |coeff: &[f64], k: usize, pes: &mut P, counter: &mut CallCounter| {
+        let floor = minimum_cosines.max(k);
+        if k == 0 || floor > orbit::COSINE_LIMIT || k.checked_mul(d) != Some(coeff.len()) {
+            return Err(SiError::value("invalid seed basis or coefficient count"));
+        }
+        let mut lifted = coeff.to_vec();
+        lifted.resize(floor * d, 0.0);
+        orbit::solve_orbit(
+            &orbit::OrbitSeed::Orbit {
+                coeff: &lifted,
+                k: floor,
+            },
+            &frame,
+            e_ts,
+            beta,
+            pes,
+            counter,
+            tol,
+        )
+    };
+    let inst = if let Some((coeff, k)) = seed {
+        correct(coeff, k, pes, &mut counter)?
+    } else {
+        let initial = orbit::solve_orbit(
+            &orbit::OrbitSeed::Saddle {
+                x_ts,
+                rayleigh,
+                mode: &mode,
+            },
+            &frame,
+            e_ts,
+            beta,
+            pes,
+            &mut counter,
+            tol,
+        )?;
+        if initial.k_count < minimum_cosines {
+            correct(&initial.coeff, initial.k_count, pes, &mut counter)?
+        } else {
+            initial
+        }
+    };
+    observe(&inst.coeff, inst.k_count)?;
+    let found =
+        usize::try_from(inst.index).map_err(|_| SiError::runtime("the orbit index is negative"))?;
+    if found != 1 {
+        return Err(SiError::index(1, found));
+    }
+    pes.set_phase(Phase::Hill);
+    // The mean-curvature kink keeps only the path-averaged eigenvalues, so it
+    // misses the Fourier coupling of W(τ). The Hill matrix is that coupling.
+    // Mode k of that matrix couples through Fourier weight 2k, which the DFT
+    // resolves only for nq > 4k. The grid is the power of two that covers
+    // four samples per cosine the orbit's kinetic tail still carries.
+    let orbit_forces = counter.gradient;
+    let orbit_hvps = counter.hessian;
+    let nq = hill_grid(&inst.coeff, inst.k_count, d, masses, beta, tol)?;
+    let bordered = |w: &[f64]| {
+        hill::hill_log_ratio_bordered(
+            w,
+            nq,
+            d,
+            beta,
+            &inst.coeff,
+            inst.k_count,
+            masses,
+            n_remove,
+            None,
+            true,
+        )
+    };
+    // Nested grids n | nq: the Hessians of a grid are every (n/m)-th node of
+    // the next finer one, so a refinement measures only the new midpoints.
+    let mut measured_nodes = 0usize;
+    let mut interpolation_error = 0.0f64;
+    let mut chosen: Option<hill::HillRatio> = None;
+    if HILL_INTERPOLATION.load(std::sync::atomic::Ordering::Relaxed) && nq >= 32 {
+        let accept = 0.25 * hill::ln_kappa_target();
+        let mut n = nq / 4;
+        let mut fine = spectral::unique_hessians(&inst.coeff, inst.k_count, beta, d, pes, n)?;
+        measured_nodes = n / 2 + 1;
+        let interpolated = |samples: &[f64], m: usize| {
+            spectral::mass_weighted_full(
+                &spectral::interpolate_even_samples(samples, m, nq, d * d),
+                nq,
+                masses,
+            )
+        };
+        let every_other = |samples: &[f64]| -> Vec<f64> {
+            samples
+                .chunks(d * d)
+                .step_by(2)
+                .flatten()
+                .copied()
+                .collect()
+        };
+        let mut coarse_ratio = bordered(&interpolated(&every_other(&fine), n / 2))?;
+        while n < nq {
+            let fine_ratio = bordered(&interpolated(&fine, n))?;
+            let change = (fine_ratio.raw - coarse_ratio.raw).abs();
+            if change <= accept && fine_ratio.n_negative_kept == coarse_ratio.n_negative_kept {
+                interpolation_error = change;
+                chosen = Some(fine_ratio);
+                break;
+            }
+            // Measure only the midpoints of the finer grid and interleave
+            // them with the Hessians already taken.
+            let odd: Vec<usize> = (1..n).step_by(2).collect();
+            let mids =
+                spectral::hessians_at_nodes(&inst.coeff, inst.k_count, beta, d, pes, 2 * n, &odd)?;
+            measured_nodes += odd.len();
+            let block = d * d;
+            let mut merged = Vec::with_capacity((n + 1) * block);
+            for j in 0..=n {
+                if j % 2 == 0 {
+                    merged.extend_from_slice(&fine[(j / 2) * block..(j / 2 + 1) * block]);
+                } else {
+                    merged.extend_from_slice(&mids[(j / 2) * block..(j / 2 + 1) * block]);
+                }
+            }
+            fine = merged;
+            coarse_ratio = fine_ratio;
+            n *= 2;
+        }
+        if chosen.is_none() {
+            chosen = Some(bordered(&spectral::mass_weighted_full(&fine, nq, masses))?);
+        }
+    }
+    let ratio = match chosen {
+        Some(ratio) => ratio,
+        None => {
+            let (w, _) = spectral::fluctuation_samples(
+                &inst.coeff,
+                inst.k_count,
+                beta,
+                masses,
+                pes,
+                &mut counter,
+                nq,
+            )?;
+            measured_nodes = nq / 2 + 1;
+            bordered(&w)?
+        }
+    };
+    let det_products = measured_nodes as u64 * d as u64;
+    // The fluctuation operator supplying the prefactor must retain exactly one
+    // negative eigenvalue after bordering out the physical zero modes.
+    if ratio.n_negative_kept != 1 {
+        return Err(SiError::index(1, ratio.n_negative_kept));
+    }
+    let log_det = ratio.raw;
+    let det_bar = ratio.third_order.abs();
+    let det_nodes = nq;
+    let hill_final = det_products;
+    let tau: Vec<f64> = (0..nq).map(|i| i as f64 * beta / nq as f64).collect();
+    let path = spectral::cosine_path(&inst.coeff, inst.k_count, d, beta, &tau);
+    let energies = pes.evaluate(&path, nq, d, 0);
+    counter.add(nq, 0);
+    let mut sum = 0.0;
+    for energy in &energies.energy {
+        sum += energy - e_ts;
+    }
+    let (kinetic, b_int) = spectral::kinetic_integrals(&inst.coeff, inst.k_count, d, beta, &masses);
+    let action = sum * (beta / nq as f64) + kinetic;
+    let phase = spectral::thermal_phase(b_int)?;
+    let log_rot = if matches!(motion, spectral::ExternalMotion::Molecule { .. }) {
+        rotational_piece(&path, nq, masses, x_ts)?
+    } else {
+        0.0
+    };
+    let log_kappa = log_det + phase + log_rot + log_2sinh - action;
+    if !log_kappa.is_finite() {
+        return Err(SiError::runtime("uniform ln kappa was not finite"));
+    }
+    let hvps = counter
+        .hessian
+        .checked_add(det_products)
+        .and_then(|total| total.checked_add(saddle_products))
+        .and_then(|total| total.checked_add(rayleigh_calls.hessian))
+        .ok_or_else(|| SiError::runtime("CBE HVP count overflowed"))?;
+    Ok(CbeLnKappa {
+        coeff: inst.coeff,
+        k_count: inst.k_count,
+        log_kappa,
+        bar: det_bar + interpolation_error + tol,
+        forces: counter.gradient,
+        hvps,
+        products: det_products,
+        nodes: det_nodes,
+        d,
+        action,
+        log_det,
+        phase,
+        log_rot,
+        log_2sinh,
+        orbit_forces,
+        orbit_hvps,
+        saddle_hvps: saddle_products,
+        rayleigh_hvps: rayleigh_calls.hessian,
+        hill_final_hvps: hill_final,
+        newton: inst.newton.clone(),
+    })
+}
+
+/// Uniform Hill grid from the orbit's kinetic spectrum.
+///
+/// Cosine `k` contributes `2 sqrt(m) (2πk/β)^2 (β/2) |c|` to the Galerkin
+/// residual. The highest `k` still above `tol` is the bandwidth the tail
+/// test kept. That cosine couples to itself through Fourier weight `2k`,
+/// and the DFT returns harmonic `2k` rather than its alias only when
+/// `nq > 4 * (2k)`. The grid is the power of two that satisfies that.
+pub fn hill_grid(
+    coeff: &[f64],
+    k_count: usize,
+    d: usize,
+    masses: &[f64],
+    beta: f64,
+    tol: f64,
+) -> Result<usize, SiError> {
+    if k_count < 2 || d == 0 || masses.len() != d || coeff.len() < k_count * d {
+        return Err(SiError::value("Hill grid spectrum"));
+    }
+    let omega = 2.0 * std::f64::consts::PI / beta;
+    let mut bandwidth = 0usize;
+    for mode in 1..k_count {
+        let fac = (omega * mode as f64).powi(2) * (beta / 2.0);
+        let mut worst = 0.0_f64;
+        for a in 0..d {
+            let contrib = 2.0 * masses[a].sqrt() * fac * coeff[mode * d + a].abs();
+            if contrib > worst {
+                worst = contrib;
+            }
+        }
+        if worst > tol {
+            bandwidth = mode;
+        }
+    }
+    if bandwidth == 0 {
+        return Err(SiError::runtime(
+            "every cosine of the orbit is below the action tolerance",
+        ));
+    }
+    let coupled = bandwidth
+        .checked_mul(2)
+        .ok_or_else(|| SiError::runtime("Hill bandwidth overflowed"))?;
+    let need = coupled
+        .checked_mul(4)
+        .and_then(|value| value.checked_add(1))
+        .ok_or_else(|| SiError::runtime("Hill grid size overflowed"))?;
+    let mut nq = 2usize;
+    while nq < need {
+        nq = nq
+            .checked_mul(2)
+            .ok_or_else(|| SiError::runtime("Hill grid size overflowed"))?;
+    }
+    Ok(nq)
+}
+
+pub(crate) fn saddle_log_2sinh(spectrum: &[f64], beta: f64) -> Result<f64, SiError> {
+    let (_, stable) = partition_vibrations(spectrum)?;
+    let mut log_2sinh = 0.0;
+    for frequency2 in &stable {
+        log_2sinh += spectral::log_two_sinh(0.5 * beta * frequency2.sqrt())?;
+    }
+    Ok(log_2sinh)
+}
+
+fn rotational_piece(path: &[f64], nq: usize, masses: &[f64], x_ts: &[f64]) -> Result<f64, SiError> {
+    let d = masses.len();
+    if nq == 0 || path.len() != nq * d {
+        return Err(SiError::value("rotational path"));
+    }
+    let n_atom = d / 3;
+    let m_atom: Vec<f64> = (0..n_atom).map(|a| masses[a * 3]).collect();
+    let mut i_avg = [0.0; 9];
+    for frame in 0..nq {
+        let t = spectral::inertia_tensor(&path[frame * d..(frame + 1) * d], &m_atom);
+        for k in 0..9 {
+            i_avg[k] += t[k];
+        }
+    }
+    let frames = nq as f64;
+    for k in 0..9 {
+        i_avg[k] /= frames;
+    }
+    let (_, log_i_ts, _) = spectral::eckart_basis(x_ts, masses)?;
+    Ok(0.5 * (spectral::log_abs_det3(&i_avg)? - log_i_ts))
+}
+
+struct Scored {
+    kappa: f64,
+    log_kappa: f64,
+    action: f64,
+    phase: f64,
+    b_int: f64,
+    raw: f64,
+    bar: f64,
+    modes: usize,
+}
+
+fn ts_from_spectrum(
+    x_ts: &[f64],
+    spectrum: &[f64],
+    masses: &[f64],
+    beta: f64,
+) -> Result<spectral::TsTerms, SiError> {
+    let d = masses.len();
+    let motion = spectral::ExternalMotion::Molecule { linear: false };
+    let (q, log_i, _) = spectral::projection_basis(x_ts, masses, motion)?;
+    let rank = if q.is_empty() { 0 } else { q.len() / d };
+    let (unstable, stable) = partition_vibrations(spectrum)?;
+    let mut log_2sinh = 0.0;
+    for frequency2 in &stable {
+        log_2sinh += spectral::log_two_sinh(0.5 * beta * frequency2.sqrt())?;
+    }
+    Ok(spectral::TsTerms {
+        log_det_i: log_i,
+        log_2sinh,
+        unstable,
+        n_external: rank,
+    })
+}
+
+fn score_at<P: Pes>(
+    pes: &mut P,
+    coeff: &[f64],
+    k_count: usize,
+    beta: f64,
+    masses: &[f64],
+    x_ts: &[f64],
+    e_ts: f64,
+    spectrum: &[f64],
+    counter: &mut CallCounter,
+    nq: usize,
+) -> Result<Scored, SiError> {
+    let (kinetic, b_int) = spectral::kinetic_integrals(coeff, k_count, 18, beta, masses);
+    let phase = spectral::thermal_phase(b_int)?;
+    let (w, x) = spectral::fluctuation_samples(coeff, k_count, beta, masses, pes, counter, nq)?;
+    let energies = pes.evaluate(&x, nq, 18, 0);
+    counter.add(nq, 0);
+    let mut sum = 0.0;
+    for i in 0..nq {
+        sum += energies.energy[i] - e_ts;
+    }
+    let action = sum * (beta / nq as f64) + kinetic;
+    let info = ts_from_spectrum(x_ts, spectrum, masses, beta)?;
+    let m_atom: Vec<f64> = (0..6).map(|a| masses[a * 3]).collect();
+    let mut i_avg = [0.0; 9];
+    for frame in 0..nq {
+        let t = spectral::inertia_tensor(&x[frame * 18..(frame + 1) * 18], &m_atom);
+        for k in 0..9 {
+            i_avg[k] += t[k];
+        }
+    }
+    for k in 0..9 {
+        i_avg[k] /= nq as f64;
+    }
+    let (_, log_i_ts, _) = spectral::eckart_basis(x_ts, masses)?;
+    let log_rot = 0.5 * (spectral::log_abs_det3(&i_avg)? - log_i_ts);
+    let h = hill::hill_log_ratio_bordered(
+        &w,
+        nq,
+        18,
+        beta,
+        coeff,
+        k_count,
+        masses,
+        HILL_REMOVE,
+        None,
+        true,
+    )?;
+    if h.n_negative_kept != 1 {
+        return Err(SiError::index(1, h.n_negative_kept));
+    }
+    let logk = h.raw + phase + log_rot + info.log_2sinh - action;
+    Ok(Scored {
+        kappa: logk.exp(),
+        log_kappa: logk,
+        action,
+        phase,
+        b_int,
+        raw: h.raw,
+        bar: h.third_order.abs(),
+        modes: h.modes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pes::Pes;
+
+    #[test]
+    fn a_cbe_batch_shorter_than_its_geometry_count_is_refused() {
+        assert!(CbePes::batch_shape(&[0.0; 72], 4, 18).is_ok());
+        let short = CbePes::batch_shape(&[0.0; 18], 4, 18).expect_err("18 values for 4 geometries");
+        assert!(
+            short.to_string().contains("needs 72 coordinates, got 18"),
+            "{short}"
+        );
+        assert!(CbePes::batch_shape(&[0.0; 17], 1, 17).is_err());
+        assert!(CbePes::batch_shape(&[], usize::MAX, 18).is_err());
+    }
+
+    #[test]
+    fn a_planar_rotation_is_a_typed_refusal() {
+        struct Silent;
+        impl Pes for Silent {
+            fn evaluate(
+                &mut self,
+                _xs: &[f64],
+                n_geom: usize,
+                _n_dof: usize,
+                _deriv: u8,
+            ) -> PesDeriv {
+                PesDeriv {
+                    energy: vec![0.0; n_geom],
+                    gradient: None,
+                    hessian: None,
+                }
+            }
+        }
+        let symmetry = crate::pes::RigidSymmetry {
+            translations: 2,
+            rotations: 1,
+        };
+        let err =
+            saddle_modes_for_symmetry(&mut Silent, &[0.0, 0.0, 1.0, 0.0], &[1.0; 4], symmetry)
+                .expect_err("a planar rotation is not the three-dimensional Eckart kernel");
+        match err {
+            SiError::Value(message) => {
+                assert_eq!(message, "the Eckart kernel is a three-dimensional molecule");
+            }
+            other => panic!("expected SiError::Value, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_uniform_rate_refuses_a_declared_plane_or_periodic_cell() {
+        struct Declared {
+            spatial: usize,
+            cell: bool,
+        }
+        impl Pes for Declared {
+            fn evaluate(
+                &mut self,
+                _xs: &[f64],
+                n_geom: usize,
+                _n_dof: usize,
+                _deriv: u8,
+            ) -> PesDeriv {
+                PesDeriv {
+                    energy: vec![0.0; n_geom],
+                    gradient: None,
+                    hessian: None,
+                }
+            }
+
+            fn spatial_dimension(&self) -> Option<usize> {
+                Some(self.spatial)
+            }
+
+            fn periodic(&self) -> bool {
+                self.cell
+            }
+        }
+        let expected = "a uniform rate has no sector for a declared plane or periodic cell";
+        let refuse = |spatial, cell, molecule, periodic, x: &[f64], masses: &[f64]| {
+            let system = crate::ColdSystem {
+                masses,
+                x_ts: x,
+                e_ts: 0.0,
+                molecule,
+                periodic,
+            };
+            let err = uniform_ln_kappa_refined(
+                &mut Declared { spatial, cell },
+                &system,
+                300.0,
+                0,
+                None,
+                |_, _| Ok(()),
+            )
+            .expect_err("a declared plane or periodic cell");
+            match err {
+                SiError::Runtime(message) => assert_eq!(message, expected),
+                other => panic!("expected SiError::Runtime, got {other:?}"),
+            }
+        };
+        refuse(2, false, false, false, &[0.0, 0.0, 1.0, 0.0], &[1.0; 4]);
+        refuse(
+            2,
+            true,
+            false,
+            true,
+            &[0.0, 0.0, 1.0, 0.0, 0.2, 0.3],
+            &[1.0; 6],
+        );
+        let disagreed = crate::ColdSystem {
+            masses: &[1.0; 4],
+            x_ts: &[0.0, 0.0, 1.0, 0.0],
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        match uniform_ln_kappa_refined(
+            &mut Declared {
+                spatial: 2,
+                cell: false,
+            },
+            &disagreed,
+            300.0,
+            0,
+            None,
+            |_, _| Ok(()),
+        ) {
+            Err(SiError::FrameMismatch {
+                molecule: true,
+                periodic: false,
+                surface_periodic: false,
+            }) => {}
+            other => panic!("expected FrameMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cbe_test_lock_recovers_after_a_panicking_holder() {
+        let mutex = std::sync::Arc::new(PoisonTolerantMutex::new(()));
+        let holder = std::sync::Arc::clone(&mutex);
+        assert!(std::thread::spawn(move || {
+            let _guard = holder.lock().expect("fresh test mutex");
+            panic!("poison the test mutex");
+        })
+        .join()
+        .is_err());
+        drop(mutex.lock().expect("poison-tolerant test mutex"));
+    }
+
+    #[test]
+    fn surface_bound_cartesian_modes_include_adsorbate_translations() {
+        let curvatures = [-1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let mut pes = crate::RgpotGate::new(|_: &[f64]| unreachable!());
+        pes.set_product(move |_, v| {
+            Ok(v.iter()
+                .zip(curvatures)
+                .map(|(component, k)| component * k)
+                .collect())
+        });
+        let x = [0.0, 0.0, 1.0, 2.0, 0.0, 1.0];
+        let mut modes = saddle_modes(&mut pes, &x, &[1.0; 6], spectral::ExternalMotion::None)
+            .expect("surface-bound saddle spectrum")
+            .values;
+        modes.sort_by(f64::total_cmp);
+        assert_eq!(modes.len(), curvatures.len());
+        for (actual, expected) in modes.iter().zip(curvatures) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn anchored_newton_keeps_the_force_that_translates_the_mobile_pair() {
+        let coefficients = [-1., 0., 1., 1., 0., 1., 0.1, 0., 0., -0.1, 0., 0.];
+        let mut load = [0.; 12];
+        load[2] = 1.;
+        load[5] = 1.;
+        let norm = |motion| {
+            let (basis, rank) = crate::rigid_generators(&coefficients, 2, 10., &[1.; 6], 4, motion)
+                .expect("rigid generators");
+            crate::projected_residual(&load, 2, 6, &basis, rank, &[1.; 6])
+                .expect("finite projected residual")
+                .1
+        };
+        assert_eq!(norm(spectral::ExternalMotion::None), 1.0);
+        assert!(norm(spectral::ExternalMotion::Molecule { linear: true }) < 1e-12);
+    }
+
+    fn physical_cbe() -> (CbePes, Vec<f64>, f64) {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut pes = CbePes::open_located().expect("libcbe");
+        let bytes = std::fs::read(root.join("testdata/cbe_saddle_x.f64")).expect("saddle");
+        let mut saddle = vec![0.0; bytes.len() / 8];
+        for (slot, chunk) in saddle.iter_mut().zip(bytes.chunks_exact(8)) {
+            *slot = f64::from_le_bytes(chunk.try_into().expect("f64"));
+        }
+        let evaluated = pes.evaluate(&saddle, 1, saddle.len(), 0);
+        let energy = *evaluated.energy.first().expect("saddle energy");
+        (pes, saddle, energy)
+    }
+
+    fn cbe_orbit_at_any_index(
+        pes: &mut CbePes,
+        saddle: &[f64],
+        energy: f64,
+        temperature: f64,
+    ) -> Result<Instanton, SiError> {
+        let masses = masses();
+        pes.set_phase(Phase::Saddle);
+        let (mode, _, _) = unstable_direction(
+            pes,
+            saddle,
+            &masses,
+            spectral::ExternalMotion::Molecule { linear: false },
+        )?;
+        let curvature = pes.directional(saddle, &mode)?;
+        let rayleigh = mode
+            .iter()
+            .zip(&curvature.value)
+            .map(|(component, slope)| component * slope)
+            .sum();
+        let beta = 1.0 / (KB_DEFAULT * temperature);
+        let mut counter = CallCounter::default();
+        pes.set_phase(Phase::Orbit);
+        orbit::solve_orbit_any_index(
+            &orbit::OrbitSeed::Saddle {
+                x_ts: saddle,
+                rayleigh,
+                mode: &mode,
+            },
+            &orbit::OrbitFrame {
+                masses: &masses,
+                motion: spectral::ExternalMotion::Molecule { linear: false },
+            },
+            energy,
+            beta,
+            pes,
+            &mut counter,
+            action_tolerance(),
+        )
+    }
+
+    fn assert_index<T>(path: &str, expected: usize, found: usize, result: Result<T, SiError>) {
+        match result {
+            Err(SiError::Index {
+                expected: actual_expected,
+                found: actual_found,
+                ..
+            }) if actual_expected == expected && actual_found == found => {}
+            Err(other) => panic!("{path} returned {other}"),
+            Ok(_) => panic!("{path} accepted Morse index {found}"),
+        }
+    }
+
+    /// The saddle spectrum is index one. The stored orbit Hessian is index
+    /// three, so `found != 1` mutated to `<` or `<=` would continue. Hill
+    /// samples are then non-finite and cannot return the same index error.
+    #[test]
+    fn a_stored_index_three_orbit_is_refused_before_the_hill_product() {
+        struct SplitCurvature {
+            phase: Phase,
+        }
+
+        impl Pes for SplitCurvature {
+            fn set_phase(&mut self, phase: Phase) {
+                self.phase = phase;
+            }
+
+            fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+                if self.phase == Phase::Hill {
+                    return PesDeriv {
+                        energy: vec![f64::NAN; n_geom],
+                        gradient: (deriv >= 1).then(|| vec![f64::NAN; n_geom * n_dof]),
+                        hessian: (deriv >= 2).then(|| vec![f64::NAN; n_geom * n_dof * n_dof]),
+                    };
+                }
+                let orbit = self.phase == Phase::Orbit;
+                let mut energy = vec![0.0; n_geom];
+                let mut gradient = vec![0.0; n_geom * n_dof];
+                let mut hessian = vec![0.0; n_geom * n_dof * n_dof];
+                for (geometry, point) in xs.chunks_exact(n_dof).take(n_geom).enumerate() {
+                    for (coordinate, &value) in point.iter().enumerate() {
+                        let curvature = if orbit || coordinate == 0 { -1.0 } else { 1.0 };
+                        let slot = geometry * n_dof + coordinate;
+                        energy[geometry] += 0.5 * curvature * value * value;
+                        gradient[slot] = curvature * value;
+                        hessian[slot * n_dof + coordinate] = curvature;
+                    }
+                }
+                PesDeriv {
+                    energy,
+                    gradient: (deriv >= 1).then_some(gradient),
+                    hessian: (deriv >= 2).then_some(hessian),
+                }
+            }
+
+            fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+                let orbit = self.phase == Phase::Orbit;
+                let value = v
+                    .iter()
+                    .enumerate()
+                    .map(|(coordinate, component)| {
+                        let curvature = if orbit || coordinate == 0 { -1.0 } else { 1.0 };
+                        curvature * component
+                    })
+                    .collect();
+                Ok(DirectionalProduct {
+                    value,
+                    cubic: vec![0.0; x.len()],
+                    quartic: vec![0.0; x.len()],
+                    ops: x.len() as u64,
+                    scale: 1.0,
+                })
+            }
+        }
+
+        let masses = [1.0; 3];
+        let saddle = [0.0; 3];
+        let coeff = [0.0; 6];
+        let mut pes = SplitCurvature {
+            phase: Phase::Saddle,
+        };
+        let system = crate::ColdSystem {
+            masses: &masses,
+            x_ts: &saddle,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let result = uniform_ln_kappa_refined(
+            &mut pes,
+            &system,
+            1.0 / KB_DEFAULT,
+            0,
+            Some((&coeff, 2)),
+            |_, _| Ok(()),
+        );
+        match result {
+            Err(SiError::Index {
+                expected: 1,
+                found: 3,
+                ..
+            }) => {}
+            Err(error) => panic!("stored index-three orbit returned {error}"),
+            Ok(_) => panic!("stored index-three orbit was accepted"),
+        }
+    }
+
+    #[test]
+    #[ignore = "cold 18-DOF CBE solve at 50 K takes about 38 minutes under CBE_TEST_LOCK"]
+    fn shared_50_kelvin_orbit_load_bears_the_public_index_gates() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (mut pes, saddle, energy) = physical_cbe();
+        let instanton =
+            cbe_orbit_at_any_index(&mut pes, &saddle, energy, 50.0).expect("50 K orbit");
+        assert_eq!(instanton.index, 3);
+        let masses = masses();
+        let beta = 1.0 / (KB_DEFAULT * 50.0);
+        pes.set_phase(Phase::Orbit);
+        let mut solve_counter = CallCounter::default();
+        assert_index(
+            "solve_orbit",
+            1,
+            3,
+            orbit::solve_orbit(
+                &orbit::OrbitSeed::Orbit {
+                    coeff: &instanton.coeff,
+                    k: instanton.k_count,
+                },
+                &orbit::OrbitFrame {
+                    masses: &masses,
+                    motion: spectral::ExternalMotion::Molecule { linear: false },
+                },
+                energy,
+                beta,
+                &mut pes,
+                &mut solve_counter,
+                action_tolerance(),
+            ),
+        );
+        let nodes = hill_grid(
+            &instanton.coeff,
+            instanton.k_count,
+            masses.len(),
+            &masses,
+            beta,
+            action_tolerance(),
+        )
+        .expect("50 K Hill grid");
+
+        pes.set_phase(Phase::Hill);
+        let mut counter = CallCounter::default();
+        let (samples, _) = spectral::fluctuation_samples(
+            &instanton.coeff,
+            instanton.k_count,
+            beta,
+            &masses,
+            &mut pes,
+            &mut counter,
+            nodes,
+        )
+        .expect("50 K fluctuations");
+        assert_index(
+            "hill_log_ratio_bordered",
+            1,
+            3,
+            hill::hill_log_ratio_bordered(
+                &samples,
+                nodes,
+                masses.len(),
+                beta,
+                &instanton.coeff,
+                instanton.k_count,
+                &masses,
+                HILL_REMOVE,
+                None,
+                true,
+            ),
+        );
+        assert_index(
+            "cbe_hill_grid",
+            1,
+            3,
+            cbe_hill_grid(
+                &mut pes,
+                &saddle,
+                energy,
+                50.0,
+                &instanton.coeff,
+                instanton.k_count,
+                nodes,
+            ),
+        );
+    }
+
+    #[test]
+    #[ignore = "cold 18-DOF CBE solve at 40 K takes about 28 minutes under CBE_TEST_LOCK"]
+    fn cbe_ln_kappa_refuses_the_40_kelvin_collinear_orbit() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (mut pes, saddle, energy) = physical_cbe();
+        assert_index(
+            "cbe_ln_kappa",
+            1,
+            3,
+            cbe_ln_kappa(&mut pes, &saddle, energy, 40.0),
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn a_dual_integer_powers_at_zero_are_exact_through_third_order() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let library = unsafe {
+            libloading::Library::new(crate::cbe::locate_cbe_library().expect("libcbe"))
+                .expect("libcbe")
+        };
+        let probe: libloading::Symbol<unsafe extern "C" fn(*mut f64)> = unsafe {
+            library
+                .get(c"dual_zero_powers_probe".to_bytes_with_nul())
+                .expect("dual zero-powers probe")
+        };
+        let mut derivatives = [0.0; 12];
+        unsafe { probe(derivatives.as_mut_ptr()) };
+        assert_eq!(
+            derivatives,
+            [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 5.0, 7.0, 0.0, 0.0, 2.0, 30.0]
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn cbe_rates_keep_the_100_and_150_kelvin_certificates() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        // Regression pins. The contains checks compare these literals with
+        // [11.4502260, 11.4502262] and [28.5439038, 28.5439040]. The rate
+        // gate is the summed bar capped at LN_KAPPA_CERTIFICATION_BAR (1e-4).
+        let pin_150 = 11.450226192641;
+        let pin_100 = 28.543903915777;
+        assert!(
+            (11.4502260..=11.4502262).contains(&pin_150),
+            "150 K regression pin {pin_150}"
+        );
+        assert!(
+            (28.5439038..=28.5439040).contains(&pin_100),
+            "100 K regression pin {pin_100}"
+        );
+        let (mut pes, saddle, energy) = physical_cbe();
+        let at_150 = cbe_ln_kappa(
+            &mut pes,
+            &saddle,
+            energy,
+            spectral::pre_codata_kelvin(150.0),
+        )
+        .expect("150 K rate");
+        let gap_150 = (at_150.log_kappa - pin_150).abs();
+        assert!(
+            gap_150 <= at_150.bar && at_150.bar <= hill::LN_KAPPA_CERTIFICATION_BAR,
+            "150 K ln kappa {} pin {pin_150} gap {gap_150} bar {}",
+            at_150.log_kappa,
+            at_150.bar
+        );
+        let rate_forces_150 = at_150
+            .forces
+            .checked_add(2)
+            .expect("150 K rate force count");
+        assert!(
+            rate_forces_150 <= 20_426,
+            "150 K rate used {rate_forces_150} forces"
+        );
+        let history = at_150.newton_history();
+        assert!(!history.is_empty());
+        for record in history {
+            assert_eq!(
+                record.linear_residual,
+                crate::newton::LinearResidual::Factored
+            );
+            assert_eq!(record.krylov_solver, None);
+            assert_eq!(record.krylov_final_relative_residual, None);
+            assert_eq!(record.gmres_final_relative_residual(), None);
+            assert!(record.residual_norm.is_finite() && record.state_step_norm.is_finite());
+            assert!(record.weighted_step_norm > 0.0 && record.state_step_norm > 0.0);
+        }
+        let last = history.last().expect("the orbit took a Newton step");
+        assert!(last.accepted && last.residual_norm < last.tolerance);
+
+        let at_100 = cbe_ln_kappa(
+            &mut pes,
+            &saddle,
+            energy,
+            spectral::pre_codata_kelvin(100.0),
+        )
+        .expect("100 K rate");
+        let gap_100 = (at_100.log_kappa - pin_100).abs();
+        eprintln!(
+            "CBE rates: 150 K ln {:.11} bar {:.3e} rate_forces {rate_forces_150} hvps {} products {}; 100 K ln {:.11} bar {:.3e} orbit/Hill forces {} hvps {} products {}",
+            at_150.log_kappa,
+            at_150.bar,
+            at_150.hvps,
+            at_150.products,
+            at_100.log_kappa,
+            at_100.bar,
+            at_100.forces,
+            at_100.hvps,
+            at_100.products
+        );
+        assert!(
+            gap_100 <= at_100.bar && at_100.bar <= hill::LN_KAPPA_CERTIFICATION_BAR,
+            "100 K ln kappa {} pin {pin_100} gap {gap_100} bar {}",
+            at_100.log_kappa,
+            at_100.bar
+        );
+
+        let at_150_2018 = cbe_ln_kappa(&mut pes, &saddle, energy, 150.0).expect("150 K 2018 rate");
+        assert!(at_150_2018.log_kappa.is_finite());
+        assert!(at_150_2018.bar <= hill::LN_KAPPA_CERTIFICATION_BAR);
+        let at_100_2018 = cbe_ln_kappa(&mut pes, &saddle, energy, 100.0).expect("100 K 2018 rate");
+        assert!(at_100_2018.log_kappa.is_finite());
+        assert!(at_100_2018.bar <= hill::LN_KAPPA_CERTIFICATION_BAR);
+    }
+
+    /// A second open under a live handle would rerun `PREPOT` on the shared
+    /// COMMON blocks. It is refused before the library is touched, and a
+    /// reopen after the drop sees the fresh surface again.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn a_second_live_handle_is_refused_and_a_reopen_is_fresh() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let library = crate::cbe::locate_cbe_library().expect("libcbe");
+        let (mut first, saddle, _) = physical_cbe();
+        let gradient = |pes: &mut CbePes| -> Vec<u64> {
+            let out = pes.evaluate(&saddle, 1, saddle.len(), 1);
+            out.gradient
+                .expect("gradient")
+                .iter()
+                .map(|g| g.to_bits())
+                .collect()
+        };
+        let fresh = gradient(&mut first);
+        assert!(matches!(
+            CbePes::open(&library),
+            Err(SiError::SurfaceInUse {
+                surface: std::borrow::Cow::Borrowed("libcbe")
+            })
+        ));
+        assert_eq!(gradient(&mut first), fresh);
+        drop(first);
+        let mut reopened = CbePes::open(&library).expect("reopen");
+        assert_eq!(gradient(&mut reopened), fresh);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_cbe_jet_is_symmetric_to_its_roundoff() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut pes = CbePes::open_located().expect("libcbe");
+        let bytes = std::fs::read(root.join("testdata/cbe_saddle_x.f64")).expect("saddle");
+        let mut x = vec![0.0; bytes.len() / 8];
+        for (slot, chunk) in x.iter_mut().zip(bytes.chunks_exact(8)) {
+            *slot = f64::from_le_bytes(chunk.try_into().expect("f64"));
+        }
+        let mut along = vec![0.0; x.len()];
+        along[0] = 1.0;
+        let mut across = vec![0.0; x.len()];
+        across[3] = 1.0;
+        let column = pes.directional(&x, &along).expect("product");
+        let other = pes.directional(&x, &across).expect("product");
+        let gap = (other.value[0] - column.value[3]).abs();
+        let bar = column.roundoff() + other.roundoff();
+        eprintln!(
+            "cbe jet roundoff {} * eps * {:.6e} = {:.6e}",
+            column.ops,
+            column.scale,
+            column.roundoff()
+        );
+        assert!(gap <= bar, "symmetry gap {gap} bar {bar}");
+        let spot = pes.evaluate(&x, 1, 18, 1);
+        let mut slope = 0.0;
+        for (component, direction) in spot.gradient.expect("gradient").iter().zip(&along) {
+            slope += component * direction;
+        }
+        let energy = spot.energy[0];
+        let _ = (energy, slope);
+        assert!(column.ops > 0, "the jet counted no operations");
+    }
+
+    /// The real saddle. Eckart is projected out, and a repeated vibrational
+    /// eigenvalue is still two stable factors.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_cbe_saddle_keeps_every_vibrational_copy() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut pes = CbePes::open_located().expect("libcbe");
+        let bytes = std::fs::read(root.join("testdata/cbe_saddle_x.f64")).expect("saddle");
+        let mut x = vec![0.0; bytes.len() / 8];
+        for (slot, chunk) in x.iter_mut().zip(bytes.chunks_exact(8)) {
+            *slot = f64::from_le_bytes(chunk.try_into().expect("f64"));
+        }
+        let masses = masses();
+        let (_mode, spectrum, _) = unstable_direction(
+            &mut pes,
+            &x,
+            &masses,
+            spectral::ExternalMotion::Molecule { linear: false },
+        )
+        .expect("spectrum");
+        let rigid = spectral::rigid_modes(
+            spectral::ExternalMotion::Molecule { linear: false },
+            spectral::cartesian_atoms(masses.len()).expect("CBE atoms"),
+        )
+        .count();
+        assert_eq!(
+            spectrum.len(),
+            masses.len() - rigid,
+            "vibrations {spectrum:?}"
+        );
+        let beta = 1.0 / (KB_DEFAULT * 100.0);
+        let (_, stable) = partition_vibrations(&spectrum).expect("partition");
+        assert_eq!(stable.len(), spectrum.len() - 1);
+        let mut probe = vec![0.0; x.len()];
+        probe[0] = 1.0;
+        let jet = pes.directional(&x, &probe).expect("roundoff");
+        let split = (spectrum.len() as f64) * jet.roundoff();
+        let mut paired = false;
+        for (i, left) in stable.iter().enumerate() {
+            for right in stable.iter().skip(i + 1) {
+                if (left - right).abs() <= split {
+                    paired = true;
+                }
+            }
+        }
+        assert!(
+            paired,
+            "a degenerate vibration collapsed to one copy: {stable:?} split {split:.3e}"
+        );
+        let sum = saddle_log_2sinh(&spectrum, beta).expect("sum");
+        eprintln!("cbe saddle stable sum {sum:.12} copies {}", stable.len());
+    }
+
+    /// A diagonal curvature is a chain of one-dimensional invariant subspaces.
+    /// Stopping on the first axis would drop every other vibration.
+    #[test]
+    fn a_diagonal_curvature_keeps_every_axis() {
+        let curvatures = vec![-0.25, 0.25, 0.25, 1.0];
+        let mut pes = Diagonal(curvatures.clone());
+        let x = vec![0.0; curvatures.len()];
+        let masses = vec![1.0; curvatures.len()];
+        let (_mode, spectrum, products) =
+            unstable_direction(&mut pes, &x, &masses, spectral::ExternalMotion::None)
+                .expect("spectrum");
+        assert_eq!(spectrum.len(), curvatures.len(), "{spectrum:?}");
+        assert!(products >= curvatures.len() as u64, "products {products}");
+        let mut found = spectrum.clone();
+        found.sort_by(|left, right| left.total_cmp(right));
+        let mut expect = curvatures.clone();
+        expect.sort_by(|left, right| left.total_cmp(right));
+        let scale = expect
+            .iter()
+            .fold(0.0_f64, |acc, value| acc.max(value.abs()));
+        let bar = (curvatures.len() * curvatures.len()) as f64 * f64::EPSILON * scale;
+        for (got, truth) in found.iter().zip(&expect) {
+            assert!((got - truth).abs() <= bar, "{found:?} {expect:?} bar {bar}");
+        }
+        let beta = 4.0;
+        let sum = saddle_log_2sinh(&spectrum, beta).expect("sum");
+        let once = crate::spectral::log_two_sinh(0.5 * beta * 0.5).expect("pair");
+        let other = crate::spectral::log_two_sinh(0.5 * beta * 1.0).expect("stiff");
+        let closed = once + once + other;
+        let sum_bar = 16.0 * f64::EPSILON * closed.abs();
+        assert!(
+            (sum - closed).abs() <= sum_bar,
+            "stable sum {sum} closed {closed} bar {sum_bar}"
+        );
+    }
+
+    /// Eckart removal is a projection. A degenerate vibration in the
+    /// complement is two eigenvalues, not a stand-in for a missing rigid mode.
+    #[test]
+    fn a_degenerate_pair_is_kept_after_the_eckart_projection() {
+        let mut x = vec![0.0; 9];
+        x[3] = 1.0;
+        x[7] = 1.0;
+        let masses = vec![1.0; 9];
+        let (eckart, _, _) = crate::spectral::eckart_basis(&x, &masses).expect("eckart");
+        let rank = eckart.len() / x.len();
+        let atoms = crate::spectral::cartesian_atoms(x.len()).expect("three coordinates per atom");
+        let expected = crate::spectral::rigid_modes(
+            crate::spectral::ExternalMotion::Molecule { linear: false },
+            atoms,
+        )
+        .count();
+        assert_eq!(rank, expected, "a bent triatomic keeps every rigid mode");
+        assert!(!crate::spectral::molecule_is_linear(&x, &masses).expect("class"));
+        let mut complement: Vec<Vec<f64>> = Vec::new();
+        for axis in 0..x.len() {
+            let mut probe = vec![0.0; x.len()];
+            probe[axis] = 1.0;
+            project_out(&mut probe, &eckart, rank);
+            for column in &complement {
+                let coeff = dot(column, &probe);
+                for (slot, value) in probe.iter_mut().zip(column) {
+                    *slot -= coeff * value;
+                }
+            }
+            let norm = dot(&probe, &probe).sqrt();
+            let roundoff = (rank * x.len()) as f64 * f64::EPSILON;
+            if norm > roundoff {
+                for value in &mut probe {
+                    *value /= norm;
+                }
+                complement.push(probe);
+            }
+        }
+        assert_eq!(complement.len(), 3, "the complement is the vibrations");
+        let curvatures = [-0.25, 0.25, 0.25];
+        let mut pes = Complement {
+            axes: complement,
+            curvatures: curvatures.to_vec(),
+        };
+        let (_mode, spectrum, _) = unstable_direction(
+            &mut pes,
+            &x,
+            &masses,
+            spectral::ExternalMotion::Molecule { linear: false },
+        )
+        .expect("spectrum");
+        assert_eq!(spectrum.len(), curvatures.len(), "{spectrum:?}");
+        let beta = 4.0;
+        let sum = saddle_log_2sinh(&spectrum, beta).expect("sum");
+        let once = crate::spectral::log_two_sinh(0.5 * beta * 0.5).expect("one copy");
+        let closed = once + once;
+        let bar = 16.0 * f64::EPSILON * closed.abs();
+        assert!(
+            (sum - closed).abs() <= bar,
+            "degenerate pair summed to {sum}, both copies are {closed}, bar {bar}, spectrum {spectrum:?}"
+        );
+    }
+
+    struct Diagonal(Vec<f64>);
+
+    impl Pes for Diagonal {
+        fn evaluate(
+            &mut self,
+            _xs: &[f64],
+            n_geom: usize,
+            _n_dof: usize,
+            _deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            crate::pes::PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: None,
+                hessian: None,
+            }
+        }
+
+        fn directional(
+            &mut self,
+            _x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            let mut value = vec![0.0; v.len()];
+            for (slot, (curvature, component)) in value.iter_mut().zip(self.0.iter().zip(v)) {
+                *slot = curvature * component;
+            }
+            let scale = value
+                .iter()
+                .fold(0.0_f64, |acc, entry| acc.max(entry.abs()));
+            Ok(crate::pes::DirectionalProduct::quadratic(
+                value,
+                v.len() as u64,
+                scale,
+            ))
+        }
+    }
+
+    struct Complement {
+        axes: Vec<Vec<f64>>,
+        curvatures: Vec<f64>,
+    }
+
+    impl Pes for Complement {
+        fn evaluate(
+            &mut self,
+            _xs: &[f64],
+            n_geom: usize,
+            _n_dof: usize,
+            _deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            crate::pes::PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: None,
+                hessian: None,
+            }
+        }
+
+        fn directional(
+            &mut self,
+            _x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            let mut value = vec![0.0; v.len()];
+            for (axis, curvature) in self.axes.iter().zip(&self.curvatures) {
+                let coeff = dot(axis, v);
+                for (slot, component) in value.iter_mut().zip(axis) {
+                    *slot += curvature * coeff * component;
+                }
+            }
+            let scale = value
+                .iter()
+                .fold(0.0_f64, |acc, entry| acc.max(entry.abs()));
+            Ok(crate::pes::DirectionalProduct::quadratic(
+                value,
+                (v.len() * self.axes.len()) as u64,
+                scale,
+            ))
+        }
+    }
+
+    /// Sato LEPS for collinear H + H2 in three dimensions. Analytic Hessian, test surface only.
+    ///
+    /// The rigid translation and rotation counts are derived from this dimension.
+    struct LepsH2;
+
+    const LEPS_WELL: f64 = 0.17446;
+    const LEPS_RE: f64 = 1.40083;
+    const LEPS_BETA: f64 = 1.027;
+    const LEPS_SATO: f64 = 0.132;
+    const H_MASS: f64 = 1.00794 * AMU;
+
+    fn leps_pair(r: f64) -> (f64, f64, f64, f64, f64, f64) {
+        let x = (-LEPS_BETA * (r - LEPS_RE)).exp();
+        let dx = -LEPS_BETA * x;
+        let d2x = LEPS_BETA * LEPS_BETA * x;
+        let c1 = LEPS_WELL / (1.0 + LEPS_SATO);
+        let c3 = LEPS_WELL / (1.0 - LEPS_SATO);
+        let e1 = c1 * (x * x - 2.0 * x);
+        let e3 = c3 * (x * x + 2.0 * x);
+        let de1 = c1 * (2.0 * x - 2.0) * dx;
+        let de3 = c3 * (2.0 * x + 2.0) * dx;
+        let d2e1 = c1 * (2.0 * dx * dx + (2.0 * x - 2.0) * d2x);
+        let d2e3 = c3 * (2.0 * dx * dx + (2.0 * x + 2.0) * d2x);
+        (
+            0.5 * (e1 + e3),
+            0.5 * (e1 - e3),
+            0.5 * (de1 + de3),
+            0.5 * (de1 - de3),
+            0.5 * (d2e1 + d2e3),
+            0.5 * (d2e1 - d2e3),
+        )
+    }
+
+    fn leps_jet(x: &[f64]) -> (f64, [f64; 9], [f64; 81]) {
+        let atoms = [[x[0], x[1], x[2]], [x[3], x[4], x[5]], [x[6], x[7], x[8]]];
+        let pairs = [(0usize, 1usize), (1, 2), (0, 2)];
+        let mut dist = [0.0; 3];
+        let mut vecs = [[0.0; 3]; 3];
+        let mut q = [0.0; 3];
+        let mut j = [0.0; 3];
+        let mut dq = [0.0; 3];
+        let mut dj = [0.0; 3];
+        let mut d2q = [0.0; 3];
+        let mut d2j = [0.0; 3];
+        for (p, (a, b)) in pairs.iter().enumerate() {
+            for axis in 0..3 {
+                vecs[p][axis] = atoms[*b][axis] - atoms[*a][axis];
+                dist[p] += vecs[p][axis] * vecs[p][axis];
+            }
+            dist[p] = dist[p].sqrt();
+            let radial = leps_pair(dist[p]);
+            q[p] = radial.0;
+            j[p] = radial.1;
+            dq[p] = radial.2;
+            dj[p] = radial.3;
+            d2q[p] = radial.4;
+            d2j[p] = radial.5;
+        }
+        let exchange =
+            j[0] * j[0] + j[1] * j[1] + j[2] * j[2] - j[0] * j[1] - j[1] * j[2] - j[2] * j[0];
+        let root = if exchange > 0.0 { exchange.sqrt() } else { 0.0 };
+        let alive = root > 1.0e-14;
+        let safe = if root > 1.0e-14 { root } else { 1.0e-14 };
+        let u = [
+            2.0 * j[0] - j[1] - j[2],
+            2.0 * j[1] - j[0] - j[2],
+            2.0 * j[2] - j[0] - j[1],
+        ];
+        let mut slope = [0.0; 3];
+        if alive {
+            for p in 0..3 {
+                slope[p] = u[p] / (2.0 * safe);
+            }
+        }
+        let du = [[2.0, -1.0, -1.0], [-1.0, 2.0, -1.0], [-1.0, -1.0, 2.0]];
+        let mut d2_exchange = [[0.0; 3]; 3];
+        if alive {
+            for a in 0..3 {
+                for b in 0..3 {
+                    d2_exchange[a][b] = du[a][b] / (2.0 * safe) - slope[a] * slope[b] / safe;
+                }
+            }
+        }
+        let mut d_radius = [0.0; 3];
+        let mut d2_radius = [[0.0; 3]; 3];
+        for a in 0..3 {
+            d_radius[a] = dq[a] - slope[a] * dj[a];
+            for b in 0..3 {
+                d2_radius[a][b] = -d2_exchange[a][b] * dj[a] * dj[b];
+            }
+        }
+        for p in 0..3 {
+            d2_radius[p][p] += d2q[p] - slope[p] * d2j[p];
+        }
+        let energy = q[0] + q[1] + q[2] - root;
+        let mut gradient = [0.0; 9];
+        let mut hessian = [0.0; 81];
+        for (p, (atom_a, atom_b)) in pairs.iter().enumerate() {
+            let length = if dist[p] > 1.0e-14 { dist[p] } else { 1.0e-14 };
+            let mut unit = [0.0; 3];
+            for axis in 0..3 {
+                unit[axis] = vecs[p][axis] / length;
+            }
+            let first = d_radius[p];
+            let second = d2_radius[p][p];
+            let mut block = [[0.0; 3]; 3];
+            for row in 0..3 {
+                for col in 0..3 {
+                    let diagonal = if row == col { 1.0 } else { 0.0 };
+                    let outer = unit[row] * unit[col];
+                    block[row][col] = first * (diagonal - outer) / length + second * outer;
+                }
+            }
+            let ia = 3 * atom_a;
+            let ib = 3 * atom_b;
+            for row in 0..3 {
+                for col in 0..3 {
+                    hessian[(ia + row) * 9 + ia + col] += block[row][col];
+                    hessian[(ib + row) * 9 + ib + col] += block[row][col];
+                    hessian[(ia + row) * 9 + ib + col] -= block[row][col];
+                    hessian[(ib + row) * 9 + ia + col] -= block[row][col];
+                }
+                gradient[ia + row] -= first * unit[row];
+                gradient[ib + row] += first * unit[row];
+            }
+        }
+        (energy, gradient, hessian)
+    }
+
+    fn leps_saddle() -> (Vec<f64>, f64) {
+        let mut lo = 1.5;
+        let mut hi = 3.2;
+        let bond_slope = |bond: f64| {
+            let mut x = [0.0; 9];
+            x[0] = -bond;
+            x[6] = bond;
+            let (_energy, gradient, _hessian) = leps_jet(&x);
+            -gradient[0] + gradient[6]
+        };
+        let mut f_lo = bond_slope(lo);
+        let f_hi = bond_slope(hi);
+        assert!(f_lo * f_hi < 0.0, "LEPS saddle bracket did not change sign");
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            let f_mid = bond_slope(mid);
+            if f_mid * f_lo > 0.0 {
+                lo = mid;
+                f_lo = f_mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let bond = 0.5 * (lo + hi);
+        let mut x = vec![0.0; 9];
+        x[0] = -bond;
+        x[6] = bond;
+        let (energy, _gradient, _hessian) = leps_jet(&x);
+        (x, energy)
+    }
+
+    impl Pes for LepsH2 {
+        fn spatial_dimension(&self) -> Option<usize> {
+            Some(3)
+        }
+
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            let mut energy = Vec::with_capacity(n_geom);
+            let mut gradient = if deriv >= 1 {
+                Some(Vec::with_capacity(n_geom * n_dof))
+            } else {
+                None
+            };
+            let mut hessian = if deriv >= 2 {
+                Some(Vec::with_capacity(n_geom * n_dof * n_dof))
+            } else {
+                None
+            };
+            for geometry in 0..n_geom {
+                let point = &xs[geometry * n_dof..(geometry + 1) * n_dof];
+                let (value, slope, second) = leps_jet(point);
+                energy.push(value);
+                if let Some(slot) = gradient.as_mut() {
+                    slot.extend_from_slice(&slope);
+                }
+                if let Some(slot) = hessian.as_mut() {
+                    slot.extend_from_slice(&second);
+                }
+            }
+            PesDeriv {
+                energy,
+                gradient,
+                hessian,
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let (_energy, _gradient, hessian) = leps_jet(x);
+            let mut value = vec![0.0; x.len()];
+            for row in 0..x.len() {
+                for col in 0..x.len() {
+                    value[row] += hessian[row * 9 + col] * v[col];
+                }
+            }
+            let mut scale = 1.0;
+            for component in &value {
+                if component.abs() > scale {
+                    scale = component.abs();
+                }
+            }
+            Ok(DirectionalProduct::quadratic(value, 400, scale))
+        }
+    }
+
+    fn periodic_index_on_cosine<P: Pes>(
+        inst: &Instanton,
+        beta: f64,
+        masses: &[f64],
+        pes: &mut P,
+    ) -> Result<(usize, usize, usize), SiError> {
+        let nodes = orbit::fluctuation_nq(inst.k_count);
+        let times: Vec<f64> = (0..nodes).map(|j| beta * j as f64 / nodes as f64).collect();
+        let geom = spectral::cosine_path(&inst.coeff, inst.k_count, masses.len(), beta, &times);
+        let (samples, n, _) = crate::shooting::jacobi_curvature_samples(
+            &inst.coeff,
+            inst.k_count,
+            beta,
+            &times,
+            &geom,
+            masses,
+            pes,
+            None,
+        )?;
+        let mono = crate::shooting::jacobi_monodromy(&samples, n)?;
+        let sturm = crate::shooting::sturm_oscillations(&samples, n, beta)
+            .map_err(crate::shooting::ConjugateError::into_si)?;
+        let flow = crate::shooting::periodic_morse_index(&samples, n)
+            .map_err(crate::shooting::ConjugateError::into_si)?;
+        if flow != mono.unstable {
+            return Err(SiError::runtime(
+                "periodic_morse_index disagreed with the monodromy index",
+            ));
+        }
+        Ok((flow, sturm.total, sturm.maslov))
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn h_ch4_300k_shooting_index_matches_the_projected_orbit() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (mut pes, x_ts, e_ts) = physical_cbe();
+        let masses = masses();
+        let temperature = 300.0;
+        let beta = 1.0 / (KB_DEFAULT * temperature);
+        pes.set_phase(Phase::Saddle);
+        let (mode, _spectrum, _products) = unstable_direction(
+            &mut pes,
+            &x_ts,
+            &masses,
+            spectral::ExternalMotion::Molecule { linear: false },
+        )
+        .expect("unstable mode");
+        let curvature = pes.directional(&x_ts, &mode).expect("rayleigh");
+        let mut rayleigh = 0.0;
+        for (component, slope) in mode.iter().zip(&curvature.value) {
+            rayleigh += component * slope;
+        }
+        let mut counter = CallCounter::default();
+        pes.set_phase(Phase::Orbit);
+        let inst = orbit::solve_orbit(
+            &orbit::OrbitSeed::Saddle {
+                x_ts: &x_ts,
+                rayleigh,
+                mode: &mode,
+            },
+            &orbit::OrbitFrame {
+                masses: &masses,
+                motion: spectral::ExternalMotion::Molecule { linear: false },
+            },
+            e_ts,
+            beta,
+            &mut pes,
+            &mut counter,
+            action_tolerance(),
+        )
+        .expect("H+CH4 orbit");
+        let started = std::time::Instant::now();
+        let (negative, oscillations, maslov) =
+            periodic_index_on_cosine(&inst, beta, &masses, &mut pes).expect("index");
+        let wall_s = started.elapsed().as_secs_f64();
+        eprintln!(
+            "H+CH4 300 K shooting negative {negative} osc {oscillations} maslov {maslov} projected {} wall {wall_s:.6}",
+            inst.index
+        );
+        assert!(inst.index >= 0);
+        assert_eq!(negative, inst.index as usize);
+        assert_eq!(negative, 1);
+    }
+
+    #[test]
+    fn leps_saddle_has_one_negative_curvature() {
+        let (x_ts, energy) = leps_saddle();
+        let (_value, gradient, hessian) = leps_jet(&x_ts);
+        let mut slope = 0.0;
+        for component in gradient {
+            if component.abs() > slope {
+                slope = component.abs();
+            }
+        }
+        assert!(slope < 1.0e-8, "saddle gradient {slope}");
+        assert!(energy.is_finite());
+        let mut weighted = hessian;
+        let root = H_MASS.sqrt();
+        for row in 0..9 {
+            for col in 0..9 {
+                weighted[row * 9 + col] /= root * root;
+            }
+        }
+        let (values, _vectors) = crate::linalg::eigh(&weighted, 9).expect("saddle spectrum");
+        let negative = values.iter().filter(|value| **value < -1.0e-12).count();
+        let kernel = values.iter().filter(|value| value.abs() <= 1.0e-12).count();
+        assert_eq!(negative, 2, "saddle eigenvalues {values:?}");
+        assert_eq!(kernel, 5, "saddle eigenvalues {values:?}");
+    }
+
+    #[test]
+    fn h_h2_300k_collinear_orbit_is_refused_and_the_saddle_period_is_counted() {
+        let (x_ts, e_ts) = leps_saddle();
+        let masses = vec![H_MASS; 9];
+        let beta = 1.0 / (KB_DEFAULT * 300.0);
+        let mut pes = LepsH2;
+        pes.set_phase(Phase::Saddle);
+        let (mode, _spectrum, _products) = unstable_direction(
+            &mut pes,
+            &x_ts,
+            &masses,
+            spectral::ExternalMotion::Molecule { linear: false },
+        )
+        .expect("unstable mode");
+        let curvature = pes.directional(&x_ts, &mode).expect("rayleigh");
+        let mut rayleigh = 0.0;
+        for (component, slope) in mode.iter().zip(&curvature.value) {
+            rayleigh += component * slope;
+        }
+        let mut counter = CallCounter::default();
+        pes.set_phase(Phase::Orbit);
+        let refused = orbit::solve_orbit(
+            &orbit::OrbitSeed::Saddle {
+                x_ts: &x_ts,
+                rayleigh,
+                mode: &mode,
+            },
+            &orbit::OrbitFrame {
+                masses: &masses,
+                motion: spectral::ExternalMotion::Molecule { linear: false },
+            },
+            e_ts,
+            beta,
+            &mut pes,
+            &mut counter,
+            action_tolerance(),
+        );
+        assert!(refused.is_err());
+        let (_energy, _gradient, hessian) = leps_jet(&x_ts);
+        let root = H_MASS.sqrt();
+        let mut weighted = hessian;
+        for row in 0..9 {
+            for col in 0..9 {
+                weighted[row * 9 + col] /= root * root;
+            }
+        }
+        let samples = vec![crate::shooting::JacobiSample {
+            duration: beta,
+            tau: 0.5 * beta,
+            curvature: weighted.to_vec(),
+        }];
+        let mono = crate::shooting::jacobi_monodromy(&samples, 9).expect("monodromy");
+        let sturm = crate::shooting::sturm_oscillations(&samples, 9, beta)
+            .map_err(crate::shooting::ConjugateError::into_si)
+            .expect("sturm");
+        eprintln!(
+            "H+H2 saddle period 300 K negative {} osc {} maslov {}",
+            mono.unstable, sturm.total, sturm.maslov
+        );
+        assert_eq!(mono.unstable, 4);
+        assert_eq!(sturm.total, 4);
+        assert_eq!(sturm.maslov, 4);
+    }
+}
