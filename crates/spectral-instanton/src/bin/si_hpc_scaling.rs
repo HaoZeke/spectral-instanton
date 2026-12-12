@@ -27,12 +27,10 @@ use spectral_instanton::chirped_hill::{ChirpSchedule, ChirpedHillConfig, HillSec
 use spectral_instanton::chirped_kernel::ChirpedPhaseSpaceKernel;
 use spectral_instanton::dft::{CrystalFrame, CrystalLayout, AMU_TO_AU, BOHR_PER_ANGSTROM};
 use spectral_instanton::dlpack::{
-    cuda_dlpack_to_f64_vec, dlpack_as_array_view, dlpack_to_con_frames,
-    f64_slice_into_cuda_dlpack, f64_vec_into_dlpack, ChirpedOrbitDlpack,
+    cuda_dlpack_to_f64_vec, dlpack_as_array_view, dlpack_to_con_frames, f64_slice_into_cuda_dlpack,
+    f64_vec_into_dlpack, ChirpedOrbitDlpack,
 };
-use spectral_instanton::gpu::{
-    gpu_available, gpu_device_info, gpu_peak_scratch_bytes, set_gpu_enabled,
-};
+use spectral_instanton::gpu::{gpu_available, gpu_device_info, gpu_peak_scratch_bytes, set_gpu_enabled};
 use spectral_instanton::hpc::{
     active_thread_policy, chirped_cosine_hill_hpc_with_backend,
     chirped_temperature_ladder_hpc_with_backend, omp_max_threads, ComputeBackend, HpcThreadPool,
@@ -175,7 +173,11 @@ fn project_coupled_kink(
     for n in 0..n_modes {
         for m in 0..m_nodes {
             let u = m as f64 * h;
-            let wu = if m == 0 || m + 1 == m_nodes { 0.5 * h } else { h };
+            let wu = if m == 0 || m + 1 == m_nodes {
+                0.5 * h
+            } else {
+                h
+            };
             let tau = sched.tau(u);
             let q0 = -pes.well_half_span * (0.5 * omega_bar * tau).tanh();
             let phi = if n == 0 {
@@ -195,7 +197,8 @@ fn project_coupled_kink(
 }
 
 fn load_f64_file(path: &Path) -> Result<Vec<f64>, SiError> {
-    let bytes = std::fs::read(path).map_err(|e| SiError::runtime(format!("read {:?}: {e}", path)))?;
+    let bytes =
+        std::fs::read(path).map_err(|e| SiError::runtime(format!("read {:?}: {e}", path)))?;
     Ok(bytes
         .chunks_exact(8)
         .map(|w| f64::from_le_bytes(w.try_into().expect("f64")))
@@ -563,10 +566,7 @@ fn build_ice_ih_system(
     })
 }
 
-fn export_orbit_con(
-    out_dir: &Path,
-    sys: &BuiltSystem,
-) -> Result<Option<ConOrbitRefData>, SiError> {
+fn export_orbit_con(out_dir: &Path, sys: &BuiltSystem) -> Result<Option<ConOrbitRefData>, SiError> {
     let Some(ref template) = sys.template_frame else {
         return Ok(None);
     };
@@ -762,7 +762,17 @@ fn print_report_summary(report: &HpcScalingReportData) {
     }
     println!(
         "{:<44} {:>5} {:>12} {:>7} {:>9} {:>7} {:>9} {:>8} {:>8} {:>9} {:>10}",
-        "system", "dim", "backend", "workers", "1-orb(s)", "spdup", "eig(s)", "gp(s)", "lad(s)", "ladSpd", "maxDelta"
+        "system",
+        "dim",
+        "backend",
+        "workers",
+        "1-orb(s)",
+        "spdup",
+        "eig(s)",
+        "gp(s)",
+        "lad(s)",
+        "ladSpd",
+        "maxDelta"
     );
     for e in &report.entries {
         println!(
@@ -936,8 +946,13 @@ fn main() -> Result<(), SiError> {
             set_gpu_enabled(false);
             let (_, gp_cpu1_sec) =
                 fit_gp_surrogate(sys.dof, &sys.cfg, &sys.c_modes, &sys.pes, 0.74, 1.14, 4)?;
-            let (res_cpu1, t_cpu1) =
-                time_single_orbit(sys, &serial_comm, &pool1, ComputeBackend::CpuLapack, cli.trials)?;
+            let (res_cpu1, t_cpu1) = time_single_orbit(
+                sys,
+                &serial_comm,
+                &pool1,
+                ComputeBackend::CpuLapack,
+                cli.trials,
+            )?;
             let ref_action = res_cpu1.action_residual.half_action;
             let ref_ld2 = res_cpu1.hill.log_abs_det_ratio_fredholm;
             let ref_ld3 = res_cpu1.hill.log_abs_det_ratio_fredholm_det3;
@@ -1081,8 +1096,7 @@ fn main() -> Result<(), SiError> {
 
         for (sys_idx, sys) in systems.iter().enumerate() {
             let masses = vec![1.0; sys.dof];
-            let (sp_res, sp_wall) =
-                time_single_orbit(sys, &world, &pool, backend, cli.trials)?;
+            let (sp_res, sp_wall) = time_single_orbit(sys, &world, &pool, backend, cli.trials)?;
 
             world.barrier()?;
             let t_lad = Instant::now();
@@ -1302,7 +1316,11 @@ fn main() -> Result<(), SiError> {
                 surface_eval_seconds: sp_res.surface_eval_seconds,
                 gram_assembly_seconds: sp_res.gram_whitened_assembly_seconds,
                 eigensolve_and_tail_seconds: sp_res.eigensolve_and_tail_seconds,
-                single_orbit_speedup: if sp_wall > 0.0 { base_sp_wall / sp_wall } else { 0.0 },
+                single_orbit_speedup: if sp_wall > 0.0 {
+                    base_sp_wall / sp_wall
+                } else {
+                    0.0
+                },
                 max_delta,
                 ladder_rungs: lad_rungs_done,
                 ladder_seconds: lad_wall,

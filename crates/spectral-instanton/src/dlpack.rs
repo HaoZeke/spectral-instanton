@@ -226,11 +226,7 @@ pub struct PesDerivDlpack {
 impl PesDerivDlpack {
     /// Convert a [`PesDeriv`] into owned `DLPackTensor` handles without copying
     /// the underlying `Vec<f64>` allocations.
-    pub fn from_pes_deriv(
-        deriv: PesDeriv,
-        n_geom: usize,
-        n_dof: usize,
-    ) -> Result<Self, SiError> {
+    pub fn from_pes_deriv(deriv: PesDeriv, n_geom: usize, n_dof: usize) -> Result<Self, SiError> {
         let energy = f64_vec_into_dlpack(deriv.energy, &[n_geom])?;
         let gradient = match deriv.gradient {
             Some(g) => Some(f64_vec_into_dlpack(g, &[n_geom, n_dof])?),
@@ -361,7 +357,13 @@ impl ChirpedOrbitDlpack {
         let h = 1.0 / (2 * n_modes) as f64;
         let u_vec: Vec<f64> = (0..m_quad).map(|m| (m as f64) * h).collect();
         let w_vec: Vec<f64> = (0..m_quad)
-            .map(|m| if m == 0 || m + 1 == m_quad { 0.5 * h } else { h })
+            .map(|m| {
+                if m == 0 || m + 1 == m_quad {
+                    0.5 * h
+                } else {
+                    h
+                }
+            })
             .collect();
         let tau_vec: Vec<f64> = u_vec.iter().map(|&u| config.schedule.tau(u)).collect();
         let a_vec: Vec<f64> = u_vec.iter().map(|&u| config.schedule.jacobian(u)).collect();
@@ -377,7 +379,10 @@ impl ChirpedOrbitDlpack {
                     (1.0, 0.0)
                 } else {
                     let nf = n as f64;
-                    (sqrt2 * (nf * pi * u).cos(), -sqrt2 * nf * pi * (nf * pi * u).sin())
+                    (
+                        sqrt2 * (nf * pi * u).cos(),
+                        -sqrt2 * nf * pi * (nf * pi * u).sin(),
+                    )
                 };
                 for alpha in 0..d {
                     let c = c_modes[n * d + alpha];
@@ -611,7 +616,13 @@ impl<P: Pes + Send> ChirpedActionObjective<P> {
         let h = 1.0 / (2 * n_modes) as f64;
         let u_nodes: Vec<f64> = (0..m_quad).map(|m| (m as f64) * h).collect();
         let u_weights: Vec<f64> = (0..m_quad)
-            .map(|m| if m == 0 || m + 1 == m_quad { 0.5 * h } else { h })
+            .map(|m| {
+                if m == 0 || m + 1 == m_quad {
+                    0.5 * h
+                } else {
+                    h
+                }
+            })
             .collect();
         let a_vals: Vec<f64> = u_nodes
             .iter()
@@ -657,9 +668,9 @@ impl<P: Pes + Send> ChirpedActionObjective<P> {
                 .map_err(|_| SiError::runtime("poisoned ChirpedActionObjective mutex"))?;
             pes.try_evaluate(&q_nodes, m_quad, d, 1)?
         };
-        let grad_v = got
-            .gradient
-            .ok_or_else(|| SiError::runtime("ChirpedActionObjective: surface returned no gradient"))?;
+        let grad_v = got.gradient.ok_or_else(|| {
+            SiError::runtime("ChirpedActionObjective: surface returned no gradient")
+        })?;
 
         let mut action = 0.0;
         let mut grad_c = vec![0.0; n_modes * d];
@@ -686,7 +697,9 @@ impl<P: Pes + Send> ChirpedActionObjective<P> {
     }
 
     fn eval_and_grad_unfallible(&self, x: ArrayView1<f64>) -> (f64, Vec<f64>) {
-        let slice = x.as_slice().expect("ChirpedActionObjective input must be contiguous");
+        let slice = x
+            .as_slice()
+            .expect("ChirpedActionObjective input must be contiguous");
         match self.checked_action_and_grad(slice) {
             Ok(pair) => pair,
             Err(err) => {
@@ -695,7 +708,10 @@ impl<P: Pes + Send> ChirpedActionObjective<P> {
                         *slot = Some(err);
                     }
                 }
-                (f64::NAN, vec![f64::NAN; self.config.n_modes * self.masses.len()])
+                (
+                    f64::NAN,
+                    vec![f64::NAN; self.config.n_modes * self.masses.len()],
+                )
             }
         }
     }
@@ -786,10 +802,10 @@ mod tests {
         fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
             assert_eq!(n_dof, 1);
             let energy: Vec<f64> = xs.iter().map(|&q| 0.25 * (q * q - 1.0).powi(2)).collect();
-            let gradient = (deriv >= 1)
-                .then(|| xs.iter().map(|&q| q * (q * q - 1.0)).collect::<Vec<f64>>());
-            let hessian = (deriv >= 2)
-                .then(|| xs.iter().map(|&q| 3.0 * q * q - 1.0).collect::<Vec<f64>>());
+            let gradient =
+                (deriv >= 1).then(|| xs.iter().map(|&q| q * (q * q - 1.0)).collect::<Vec<f64>>());
+            let hessian =
+                (deriv >= 2).then(|| xs.iter().map(|&q| 3.0 * q * q - 1.0).collect::<Vec<f64>>());
             assert_eq!(energy.len(), n_geom);
             PesDeriv {
                 energy,
@@ -832,7 +848,11 @@ mod tests {
         let view = dlpack_as_array_view(&tensor).unwrap();
         assert_eq!(view.shape(), &[2, 6]);
         // Unwrapped x of atom 0 in frame 1 should be -0.1, not +9.9
-        assert!((view[[1, 0]] - (-0.1)).abs() < 1.0e-12, "got {}", view[[1, 0]]);
+        assert!(
+            (view[[1, 0]] - (-0.1)).abs() < 1.0e-12,
+            "got {}",
+            view[[1, 0]]
+        );
 
         let rebuilt = dlpack_to_con_frames(&tensor, &f0).unwrap();
         assert_eq!(rebuilt.len(), 2);

@@ -375,7 +375,7 @@ fn singular_vector_residual(
     } else {
         rnorm / anorm
     };
-    if !(relative <= factor) {
+    if relative.is_nan() || relative > factor {
         return Err(SiError::runtime(format!(
             "singular-vector residual {relative:.8e} exceeds {factor:.8e}"
         )));
@@ -768,21 +768,52 @@ pub fn ldl_logabs_inertia(a: &[f64], n: usize, zero: f64) -> Result<(f64, usize)
         return Err(SiError::value("ldl matrix input is not finite"));
     }
     let mut acol = to_col(a, n, n);
+    ldl_logabs_from_lower(&mut acol, n, zero)
+}
+
+/// [`ldl_logabs_inertia`] for a matrix that is exactly symmetric, factored in
+/// the caller's buffer. Row-major and column-major storage coincide for such a
+/// matrix, so no copy is made; the buffer holds the factors on return.
+pub fn ldl_logabs_inertia_in_place(
+    a: &mut [f64],
+    n: usize,
+    zero: f64,
+) -> Result<(f64, usize), SiError> {
+    if !zero.is_finite() || zero < 0.0 {
+        return Err(SiError::value(
+            "ldl inertia zero threshold must be finite and non-negative",
+        ));
+    }
+    if n == 0 {
+        return Ok((0.0, 0));
+    }
+    if n.checked_mul(n) != Some(a.len()) {
+        return Err(SiError::value("ldl matrix length is not n * n"));
+    }
+    if a.iter().any(|v| !v.is_finite()) {
+        return Err(SiError::value("ldl matrix input is not finite"));
+    }
+    ldl_logabs_from_lower(a, n, zero)
+}
+
+/// Factor the lower triangle of a column-major matrix and read `ln|det|` and
+/// the negative count from the Bunch-Kaufman `D`.
+fn ldl_logabs_from_lower(acol: &mut [f64], n: usize, zero: f64) -> Result<(f64, usize), SiError> {
     let mut ipiv = vec![0i32; n];
     let mut work = [0.0];
     let mut info = 0i32;
+    // A workspace query reads the order only and leaves the matrix alone.
     unsafe {
         lapack::dsytrf(
-            b'L', n as i32, &mut acol, n as i32, &mut ipiv, &mut work, -1, &mut info,
+            b'L', n as i32, acol, n as i32, &mut ipiv, &mut work, -1, &mut info,
         );
     }
     let lwork = work[0] as i32;
-    acol = to_col(a, n, n);
     let mut work = vec![0.0; lwork.max(1) as usize];
     info = 0;
     unsafe {
         lapack::dsytrf(
-            b'L', n as i32, &mut acol, n as i32, &mut ipiv, &mut work, lwork, &mut info,
+            b'L', n as i32, acol, n as i32, &mut ipiv, &mut work, lwork, &mut info,
         );
     }
     if info < 0 {
@@ -1414,6 +1445,39 @@ mod tests {
         let bound = f64::EPSILON * expect.abs().max(1.0) * (eigenvalues.len() as f64);
         assert!((got - expect).abs() <= bound, "{got} vs {expect}");
         assert!(alpha.abs() > 0.0);
+    }
+
+    #[test]
+    fn the_in_place_factorization_matches_the_copying_one() {
+        let n = 40usize;
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        };
+        let mut h = vec![0.0; n * n];
+        for i in 0..n {
+            for j in i..n {
+                let value = if i == j {
+                    if i < 2 {
+                        -1.5 - i as f64
+                    } else {
+                        1.0 + i as f64
+                    }
+                } else {
+                    0.3 * next()
+                };
+                h[i * n + j] = value;
+                h[j * n + i] = value;
+            }
+        }
+        let (copied_log, copied_neg) = ldl_logabs_inertia(&h, n, 0.0).unwrap();
+        let mut work = h.clone();
+        let (log, neg) = ldl_logabs_inertia_in_place(&mut work, n, 0.0).unwrap();
+        assert_eq!(neg, copied_neg);
+        assert_eq!(log.to_bits(), copied_log.to_bits());
     }
 
     #[test]

@@ -1744,7 +1744,9 @@ impl<O: Pes> GpCurvaturePes<O> {
             self.capi.model_mean_hessian_batch_checked,
         ) {
             if xs.iter().any(|v| !v.is_finite()) {
-                return Err(SiError::value("hessian_batch received non-finite coordinate"));
+                return Err(SiError::value(
+                    "hessian_batch received non-finite coordinate",
+                ));
             }
             self.fit()?;
             let n_c = checked_c_int(n, "n_points")?;
@@ -1772,10 +1774,7 @@ impl<O: Pes> GpCurvaturePes<O> {
                     return Err(SiError::NonFiniteCurvature);
                 }
                 for m in 0..n {
-                    for (v, s) in h[m * d * d..(m + 1) * d * d]
-                        .iter_mut()
-                        .zip(&self.saddle.h)
-                    {
+                    for (v, s) in h[m * d * d..(m + 1) * d * d].iter_mut().zip(&self.saddle.h) {
                         *v += s;
                     }
                 }

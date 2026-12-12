@@ -7,7 +7,7 @@ own later (rsx, or CPMD through rgpot). The cosine Jacobian is the dense
 contraction in `galerkin`.
 
 Build with a system LAPACK and BLAS (`liblapack-dev` on Debian). The
-[installation page](../../docs/src/install.md) lists every prerequisite and
+[installation page](../../docs/orgmode/install.org) lists every prerequisite and
 the cargo features.
 
 ```

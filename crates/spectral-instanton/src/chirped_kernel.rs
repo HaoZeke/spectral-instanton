@@ -434,11 +434,7 @@ impl ChirpedPhaseSpaceKernel {
         if n_total == 0 {
             return Vec::new();
         }
-        let w_points: Vec<Vec<f64>> = self
-            .points_z
-            .chunks(d)
-            .map(|z| self.to_w(z))
-            .collect();
+        let w_points: Vec<Vec<f64>> = self.points_z.chunks(d).map(|z| self.to_w(z)).collect();
         // Basis vectors e_p in z-space mapped through J: s_w[p] = J e_p.
         // Since F_z,p = -dV/dz_p = -(J grad_w V)_p = (J F_w)_p = s_w[p] . F_w.
         let s_w: Vec<Vec<f64>> = (0..d)
@@ -474,10 +470,8 @@ impl ChirpedPhaseSpaceKernel {
                         let d_sa: f64 = delta.iter().zip(&s_w[pa]).map(|(x, y)| x * y).sum();
                         block[row_off + col_base] = -kk * d_sa;
                         for pb in 0..d {
-                            let d_sb: f64 =
-                                delta.iter().zip(&s_w[pb]).map(|(x, y)| x * y).sum();
-                            let sa_sb: f64 =
-                                s_w[pa].iter().zip(&s_w[pb]).map(|(x, y)| x * y).sum();
+                            let d_sb: f64 = delta.iter().zip(&s_w[pb]).map(|(x, y)| x * y).sum();
+                            let sa_sb: f64 = s_w[pa].iter().zip(&s_w[pb]).map(|(x, y)| x * y).sum();
                             block[row_off + col_base + 1 + pb] = kk * (sa_sb - d_sa * d_sb);
                         }
                     }
@@ -718,8 +712,8 @@ impl ChirpedPhaseSpaceKernel {
                 for i in 0..d {
                     for p in 0..d {
                         let diag = if i == p { 1.0 } else { 0.0 };
-                        hw[i * d + p] +=
-                            coeff * (dl[i] * dl[p] - diag) - kk * (dl[i] * a_fw[p] + dl[p] * a_fw[i]);
+                        hw[i * d + p] += coeff * (dl[i] * dl[p] - diag)
+                            - kk * (dl[i] * a_fw[p] + dl[p] * a_fw[i]);
                     }
                 }
             }
@@ -1008,7 +1002,13 @@ impl ChirpedPhaseSpaceKernel {
         let h = 1.0 / (2 * config.n_modes) as f64;
         let u_nodes: Vec<f64> = (0..m_quad).map(|m| (m as f64) * h).collect();
         let u_weights: Vec<f64> = (0..m_quad)
-            .map(|m| if m == 0 || m + 1 == m_quad { 0.5 * h } else { h })
+            .map(|m| {
+                if m == 0 || m + 1 == m_quad {
+                    0.5 * h
+                } else {
+                    h
+                }
+            })
             .collect();
         let a_vals: Vec<f64> = u_nodes
             .iter()
@@ -1150,7 +1150,9 @@ impl<O: Pes> ChirpedGpPes<O> {
     ) -> Result<Self, SiError> {
         let d = x_ts.len();
         if d == 0 || masses.len() != d || h_ts_cartesian.len() != d * d {
-            return Err(SiError::value("ChirpedGpPes: saddle/mass dimension mismatch"));
+            return Err(SiError::value(
+                "ChirpedGpPes: saddle/mass dimension mismatch",
+            ));
         }
         if x_ts
             .iter()
@@ -1229,12 +1231,14 @@ impl<O: Pes> ChirpedGpPes<O> {
     pub fn observe(&mut self, xs: &[f64], n_geom: usize) -> Result<usize, SiError> {
         let d = self.x_ts.len();
         if xs.len() != n_geom * d {
-            return Err(SiError::value("ChirpedGpPes::observe: geometry batch length"));
+            return Err(SiError::value(
+                "ChirpedGpPes::observe: geometry batch length",
+            ));
         }
         let got = self.oracle.try_evaluate(xs, n_geom, d, 1)?;
-        let grad = got
-            .gradient
-            .ok_or_else(|| SiError::runtime("ChirpedGpPes::observe: oracle returned no gradient"))?;
+        let grad = got.gradient.ok_or_else(|| {
+            SiError::runtime("ChirpedGpPes::observe: oracle returned no gradient")
+        })?;
         let mut z_batch = Vec::with_capacity(n_geom * d);
         let mut e_res = Vec::with_capacity(n_geom);
         let mut g_res = Vec::with_capacity(n_geom * d);
@@ -1437,7 +1441,11 @@ impl ChirpedPathHessianKernel {
                 hi = u;
             }
             let df = self.schedule.jacobian(u);
-            let next = if df > 0.0 { u - f / df } else { 0.5 * (lo + hi) };
+            let next = if df > 0.0 {
+                u - f / df
+            } else {
+                0.5 * (lo + hi)
+            };
             u = if next > lo && next < hi {
                 next
             } else {
@@ -1469,7 +1477,8 @@ impl ChirpedPathHessianKernel {
                 continue;
             }
             self.warped_angles.push(phi);
-            self.values.extend_from_slice(&hessians[i * d2..(i + 1) * d2]);
+            self.values
+                .extend_from_slice(&hessians[i * d2..(i + 1) * d2]);
             added += 1;
         }
         if added > 0 {
@@ -1781,7 +1790,10 @@ mod tests {
         let a_proj = [1.0, 0.0, 0.0, 0.0];
         let var_at_0 = kernel.hessian_trace_variance(&samples[0], &a_proj).unwrap();
         let var_away = kernel.hessian_trace_variance(&[0.9, 0.9], &a_proj).unwrap();
-        assert!(var_at_0 >= 0.0 && var_at_0 < 1.0e-4, "var_at_0 = {var_at_0}");
+        assert!(
+            var_at_0 >= 0.0 && var_at_0 < 1.0e-4,
+            "var_at_0 = {var_at_0}"
+        );
         assert!(var_away > var_at_0, "{var_away} <= {var_at_0}");
     }
 
@@ -1813,14 +1825,18 @@ mod tests {
             .map(|i| chirped_sched.tau(i as f64 / (n_train - 1) as f64))
             .collect();
         let w_chirped: Vec<f64> = taus_chirped.iter().map(|&t| true_w(t)).collect();
-        chirped_gp.add_tau_samples(&taus_chirped, &w_chirped).unwrap();
+        chirped_gp
+            .add_tau_samples(&taus_chirped, &w_chirped)
+            .unwrap();
         chirped_gp.fit(None).unwrap();
 
         let taus_uniform: Vec<f64> = (0..n_train)
             .map(|i| uniform_sched.tau(i as f64 / (n_train - 1) as f64))
             .collect();
         let w_uniform: Vec<f64> = taus_uniform.iter().map(|&t| true_w(t)).collect();
-        uniform_gp.add_tau_samples(&taus_uniform, &w_uniform).unwrap();
+        uniform_gp
+            .add_tau_samples(&taus_uniform, &w_uniform)
+            .unwrap();
         uniform_gp.fit(None).unwrap();
 
         // Evaluate across the kink region [P/2 - 2*tau_0, P/2 + 2*tau_0]
