@@ -2213,6 +2213,47 @@ mod tests {
         );
     }
 
+    /// Restores the beta-linear continuation predictor on drop.
+    struct RootPredictorScope;
+
+    impl Drop for RootPredictorScope {
+        fn drop(&mut self) {
+            crate::orbit::set_root_predictor(false);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_root_predictor_shortens_the_150_kelvin_continuation() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let _restore = RootPredictorScope;
+        let (mut pes, saddle, energy) = physical_cbe();
+        let temperature = spectral::pre_codata_kelvin(150.0);
+        let linear = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("linear");
+        crate::orbit::set_root_predictor(true);
+        let rooted = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("rooted");
+        let cost = |row: &CbeLnKappa| row.forces + 2 * row.hvps;
+        eprintln!(
+            "150 K gradient equivalents: beta-linear {} root {}; ln kappa {:.12} {:.12}",
+            cost(&linear),
+            cost(&rooted),
+            linear.log_kappa,
+            rooted.log_kappa
+        );
+        // The first rung leaves the seed where the amplitude still grows as
+        // the root of beta - beta_c; the beta-linear step overshoots it.
+        assert!(4 * cost(&rooted) < 3 * cost(&linear));
+        assert_eq!(rooted.k_count, linear.k_count);
+        let shift = (rooted.log_kappa - linear.log_kappa).abs();
+        assert!(
+            shift <= rooted.bar + linear.bar,
+            "ln kappa moved by {shift:e}"
+        );
+    }
+
     /// Restores the Hill Hessian reuse on drop.
     struct HillReuseScope;
 
@@ -3081,6 +3122,9 @@ mod tests {
         }
         if let Ok(target) = std::env::var("SI_PROFILE_TARGET") {
             hill::set_ln_kappa_target(Some(target.parse().expect("target"))).expect("target");
+        }
+        if std::env::var("SI_PROFILE_ROOT_PREDICTOR").is_ok() {
+            crate::orbit::set_root_predictor(true);
         }
         if std::env::var("SI_PROFILE_SECANT").is_ok() {
             crate::orbit::set_amplitude_root(crate::orbit::AmplitudeRoot::Secant);

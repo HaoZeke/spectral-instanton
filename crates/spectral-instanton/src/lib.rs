@@ -329,7 +329,7 @@ pub use odd_wkb::{
 pub use orbit::{
     amplitude_root, bracket_amplitude, find_instanton, find_instanton_continue,
     find_instanton_from, fluctuation_nq, intermediate_rung_factor, set_amplitude_bracket,
-    set_amplitude_root, set_intermediate_rung_factor, set_intermediate_rungs,
+    set_amplitude_root, set_intermediate_rung_factor, set_intermediate_rungs, set_root_predictor,
     set_surrogate_stall_ratio, solve_orbit, surrogate_orbit, surrogate_stall_ratio, AmplitudeRoot,
     Instanton, OrbitFrame, OrbitSeed, COSINE_LIMIT, INTERMEDIATE_RUNG_FACTOR,
 };
