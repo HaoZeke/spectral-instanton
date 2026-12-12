@@ -392,9 +392,8 @@ pub(crate) const DETERMINANT_RESIDUAL_FRACTION: f64 = 1e-2;
 /// The returned orbit, taken by Newton to [`DETERMINANT_RESIDUAL_FRACTION`] times `tol`,
 /// or to the residual floor of the surface below `tol`.
 ///
-/// Only an orbit whose determinant is read is converged this far:
-/// continuation rungs and seeds are not, and the last rung is converged
-/// after its tail is trimmed.
+/// The last continuation rung needs the same refinement on its retained
+/// modes, before measuring the index and tangent.
 #[allow(clippy::too_many_arguments)]
 fn converge_for_determinant<P: Pes>(
     mut instanton: Instanton,
@@ -406,8 +405,25 @@ fn converge_for_determinant<P: Pes>(
     tol: f64,
 ) -> Result<Instanton, SiError> {
     let k = instanton.k_count;
+    let converged = determinant_step(&instanton.coeff, k, beta, masses, motion, pes, counter, tol)?;
+    instanton.coeff = converged.coeff;
+    instanton.newton.extend(converged.iterates);
+    Ok(instanton)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn determinant_step<P: Pes>(
+    coeff: &[f64],
+    k: usize,
+    beta: f64,
+    masses: &[f64],
+    motion: crate::spectral::ExternalMotion,
+    pes: &mut P,
+    counter: &mut CallCounter,
+    tol: f64,
+) -> Result<galerkin::NewtonOut, SiError> {
     let converged = galerkin::newton_cc_floor(
-        &instanton.coeff,
+        coeff,
         k,
         beta,
         masses,
@@ -418,15 +434,13 @@ fn converge_for_determinant<P: Pes>(
         dealias_m(k),
         Some(tol),
     )?;
-    instanton.coeff = converged.coeff;
     eprintln!(
         "determinant convergence at {k} cosines: {} steps [calls g={} h={}]",
         converged.iterates.len(),
         counter.gradient,
         counter.hessian
     );
-    instanton.newton.extend(converged.iterates);
-    Ok(instanton)
+    Ok(converged)
 }
 
 fn converge_cosines<P: Pes>(
@@ -660,6 +674,8 @@ struct ContinuationParams<'a, P> {
     e_ts: f64,
     tol: f64,
     require_index: bool,
+    /// Only the requested period supplies a fluctuation determinant.
+    final_period: bool,
     /// Crossover period of a saddle-seeded continuation, for the predictor.
     crossover: Option<f64>,
 }
@@ -708,6 +724,7 @@ fn continue_in_beta<P: Pes>(
         e_ts,
         tol,
         require_index,
+        final_period,
         crossover,
     } = params;
     let d = masses.len();
@@ -759,7 +776,11 @@ fn continue_in_beta<P: Pes>(
             motion,
             pes,
             counter,
-            ConvergenceCriteria { e_ts, tol },
+            ConvergenceCriteria {
+                e_ts,
+                tol,
+                determinant: final_period && target == beta1,
+            },
         ) {
             Ok(CosineSolve {
                 coeff: corrected,
@@ -772,22 +793,11 @@ fn continue_in_beta<P: Pes>(
                 if index != 1 {
                     eprintln!("continuation step accepted with index {index} (not enforced on this surface)");
                 }
-                // The doubling test returns the doubled orbit; carried into the
-                // next step it doubles again. Keep the coarsest count whose
-                // dropped tail is below half the tolerance.
-                let (kept, kk) = trim_tail(&corrected, kc, masses, target, 0.5 * tol);
-                if kk < kc {
-                    eprintln!("continuation: carrying {kk} cosines instead of {kc}");
-                }
                 beta = target;
-                coeff = kept;
-                k = kk;
+                coeff = corrected;
+                k = kc;
                 final_index = index;
-                tangent = if new_tangent.len() == kc * d {
-                    new_tangent[..kk * d].to_vec()
-                } else {
-                    new_tangent
-                };
+                tangent = new_tangent;
                 step = beta1 - beta;
                 continue;
             }
@@ -819,6 +829,7 @@ fn continue_in_beta<P: Pes>(
 struct ConvergenceCriteria {
     e_ts: f64,
     tol: f64,
+    determinant: bool,
 }
 
 fn converge_then_index<P: Pes>(
@@ -831,11 +842,27 @@ fn converge_then_index<P: Pes>(
     counter: &mut CallCounter,
     criteria: ConvergenceCriteria,
 ) -> Result<CosineSolve, SiError> {
-    let ConvergenceCriteria { e_ts, tol } = criteria;
-    let (corrected, kc, newton) = converge_cosines(
+    let ConvergenceCriteria {
+        e_ts,
+        tol,
+        determinant,
+    } = criteria;
+    let (corrected, kc, mut newton) = converge_cosines(
         predicted, k, target, masses, motion, pes, counter, e_ts, tol,
     )?;
-    let (kept, kk) = trim_tail(&corrected, kc, masses, target, 0.5 * tol);
+    // The two-grid action change is quadratic in the missing modes. A
+    // determinant responds at first order, including in the retained modes.
+    // Refine on the retained grid so the index, tangent and cached Hessians
+    // all refer to the orbit that supplies the fluctuations.
+    let (mut kept, kk) = trim_tail(&corrected, kc, masses, target, 0.5 * tol);
+    if kk < kc {
+        eprintln!("continuation: carrying {kk} cosines instead of {kc}");
+    }
+    if determinant {
+        let refined = determinant_step(&kept, kk, target, masses, motion, pes, counter, tol)?;
+        kept = refined.coeff;
+        newton.extend(refined.iterates);
+    }
     let (index, new_tangent) = index_and_tangent(&kept, kk, target, masses, motion, pes, counter)?;
     Ok(CosineSolve {
         coeff: kept,
@@ -1299,6 +1326,7 @@ fn find_instanton_any_index<P: Pes>(
                     e_ts,
                     tol: if j == rungs { tol } else { rung_tol },
                     require_index,
+                    final_period: j == rungs,
                     crossover: Some(beta_c),
                 },
             )?;
@@ -2048,27 +2076,20 @@ pub fn find_instanton_continue<P: Pes>(
             e_ts,
             tol,
             require_index,
+            final_period: true,
             crossover: None,
         },
     )?;
     newton.extend(continued);
-    converge_for_determinant(
-        Instanton {
-            coeff,
-            tangent,
-            k_count: k,
-            n_dof: d,
-            index,
-            from_saddle: false,
-            newton,
-        },
-        beta_to,
-        masses,
-        motion,
-        pes,
-        counter,
-        tol,
-    )
+    Ok(Instanton {
+        coeff,
+        tangent,
+        k_count: k,
+        n_dof: d,
+        index,
+        from_saddle: false,
+        newton,
+    })
 }
 
 /// Index-one cosine orbit at `beta` started from a stored coefficient vector
