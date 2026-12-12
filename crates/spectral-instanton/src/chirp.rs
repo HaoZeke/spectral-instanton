@@ -523,11 +523,11 @@ pub fn chirped_strip(
 
 /// Refinement-checked pole width of one orbit coordinate.
 ///
-/// `support` is the AAA support that supplied `��`. The kinetic width is
+/// `support` is the AAA support that supplied `σ`. The kinetic width is
 /// not a member of this value: a missing pole is [`SiError::value`].
 #[derive(Clone, Copy, Debug)]
 pub struct RefinedPoleWidth {
-    /// Kinetic centre, and `��` equal to the distance from `u*` to the pole.
+    /// Kinetic centre, and `σ` equal to the distance from `u*` to the pole.
     pub map: ChirpMap,
     /// AAA support count.
     pub support: usize,
@@ -535,7 +535,7 @@ pub struct RefinedPoleWidth {
     pub residual: f64,
 }
 
-/// Kinetic centre, and `��` from the nearest pole `ChirpMap::new` accepts.
+/// Kinetic centre, and `σ` from the nearest pole `ChirpMap::new` accepts.
 ///
 /// The sample starts at one Chebyshev node per retained cosine and doubles
 /// until the barycentric residual on an independent refinement is at most
@@ -690,19 +690,51 @@ fn refined_samples(
     }
 }
 
+/// Evaluate the half-angle map for the rational fit. Its residual subtracts
+/// nearly equal samples, so use the pinned inverse hyperbolic sine for both
+/// endpoint parameters and interior gaps. The map uses the same rounded
+/// endpoint parameters as the inverse grid, expressed here in sinh units.
+///
+/// Half-angle identity from gauss-jacobi-quad (see LICENSE-GaussJacobiQuad).
+fn pole_phase(map: &ChirpMap) -> impl Fn(f64) -> Result<f64, SiError> {
+    let half = 0.5 * map.theta_star;
+    let sigma = map.sigma;
+    let endpoint = |x: f64| libm::asinh(2.0 * x.powi(2) / sigma).sinh();
+    let plus = endpoint(half.sin());
+    let minus = endpoint(half.cos());
+    // log((p + hypot(1,p)) / (q + hypot(1,q))) without subtracting
+    // nearly equal logarithms. The half angle supplies delta = p - q.
+    let gap = |p: f64, q: f64, delta: f64| {
+        let scale = (1.0 + p * p).sqrt() + (1.0 + q * q).sqrt();
+        let displacement = delta * (1.0 + (p + q) / scale);
+        (displacement * (-libm::asinh(q)).exp()).ln_1p()
+    };
+    move |u| {
+        let half_angle = 0.5 * u.acos();
+        let from_plus = 2.0 * half_angle.sin().powi(2) / sigma;
+        let from_minus = 2.0 * half_angle.cos().powi(2) / sigma;
+        let interior = plus - from_plus;
+        let top = gap(plus, interior, from_plus);
+        let bottom = gap(minus, -interior, from_minus);
+        if !(top.is_finite() && bottom.is_finite() && top >= 0.0 && bottom >= 0.0)
+            || top + bottom == 0.0
+        {
+            return Err(SiError::value("invalid pole sample in the chirp map"));
+        }
+        Ok(2.0 * top.sqrt().atan2(bottom.sqrt()))
+    }
+}
+
 fn sample_on_chebyshev(
     n: usize,
     series: &SampledSeries<'_>,
 ) -> Result<(Vec<f64>, Vec<f64>), SiError> {
     let mut nodes = Vec::with_capacity(n);
     let mut phase = Vec::with_capacity(n);
+    let angle = pole_phase(series.map);
     for j in 0..n {
         let u = ((j as f64 + 0.5) * PI / n as f64).cos();
-        let theta = u.acos();
-        let phi = series
-            .map
-            .forward(theta)
-            .map_err(|_| SiError::value("the pole sample angle is outside the chirp map"))?;
+        let phi = angle(u)?;
         nodes.push(u);
         phase.push(phi);
     }
@@ -815,6 +847,26 @@ mod tests {
             ChirpMap::new(0.7, 3.0e-2).unwrap(),
             ChirpMap::new(2.9, 1.0e-4).unwrap(),
         ]
+    }
+
+    #[test]
+    fn rational_samples_agree_with_the_quadrature_map() {
+        for map in maps() {
+            let phase = pole_phase(&map);
+            let mut last = -1.0;
+            for j in 0..=1024 {
+                let u = (PI * j as f64 / 1024.0).cos();
+                let actual = phase(u).unwrap();
+                let expected = map.forward(u.acos()).unwrap();
+                // The derivative of asinh((u-u*)/sigma) is at most 1/sigma.
+                let tol = 32.0 * f64::EPSILON * (1.0 + map.sigma.recip());
+                assert!(actual > last && actual <= PI);
+                assert!((actual - expected).abs() <= tol, "{map:?} u={u}");
+                last = actual;
+            }
+            assert!(phase(f64::NAN).is_err());
+            assert!(phase(1.0 + f64::EPSILON).is_err());
+        }
     }
 
     #[test]
