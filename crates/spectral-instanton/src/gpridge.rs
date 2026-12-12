@@ -356,6 +356,17 @@ type ModelHessianTraceVarianceChecked = unsafe extern "C" fn(
     usize,
     *mut c_void,
 ) -> c_int;
+type ModelPosteriorCovarianceBatchChecked = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_void,
+    *const f64,
+    usize,
+    c_int,
+    c_int,
+    *mut f64,
+    usize,
+    *mut c_void,
+) -> c_int;
 type BackendName = unsafe extern "C" fn(c_int) -> *const c_char;
 type MpiInitialized = unsafe extern "C" fn() -> c_int;
 type MpiWorldRank = unsafe extern "C" fn() -> c_int;
@@ -415,6 +426,8 @@ struct Capi {
     model_predict_batch_checked: ModelPredictBatchChecked,
     model_mean_hessian_batch_checked: Option<ModelMeanHessianBatchChecked>,
     model_hessian_trace_variance_checked: Option<ModelHessianTraceVarianceChecked>,
+    /// ABI 1.27; without it the rate-directed acquisition is refused.
+    model_posterior_covariance_batch_checked: Option<ModelPosteriorCovarianceBatchChecked>,
     backend_name: Option<BackendName>,
     mpi_initialized: Option<MpiInitialized>,
     mpi_world_rank: Option<MpiWorldRank>,
@@ -475,6 +488,11 @@ impl Capi {
                 model_hessian_trace_variance_checked: sym(
                     &lib,
                     b"gpr_model_hessian_trace_variance_checked\0",
+                )
+                .ok(),
+                model_posterior_covariance_batch_checked: sym(
+                    &lib,
+                    b"gpr_model_posterior_covariance_batch_checked\0",
                 )
                 .ok(),
                 backend_name: sym(&lib, b"gpr_backend_name\0").ok(),
@@ -1115,6 +1133,83 @@ impl<O: Pes> GpCurvaturePes<O> {
             mobile
         };
         Ok((energy, gradient))
+    }
+
+    /// Joint latent posterior covariance of the residual energy and its
+    /// mobile gradient at `n` geometries, from
+    /// `gpr_model_posterior_covariance_batch_checked` (ABI 1.27).
+    ///
+    /// Row-major, order `n * (1 + n_dof)`: the energy of geometry `b` is
+    /// channel `b`, and gradient component `c` of geometry `b` is channel
+    /// `(1 + c) * n + b`. It carries no observation noise and no calibration,
+    /// so its diagonal is not what [`Self::predict_variance`] returns.
+    pub fn posterior_covariance(&mut self, xs: &[f64], n: usize) -> Result<Vec<f64>, SiError> {
+        let d = self.n_dof;
+        let (packed, dof) = variance_query(xs, n, d, self.gp_dof, &self.fixed_tail)?;
+        if packed.iter().any(|v| !v.is_finite()) {
+            return Err(SiError::runtime(
+                "posterior_covariance: a geometry is not finite",
+            ));
+        }
+        if self.rows_e.is_empty() {
+            return Err(SiError::runtime(
+                "posterior_covariance: the process has no observations",
+            ));
+        }
+        self.fit()?;
+        let covariance_fn = self
+            .capi
+            .model_posterior_covariance_batch_checked
+            .ok_or_else(|| {
+                SiError::runtime(
+                    "gpr_model_posterior_covariance_batch_checked is absent from this gpridge library",
+                )
+            })?;
+        let full_order = n
+            .checked_mul(dof + 1)
+            .ok_or_else(|| SiError::value("posterior_covariance: order overflowed"))?;
+        let cells = full_order
+            .checked_mul(full_order)
+            .ok_or_else(|| SiError::value("posterior_covariance: order overflowed"))?;
+        let mut full = vec![0.0; cells];
+        let n_c = checked_c_int(n, "n")?;
+        let dof_c = checked_c_int(dof, "gp_dof")?;
+        let started = Instant::now();
+        let rc = unsafe {
+            covariance_fn(
+                self.model,
+                std::ptr::null(),
+                packed.as_ptr(),
+                packed.len(),
+                n_c,
+                dof_c,
+                full.as_mut_ptr(),
+                full.len(),
+                std::ptr::null_mut(),
+            )
+        };
+        self.timers.variance += started.elapsed();
+        if rc != GPR_SUCCESS {
+            return Err(SiError::runtime(format!(
+                "gpr_model_posterior_covariance_batch_checked: {}",
+                self.capi.error()
+            )));
+        }
+        if full.iter().any(|v| !v.is_finite()) {
+            return Err(SiError::runtime(
+                "posterior_covariance: gpridge returned a non-finite covariance",
+            ));
+        }
+        if dof == d {
+            return Ok(full);
+        }
+        // The mobile channels are the leading ones in this order.
+        let order = n * (d + 1);
+        let mut mobile = Vec::with_capacity(order * order);
+        for i in 0..order {
+            mobile.extend_from_slice(&full[i * full_order..i * full_order + order]);
+        }
+        Ok(mobile)
     }
 
     /// Residual targets of every new geometry join the training rows.
@@ -2448,6 +2543,7 @@ mod tests {
             model_predict_batch_checked: batch,
             model_mean_hessian_batch_checked: None,
             model_hessian_trace_variance_checked: None,
+            model_posterior_covariance_batch_checked: None,
             backend_name: None,
             mpi_initialized: None,
             mpi_world_rank: None,

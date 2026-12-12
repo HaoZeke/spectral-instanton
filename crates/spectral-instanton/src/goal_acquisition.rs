@@ -316,9 +316,231 @@ pub fn transverse_curvature_identifiability_witness(
     })
 }
 
+/// Nodes chosen by [`select_rate_directed_nodes`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateDirectedPicks {
+    /// Standard deviation of the goal before any pick.
+    pub goal_std: f64,
+    /// Nodes in the order they were chosen.
+    pub picks: Vec<usize>,
+    /// Standard deviation of the goal once every pick is observed without
+    /// noise, at fixed hyperparameters.
+    pub projected_goal_std: f64,
+}
+
+/// Relative ridge on a candidate block before it is solved.
+const RATE_DIRECTED_RIDGE: f64 = 1e-10;
+
+/// Greedy choice of the nodes whose observation lowers the variance of one
+/// linear functional of the node energies the most.
+///
+/// `covariance` is the joint posterior covariance of the energy and the
+/// gradient at `n` nodes of dimension `d`: row-major, order `n * (1 + d)`,
+/// with the energy of node `b` at `b` and gradient component `c` of node `b`
+/// at `(1 + c) * n + b`. The goal is `sum_b weights[b] * E_b`. Observing node
+/// `j` means its energy and whole gradient, and lowers the goal variance by
+/// `c_j^T C_j^{-1} c_j`, where `C_j` is the block of node `j` and `c_j` its
+/// covariance with the goal. After each pick the covariance is conditioned on
+/// that block, so later picks account for what the earlier ones already tell.
+/// Picking stops when the goal deviation is at most `target_std`, after
+/// `max_picks` nodes, or when no node lowers the variance further.
+pub fn select_rate_directed_nodes(
+    covariance: &[f64],
+    n: usize,
+    d: usize,
+    weights: &[f64],
+    target_std: f64,
+    max_picks: usize,
+) -> Result<RateDirectedPicks, SiError> {
+    let block = d + 1;
+    let order = n
+        .checked_mul(block)
+        .ok_or_else(|| SiError::value("rate-directed selection: order overflows"))?;
+    let cells = order
+        .checked_mul(order)
+        .ok_or_else(|| SiError::value("rate-directed selection: order overflows"))?;
+    if n == 0
+        || covariance.len() != cells
+        || weights.len() != n
+        || target_std.is_nan()
+        || target_std < 0.0
+        || covariance.iter().chain(weights).any(|v| !v.is_finite())
+    {
+        return Err(SiError::value("invalid select_rate_directed_nodes inputs"));
+    }
+    let mut k = covariance.to_vec();
+    let goal = |k: &[f64]| -> (Vec<f64>, f64) {
+        let mut v = vec![0.0; order];
+        for (i, slot) in v.iter_mut().enumerate() {
+            let row = &k[i * order..i * order + n];
+            *slot = row.iter().zip(weights).map(|(x, w)| x * w).sum();
+        }
+        let s2: f64 = v[..n].iter().zip(weights).map(|(x, w)| x * w).sum();
+        (v, s2.max(0.0))
+    };
+    let (mut v, mut s2) = goal(&k);
+    let initial = s2;
+    let limit = target_std * target_std;
+    let mut taken = vec![false; n];
+    let mut picks = Vec::new();
+    while s2 > limit && picks.len() < max_picks {
+        let mut best: Option<(usize, f64, Vec<f64>)> = None;
+        for j in (0..n).filter(|&j| !taken[j]) {
+            let mut c_block = vec![0.0; block * block];
+            let mut scale = 0.0_f64;
+            for a in 0..block {
+                for b in 0..block {
+                    c_block[a * block + b] = k[(a * n + j) * order + b * n + j];
+                }
+                scale = scale.max(c_block[a * block + a]);
+            }
+            if scale <= 0.0 {
+                continue;
+            }
+            for a in 0..block {
+                c_block[a * block + a] += RATE_DIRECTED_RIDGE * scale;
+            }
+            let c: Vec<f64> = (0..block).map(|a| v[a * n + j]).collect();
+            let Ok(x) = linalg::solve_columns(&c_block, block, &c, 1) else {
+                continue;
+            };
+            let drop: f64 = c.iter().zip(&x).map(|(p, q)| p * q).sum();
+            if drop.is_finite() && best.as_ref().map_or(true, |(_, r, _)| drop > *r) {
+                best = Some((j, drop, c_block));
+            }
+        }
+        let Some((j, drop, c_block)) = best else {
+            break;
+        };
+        if drop <= 1e-12 * initial {
+            break;
+        }
+        // K <- K - K[:, Y_j] C_j^{-1} K[Y_j, :].
+        let mut rows = vec![0.0; block * order];
+        for a in 0..block {
+            let source = (a * n + j) * order;
+            rows[a * order..(a + 1) * order].copy_from_slice(&k[source..source + order]);
+        }
+        let solved = linalg::solve_columns(&c_block, block, &rows, order)?;
+        for i in 0..order {
+            for a in 0..block {
+                let u = rows[a * order + i];
+                if u == 0.0 {
+                    continue;
+                }
+                let x = &solved[a * order..(a + 1) * order];
+                for (cell, xv) in k[i * order..(i + 1) * order].iter_mut().zip(x) {
+                    *cell -= u * xv;
+                }
+            }
+        }
+        taken[j] = true;
+        picks.push(j);
+        (v, s2) = goal(&k);
+    }
+    Ok(RateDirectedPicks {
+        goal_std: initial.sqrt(),
+        picks,
+        projected_goal_std: s2.sqrt(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `phi phi^T` for deterministic pseudo-random features.
+    fn feature_covariance(order: usize, rank: usize) -> Vec<f64> {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut phi = vec![0.0; order * rank];
+        for value in phi.iter_mut() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *value = ((state >> 11) as f64 / (1u64 << 53) as f64) - 0.5;
+        }
+        let mut k = vec![0.0; order * order];
+        for i in 0..order {
+            for j in 0..order {
+                k[i * order + j] = (0..rank)
+                    .map(|r| phi[i * rank + r] * phi[j * rank + r])
+                    .sum();
+            }
+        }
+        k
+    }
+
+    #[test]
+    fn the_projected_deviation_is_the_conditional_one_on_the_picked_blocks() {
+        let (n, d) = (5, 2);
+        let order = n * (d + 1);
+        let k = feature_covariance(order, 12);
+        let weights = [0.3, 0.2, 0.2, 0.2, 0.1];
+        let chosen = select_rate_directed_nodes(&k, n, d, &weights, 0.0, 2).expect("selection");
+        assert_eq!(chosen.picks.len(), 2);
+        let observed: Vec<usize> = chosen
+            .picks
+            .iter()
+            .flat_map(|&j| (0..=d).map(move |a| a * n + j))
+            .collect();
+        let p = observed.len();
+        let goal_row = |i: usize| -> f64 { (0..n).map(|b| k[i * order + b] * weights[b]).sum() };
+        let prior: f64 = (0..n).map(|b| weights[b] * goal_row(b)).sum();
+        let cross: Vec<f64> = observed.iter().map(|&i| goal_row(i)).collect();
+        let mut gram = vec![0.0; p * p];
+        for (a, &i) in observed.iter().enumerate() {
+            for (b, &j) in observed.iter().enumerate() {
+                gram[a * p + b] = k[i * order + j];
+            }
+        }
+        let solved = linalg::solve_columns(&gram, p, &cross, 1).expect("solve");
+        let direct = prior - cross.iter().zip(&solved).map(|(x, y)| x * y).sum::<f64>();
+        assert!((chosen.goal_std.powi(2) - prior).abs() <= 1e-12 * prior);
+        assert!(
+            (chosen.projected_goal_std.powi(2) - direct).abs() <= 1e-6 * prior,
+            "projected {} direct {direct}",
+            chosen.projected_goal_std.powi(2)
+        );
+        assert!(direct < prior);
+    }
+
+    #[test]
+    fn the_first_pick_follows_the_goal_and_not_the_largest_variance() {
+        // Energies E0 E1 E2, then one gradient component of each node. Node 2
+        // has by far the largest variance and no covariance with the goal.
+        let (n, d) = (3, 1);
+        let order = 6;
+        let mut k = vec![0.0; order * order];
+        for (i, v) in [1.0, 1.0, 100.0, 1.0, 1.0, 100.0].iter().enumerate() {
+            k[i * order + i] = *v;
+        }
+        k[1] = 0.5;
+        k[order] = 0.5;
+        let chosen =
+            select_rate_directed_nodes(&k, n, d, &[1.0, 0.0, 0.0], 1e-3, 3).expect("selection");
+        assert_eq!(chosen.picks, vec![0]);
+        assert!((chosen.goal_std - 1.0).abs() < 1e-12);
+        assert!(chosen.projected_goal_std <= 1e-3);
+        let second =
+            select_rate_directed_nodes(&k, n, d, &[0.0, 1.0, 0.0], 0.9, 3).expect("selection");
+        assert_eq!(second.picks, vec![1]);
+    }
+
+    #[test]
+    fn a_goal_already_within_the_target_picks_nothing_and_bad_shapes_are_refused() {
+        let (n, d) = (4, 2);
+        let k = feature_covariance(n * (d + 1), 9);
+        let weights = [0.25; 4];
+        let chosen = select_rate_directed_nodes(&k, n, d, &weights, 1e3, 4).expect("selection");
+        assert!(chosen.picks.is_empty());
+        assert_eq!(chosen.goal_std, chosen.projected_goal_std);
+        let capped = select_rate_directed_nodes(&k, n, d, &weights, 0.0, 1).expect("selection");
+        assert_eq!(capped.picks.len(), 1);
+        assert!(capped.projected_goal_std < capped.goal_std);
+        assert!(select_rate_directed_nodes(&k, n, d, &weights[..3], 0.0, 4).is_err());
+        assert!(select_rate_directed_nodes(&k[1..], n, d, &weights, 0.0, 4).is_err());
+        assert!(select_rate_directed_nodes(&k, n, d, &weights, -1.0, 4).is_err());
+    }
 
     #[test]
     fn signed_indefinite_logdet_remainder_certificate_holds() {
