@@ -2254,6 +2254,32 @@ mod tests {
         );
     }
 
+    #[test]
+    #[cfg(feature = "cbe-surface")]
+    fn the_refined_saddle_orbit_shares_33_hessians_with_the_300_kelvin_hill_grid() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let _restore = HillReuseScope;
+        let (mut pes, saddle, energy) = physical_cbe();
+        let temperature = spectral::pre_codata_kelvin(300.0);
+        set_hill_hessian_reuse(false);
+        let measured = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("measured");
+        set_hill_hessian_reuse(true);
+        let reused = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("reused");
+        assert_eq!(saddle.len(), 18);
+        assert_eq!(reused.k_count, 16);
+        assert_eq!(reused.nodes, 128);
+        assert_eq!(measured.nodes, reused.nodes);
+        assert_eq!(measured.forces, 2_262);
+        assert_eq!(measured.forces, reused.forces);
+        assert_eq!(measured.orbit_hvps, reused.orbit_hvps);
+        assert_eq!(measured.hvps, 2_929);
+        assert_eq!(measured.products, 65 * 18);
+        assert_eq!(reused.products, 32 * 18);
+        assert_eq!(measured.hvps - reused.hvps, 33 * 18);
+        let shift = (measured.log_kappa - reused.log_kappa).abs();
+        assert!(shift < 1e-10, "ln kappa moved by {shift:e}");
+    }
+
     /// Restores the Hill Hessian reuse on drop.
     struct HillReuseScope;
 
