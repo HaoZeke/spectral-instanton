@@ -1,6 +1,6 @@
 # Spectral instanton
 
-Tag `v0.6.0` contains the solver and reference tests for this version of the tunneling-factor calculations by Rohit Goswami. The [reproducibility package](https://github.com/HaoZeke/spectral_instanton_repro) maps each benchmark to its version. The current call-count comparison uses `jcp-2026.1`.
+Tag `v0.7.0` contains the solver and reference tests for this version of the tunneling-factor calculations by Rohit Goswami. The [reproducibility package](https://github.com/HaoZeke/spectral_instanton_repro) maps each benchmark to its version. The current call-count comparison uses `jcp-2026.1`.
 
 * [spectral-instanton](crates/spectral-instanton) approximates a periodic orbit with cosines and evaluates fluctuations with a Hill determinant.
 * [generic-pes-rate](crates/generic-pes-rate) supplies a companion implementation in bead coordinates.

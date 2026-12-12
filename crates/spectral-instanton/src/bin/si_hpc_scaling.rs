@@ -357,8 +357,7 @@ fn build_h_ch4_cbe_system(
     let well_span = mw_span_sq.sqrt().max(1.2);
     let mut cbe_barrier_ha = 0.02390847656917816_f64;
 
-    let cbe_path = root.join("testdata/libcbe.so");
-    if cbe_path.is_file() {
+    if let Ok(cbe_path) = spectral_instanton::locate_cbe_library() {
         if let Ok(mut cbe) = CbePes::open(&cbe_path) {
             let spot = cbe.evaluate(&saddle_x, 1, d, 1);
             if let Some(&e0) = spot.energy.first() {

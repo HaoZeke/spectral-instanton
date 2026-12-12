@@ -749,6 +749,23 @@ impl MpiComm {
     }
 }
 
+/// Synchronize a rank-local `Result` across all MPI ranks before entering
+/// subsequent collectives so a single failing rank never deadlocks its peers.
+fn allreduce_check_error(
+    comm: &MpiComm,
+    local_err: Option<SiError>,
+    context: &str,
+) -> Result<(), SiError> {
+    let mut err_count = [if local_err.is_some() { 1.0 } else { 0.0 }];
+    comm.allreduce_sum_f64_in_place(&mut err_count)?;
+    if err_count[0] > 0.0 {
+        return Err(local_err.unwrap_or_else(|| {
+            SiError::runtime(format!("{context}: failed on another MPI rank"))
+        }));
+    }
+    Ok(())
+}
+
 /// Dense linear-algebra execution backend for [`chirped_cosine_hill_hpc_with_backend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ComputeBackend {
@@ -1017,32 +1034,41 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
     let mut energies = vec![0.0; m_nodes];
     let mut gradients = vec![0.0; m_nodes * dof];
     let mut hessians_flat = vec![0.0; m_nodes * dof * dof];
+    let mut surf_err: Option<SiError> = None;
     if !m_range.is_empty() {
         let local_m = m_range.len();
         let n_thr = pool.num_threads().max(1).min(local_m);
         if n_thr == 1 {
             let q_slice = &q_nodes[m_range.start * dof..m_range.end * dof];
-            let eval = pes.try_evaluate(q_slice, local_m, dof, 2)?;
-            let g_slice = eval.gradient.ok_or_else(|| {
-                SiError::runtime("chirped_cosine_hill_hpc: surface returned no gradient")
-            })?;
-            let h_slice = eval.hessian.ok_or_else(|| {
-                SiError::runtime("chirped_cosine_hill_hpc: surface returned no Hessian")
-            })?;
-            for (dst, &v) in energies[m_range.clone()].iter_mut().zip(eval.energy.iter()) {
-                *dst = if v == 0.0 { 0.0 } else { v };
-            }
-            for (dst, &v) in gradients[m_range.start * dof..m_range.end * dof]
-                .iter_mut()
-                .zip(g_slice.iter())
-            {
-                *dst = if v == 0.0 { 0.0 } else { v };
-            }
-            for (dst, &v) in hessians_flat[m_range.start * dof * dof..m_range.end * dof * dof]
-                .iter_mut()
-                .zip(h_slice.iter())
-            {
-                *dst = if v == 0.0 { 0.0 } else { v };
+            let local_res = pes.try_evaluate(q_slice, local_m, dof, 2).and_then(|eval| {
+                let g_slice = eval.gradient.ok_or_else(|| {
+                    SiError::runtime("chirped_cosine_hill_hpc: surface returned no gradient")
+                })?;
+                let h_slice = eval.hessian.ok_or_else(|| {
+                    SiError::runtime("chirped_cosine_hill_hpc: surface returned no Hessian")
+                })?;
+                Ok((eval.energy, g_slice, h_slice))
+            });
+            match local_res {
+                Ok((e_slice, g_slice, h_slice)) => {
+                    for (dst, &v) in energies[m_range.clone()].iter_mut().zip(e_slice.iter()) {
+                        *dst = if v == 0.0 { 0.0 } else { v };
+                    }
+                    for (dst, &v) in gradients[m_range.start * dof..m_range.end * dof]
+                        .iter_mut()
+                        .zip(g_slice.iter())
+                    {
+                        *dst = if v == 0.0 { 0.0 } else { v };
+                    }
+                    for (dst, &v) in hessians_flat
+                        [m_range.start * dof * dof..m_range.end * dof * dof]
+                        .iter_mut()
+                        .zip(h_slice.iter())
+                    {
+                        *dst = if v == 0.0 { 0.0 } else { v };
+                    }
+                }
+                Err(err) => surf_err = Some(err),
             }
         } else {
             let pes_ref: &P = &*pes;
@@ -1070,28 +1096,38 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
                     })
                     .collect()
             });
-            for (glob, e_sub, g_sub, h_sub) in sub_evals? {
-                if glob.is_empty() {
-                    continue;
+            match sub_evals {
+                Ok(chunks) => {
+                    for (glob, e_sub, g_sub, h_sub) in chunks {
+                        if glob.is_empty() {
+                            continue;
+                        }
+                        for (dst, &v) in energies[glob.clone()].iter_mut().zip(e_sub.iter()) {
+                            *dst = if v == 0.0 { 0.0 } else { v };
+                        }
+                        for (dst, &v) in gradients[glob.start * dof..glob.end * dof]
+                            .iter_mut()
+                            .zip(g_sub.iter())
+                        {
+                            *dst = if v == 0.0 { 0.0 } else { v };
+                        }
+                        for (dst, &v) in hessians_flat[glob.start * dof * dof..glob.end * dof * dof]
+                            .iter_mut()
+                            .zip(h_sub.iter())
+                        {
+                            *dst = if v == 0.0 { 0.0 } else { v };
+                        }
+                    }
                 }
-                for (dst, &v) in energies[glob.clone()].iter_mut().zip(e_sub.iter()) {
-                    *dst = if v == 0.0 { 0.0 } else { v };
-                }
-                for (dst, &v) in gradients[glob.start * dof..glob.end * dof]
-                    .iter_mut()
-                    .zip(g_sub.iter())
-                {
-                    *dst = if v == 0.0 { 0.0 } else { v };
-                }
-                for (dst, &v) in hessians_flat[glob.start * dof * dof..glob.end * dof * dof]
-                    .iter_mut()
-                    .zip(h_sub.iter())
-                {
-                    *dst = if v == 0.0 { 0.0 } else { v };
-                }
+                Err(err) => surf_err = Some(err),
             }
         }
     }
+    allreduce_check_error(
+        comm,
+        surf_err,
+        "chirped_cosine_hill_hpc: surface evaluation",
+    )?;
     comm.allreduce_sum_f64_in_place(&mut energies)?;
     comm.allreduce_sum_f64_in_place(&mut gradients)?;
     comm.allreduce_sum_f64_in_place(&mut hessians_flat)?;
@@ -1579,11 +1615,21 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
         });
         let mut node_o2 = vec![0.0; m_nodes];
         let mut node_o3 = vec![0.0; m_nodes];
+        let mut tail_err: Option<SiError> = None;
         for item in local {
-            let (m, o2, o3) = item?;
-            node_o2[m] = o2;
-            node_o3[m] = o3;
+            match item {
+                Ok((m, o2, o3)) => {
+                    node_o2[m] = o2;
+                    node_o3[m] = o3;
+                }
+                Err(err) => {
+                    if tail_err.is_none() {
+                        tail_err = Some(err);
+                    }
+                }
+            }
         }
+        allreduce_check_error(comm, tail_err, "chirped_cosine_hill_hpc: symbol_tail")?;
         comm.allreduce_sum_f64_in_place(&mut node_o2)?;
         comm.allreduce_sum_f64_in_place(&mut node_o3)?;
         wkb_tail_order2 = node_o2.iter().sum();
@@ -1980,7 +2026,11 @@ where
             })
             .collect()
     });
-    let local_rungs = local_rungs?;
+    let (local_rungs, rung_err) = match local_rungs {
+        Ok(rungs) => (rungs, None),
+        Err(err) => (Vec::new(), Some(err)),
+    };
+    allreduce_check_error(comm, rung_err, "chirped_temperature_ladder_hpc")?;
 
     const STRIDE: usize = 7;
     let mut flat = vec![0.0; n_rungs * STRIDE];
@@ -2116,7 +2166,9 @@ mod tests {
             let delta = (factored.hill.log_abs_det_ratio_fredholm
                 - spectral.hill.log_abs_det_ratio_fredholm)
                 .abs();
-            assert!(delta < 1.0e-11, "log determinant differs by {delta:e}");
+            // LAPACK dsyevd vs Bunch-Kaufman dsytrf differ by O(eps * cond(H_tilde)) ~ 1e-11
+            // on the near-zero mode of the half_period = 12 chirped Hill matrix.
+            assert!(delta < 1.0e-10, "log determinant differs by {delta:e}");
         }
         assert_eq!(
             ComputeBackend::parse("cpu-ldlt").unwrap(),
@@ -2296,5 +2348,60 @@ mod tests {
                 assert_eq!(a.negative_modes, 1);
             }
         }
+    }
+
+    #[test]
+    fn multi_rank_mpi_error_propagates_to_all_ranks_without_deadlock() {
+        #[derive(Clone)]
+        struct RankFailingPes {
+            fail_this_rank: bool,
+            inner: PoeschlTeller1D,
+        }
+
+        impl Pes for RankFailingPes {
+            fn try_evaluate(
+                &mut self,
+                positions: &[f64],
+                n: usize,
+                d: usize,
+                order: u8,
+            ) -> Result<crate::pes::PesDeriv, SiError> {
+                if self.fail_this_rank {
+                    return Err(SiError::runtime("injected single-rank surface failure"));
+                }
+                self.inner.try_evaluate(positions, n, d, order)
+            }
+
+            fn evaluate(
+                &mut self,
+                positions: &[f64],
+                n: usize,
+                d: usize,
+                order: u8,
+            ) -> crate::pes::PesDeriv {
+                self.inner.evaluate(positions, n, d, order)
+            }
+        }
+
+        let half_period = 12.0_f64;
+        let omega_ref = 2.0_f64;
+        let sched = ChirpSchedule::goswami(half_period, omega_ref, 0.25, 0.05).unwrap();
+        let n_modes = 8;
+        let cfg = ChirpedHillConfig::new(sched, HillSector::EvenNeumann, n_modes);
+        let c_modes = vec![0.0; n_modes];
+        let ref_h = Array2::from_elem((1, 1), omega_ref * omega_ref);
+
+        let result = MpiComm::run_in_process_ranks(4, |comm| {
+            let pool = HpcThreadPool::new(1)?;
+            let mut pes = RankFailingPes {
+                fail_this_rank: comm.rank() == 2,
+                inner: PoeschlTeller1D { omega_ref },
+            };
+            chirped_cosine_hill_hpc(&cfg, &c_modes, &[1.0], ref_h.view(), &mut pes, &comm, &pool)
+        });
+        assert!(
+            result.is_err(),
+            "single-rank failure must fail all ranks cleanly without deadlocking"
+        );
     }
 }

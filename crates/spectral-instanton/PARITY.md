@@ -3,7 +3,7 @@
 The Python reference routines are distributed in [the reproducibility package](https://github.com/HaoZeke/spectral_instanton_repro/tree/v1.0.0/scripts/si/src).
 
 The dumps were made with that tree, NumPy 1.26.4, and SciPy 1.14.1.
-CBE uses `testdata/libcbe.so` (the i-PI 3.3.1 analytic gradient).
+CBE uses `build/libcbe.so` (built from `cbe-surface/` via `--features cbe-surface`, using the i-PI 3.3.1 analytic gradient).
 
 ```
 cd crates/spectral-instanton

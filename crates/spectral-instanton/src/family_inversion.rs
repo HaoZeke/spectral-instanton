@@ -412,6 +412,12 @@ pub struct InvertedBarrier {
     /// Whether the period and the curvature integral were each continued
     /// by a rational fit; the cubic spline otherwise.
     pub rational: (bool, bool),
+    /// For an inversion from orbit moments: the largest relative difference,
+    /// over the height grid, between the slope sum the two branches imply
+    /// and the one the curvature integral gives. The two are independent
+    /// readings of the same barrier; a large value says the family is not
+    /// one scalar barrier along the coordinate of the moments.
+    pub curvature_residual: Option<f64>,
     low_is_right: bool,
     left: Side,
     right: Side,
@@ -547,7 +553,144 @@ impl InvertedBarrier {
             asymmetry,
             depth,
             rational: (ratio.is_rational(), curvature.is_rational()),
+            curvature_residual: None,
             low_is_right: reactant_is_high,
+            left,
+            right,
+        })
+    }
+
+    /// Inverts orbits given as `(E − V‡, τ, H, J₁)`, with
+    /// `J₁(E) = ∮ s(τ) dτ` the first time moment of a signed mass-weighted
+    /// coordinate `s` along the family, the collapsed orbit at the top
+    /// included.
+    ///
+    /// Period and curvature fix only the unordered pair of branch slopes at
+    /// each height, so they cannot tell which side is which where the slopes
+    /// cross, and smooth barriers that are not reflections of each other
+    /// share both transforms. The first moment removes that ambiguity. With
+    /// `B_k(V) = ∫_{x₋}^{x₊} x^k dx`, `B₀ = w` and `B₁ = w m` for the
+    /// midpoint `m = (x₊ + x₋)/2`, and both are Abel inverses of `τ` and
+    /// `J₁`:
+    ///
+    /// ```text
+    /// B_k(V) = (1 / √2 π) ∫_V^V‡ J_k(E) / √(E − V) dE,    J₀ = τ
+    /// x± = m ± w/2,    m = B₁ / B₀
+    /// ```
+    ///
+    /// No square root and no symmetry threshold enter. The branches must be
+    /// monotone, `w_t / 2 > |m_t|` in `t = √(V‡ − V)`; a family that breaks
+    /// this is refused. The curvature integral is kept as the independent
+    /// check reported in [`InvertedBarrier::curvature_residual`].
+    pub fn from_orbit_moments(
+        orbits: &[(f64, f64, f64, f64)],
+        asymptotes: Option<(f64, f64)>,
+    ) -> Result<Self, SiError> {
+        let mut nodes: Vec<(f64, f64, f64, f64)> = orbits.to_vec();
+        nodes.sort_by(|p, q| p.0.total_cmp(&q.0));
+        nodes.dedup_by(|p, q| (p.0 - q.0).abs() < 1.0e-14);
+        if nodes.len() < 5 {
+            return Err(SiError::value("the inversion needs five or more orbits"));
+        }
+        let top = *nodes.last().unwrap();
+        if top.0.abs() > 1.0e-12 || !(top.1 > 0.0) {
+            return Err(SiError::value(
+                "the inversion needs the collapsed orbit at the barrier top",
+            ));
+        }
+        if nodes
+            .iter()
+            .any(|n| !(n.1 > 0.0) || !n.2.is_finite() || !n.3.is_finite())
+        {
+            return Err(SiError::value(
+                "an orbit has no period, curvature integral or moment",
+            ));
+        }
+        let beta_c = top.1;
+        let energy: Vec<f64> = nodes.iter().map(|n| n.0).collect();
+        let ratio_values: Vec<f64> = nodes.iter().map(|n| (beta_c / n.1).powi(2)).collect();
+        let curvature_values: Vec<f64> = nodes.iter().map(|n| n.2).collect();
+        // The time-averaged position J₁/τ is smooth through the top, where
+        // J₁ itself vanishes with the period held finite.
+        let mean_values: Vec<f64> = nodes.iter().map(|n| n.3 / n.1).collect();
+        let ratio = OrbitFunction::fit(&energy, &ratio_values)?;
+        let curvature = OrbitFunction::fit(&energy, &curvature_values)?;
+        let mean = OrbitFunction::fit(&energy, &mean_values)?;
+        let period = |e: f64| beta_c / ratio.eval(e).max(1.0e-12).sqrt();
+
+        let quad = gauss_legendre(ABEL_ORDER)
+            .map_err(|err| SiError::runtime(format!("rgmin::quadrature: {err}")))?;
+        let depth = -energy[0];
+        let t_max = depth.sqrt();
+        let scale = 1.0 / (std::f64::consts::SQRT_2 * PI);
+        let mut t = Vec::with_capacity(HEIGHT_NODES + 1);
+        let mut width = Vec::with_capacity(HEIGHT_NODES + 1);
+        let mut middle = Vec::with_capacity(HEIGHT_NODES + 1);
+        let mut slope_sum = Vec::with_capacity(HEIGHT_NODES + 1);
+        for j in 0..=HEIGHT_NODES {
+            let tj = t_max * j as f64 / HEIGHT_NODES as f64;
+            let (mut i0, mut i1, mut si) = (0.0, 0.0, 0.0);
+            for (phi, wq) in quad.nodes.iter().zip(&quad.weights) {
+                let u = 0.5 * (phi + 1.0);
+                let e = -tj * tj * (1.0 - u * u);
+                let tau = period(e);
+                i0 += 0.5 * wq * tau;
+                i1 += 0.5 * wq * tau * mean.eval(e);
+                si += 0.5 * wq * curvature.eval(e);
+            }
+            t.push(tj);
+            width.push(scale * 2.0 * tj * i0);
+            // B₁/B₀ = I₁/I₀: the factor 2t/(√2 π) cancels, also at the top.
+            middle.push(i1 / i0);
+            slope_sum.push(-scale * 2.0 * tj * si);
+        }
+        let width_of_t = Spline::new(t.clone(), width.clone())?;
+        let middle_of_t = Spline::new(t.clone(), middle.clone())?;
+        let origin = middle[0];
+        let mut xa = vec![0.0; HEIGHT_NODES + 1];
+        let mut xb = vec![0.0; HEIGHT_NODES + 1];
+        let (mut mean_square, mut residual) = (0.0_f64, 0.0_f64);
+        for j in 1..=HEIGHT_NODES {
+            let (_, wt, _) = width_of_t.eval(t[j]);
+            let (_, mt, _) = middle_of_t.eval(t[j]);
+            if !(0.5 * wt > mt.abs()) || !wt.is_finite() {
+                return Err(SiError::runtime(
+                    "the moments do not give two monotone branches of one barrier",
+                ));
+            }
+            // Distances from the top on the positive (a) and negative (b) side.
+            xa[j] = middle[j] + 0.5 * width[j] - origin;
+            xb[j] = origin - (middle[j] - 0.5 * width[j]);
+            mean_square += (2.0 * mt / wt).powi(2) / HEIGHT_NODES as f64;
+            let implied = 8.0 * t[j] * wt / (wt * wt - 4.0 * mt * mt);
+            residual = residual.max((implied / slope_sum[j] - 1.0).abs());
+        }
+        if !residual.is_finite() {
+            return Err(SiError::runtime("the curvature integral does not invert"));
+        }
+        let (v_top, left_inf, right_inf) = match asymptotes {
+            Some((barrier, reaction)) => {
+                if !(barrier > 0.0) || !reaction.is_finite() {
+                    return Err(SiError::value("the barrier height must be positive"));
+                }
+                (barrier, Some(0.0), Some(reaction))
+            }
+            None => (0.0, None, None),
+        };
+        // The reactant side is x < 0 by the sign of the coordinate; the side
+        // with the lower asymptote is continued with matched curvature.
+        let right_low = asymptotes.map_or(true, |(_, reaction)| reaction <= 0.0);
+        let right = Side::new(&t, &xa, v_top, right_inf, right_low)?;
+        let left = Side::new(&t, &xb, v_top, left_inf, !right_low)?;
+        Ok(Self {
+            v_top,
+            v_left: left.v_inf,
+            v_right: right.v_inf,
+            asymmetry: mean_square.sqrt(),
+            depth,
+            rational: (ratio.is_rational(), curvature.is_rational()),
+            curvature_residual: Some(residual),
+            low_is_right: right_low,
             left,
             right,
         })
@@ -642,6 +785,81 @@ impl DunhamFamily {
 
 #[cfg(test)]
 mod tests {
+
+    /// Period, curvature integral and first moment of the barrier whose
+    /// branches are `x±(t)`, `t = √(V‡ − V)`, at `E = V‡ − T²`.
+    fn moment_orbit(
+        xp: &dyn Fn(f64) -> (f64, f64, f64),
+        xm: &dyn Fn(f64) -> (f64, f64, f64),
+        big_t: f64,
+    ) -> (f64, f64, f64) {
+        let q = gauss_legendre(64).unwrap();
+        let (mut tau, mut j1, mut h) = (0.0, 0.0, 0.0);
+        for (phi, w) in q.nodes.iter().zip(&q.weights) {
+            // t = T sin φ, φ ∈ [0, π/2], removes the endpoint singularity.
+            let ang = 0.25 * std::f64::consts::PI * (phi + 1.0);
+            let wq = 0.25 * std::f64::consts::PI * w;
+            let tt = big_t * ang.sin();
+            let (p, p1, p2) = xp(tt);
+            let (m, m1, m2) = xm(tt);
+            tau += wq * (p1 - m1);
+            j1 += wq * (p * p1 - m * m1);
+            // S = 2t/x₊' − 2t/x₋'; H = −√2 ∫ S_t dt / √(T² − t²).
+            let st = 2.0 / p1 - 2.0 * tt * p2 / (p1 * p1) - 2.0 / m1 + 2.0 * tt * m2 / (m1 * m1);
+            h -= wq * st;
+        }
+        let r2 = std::f64::consts::SQRT_2;
+        (r2 * tau, r2 * h, r2 * j1)
+    }
+
+    #[test]
+    fn the_first_moment_fixes_an_asymmetric_barrier() {
+        // x± = ±t + c t²: the slopes differ at every height, and the
+        // branches stay monotone for t < 1/(2c).
+        let c = 0.3;
+        let xp = |t: f64| (t + c * t * t, 1.0 + 2.0 * c * t, 2.0 * c);
+        let xm = |t: f64| (-t + c * t * t, -1.0 + 2.0 * c * t, 2.0 * c);
+        let barrier = 2.0;
+        let mut orbits = Vec::new();
+        for k in 0..=24 {
+            let big_t = (std::f64::consts::FRAC_PI_2 * k as f64 / 24.0).sin();
+            let (tau, h, j1) = moment_orbit(&xp, &xm, big_t);
+            orbits.push((-big_t * big_t, tau, h, j1));
+        }
+        let inv = InvertedBarrier::from_orbit_moments(&orbits, Some((barrier, 0.0))).unwrap();
+        assert!(
+            inv.curvature_residual.unwrap() < 1e-6,
+            "{:?}",
+            inv.curvature_residual
+        );
+        assert!(inv.asymmetry > 0.1);
+        let truth = |x: f64| {
+            let t = if x >= 0.0 {
+                (-1.0 + (1.0 + 4.0 * c * x).sqrt()) / (2.0 * c)
+            } else {
+                (1.0 - (1.0 + 4.0 * c * x).sqrt()) / (2.0 * c)
+            };
+            barrier - t * t
+        };
+        for x in [-0.6, -0.3, -0.1, 0.05, 0.4, 0.9, 1.2] {
+            let got = inv.potential(x);
+            assert!(
+                (got - truth(x)).abs() < 1e-6,
+                "x={x}: {got} vs {}",
+                truth(x)
+            );
+        }
+        // Flipping the sign of the coordinate reflects the barrier.
+        let flipped: Vec<_> = orbits.iter().map(|o| (o.0, o.1, o.2, -o.3)).collect();
+        let inv = InvertedBarrier::from_orbit_moments(&flipped, Some((barrier, 0.0))).unwrap();
+        for x in [-0.9, -0.2, 0.3, 0.6] {
+            assert!((inv.potential(x) - truth(-x)).abs() < 1e-6);
+        }
+        // A moment that breaks monotonicity is refused, not clamped.
+        let bad: Vec<_> = orbits.iter().map(|o| (o.0, o.1, o.2, 5.0 * o.3)).collect();
+        assert!(InvertedBarrier::from_orbit_moments(&bad, Some((barrier, 0.0))).is_err());
+    }
+
     use super::*;
 
     /// Period and curvature integral of the orbit at `e` below the top of a

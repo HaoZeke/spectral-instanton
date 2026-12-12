@@ -1,0 +1,767 @@
+//! Logarithmic Gaussian jets, closed under exact block elimination.
+//!
+//! A local integral `∫ exp[−ξᵀHξ/2 + εP(ξ) + ε²Q(ξ)] dξ` with `ε = √ħ`
+//! carries a cubic `P` and a quartic `Q` in Taylor form,
+//! `P(ξ) = Σ_k P_k[ξ^k]/k!`. Integrating out a block `η` that is
+//! independent of the retained block `l` under the Gaussian, with
+//! covariance `R`, gives
+//!
+//! ```text
+//! P' = E_η P,    Q' = E_η Q + ½ Var_η P,
+//! ```
+//!
+//! the first two connected cumulants. Both are again cubic and quartic in
+//! `l`: the degree-six part of `P²` cancels in the variance. Split
+//! `P = p(l) + a(l)·η + ½ηᵀB(l)η + C[η³]/6`; the Wiener-chaos orthogonality
+//! of the linear, quadratic and cubic Hermite parts gives
+//!
+//! ```text
+//! E P   = p + ½ tr(BR),
+//! Var P = ãᵀRã + ½ tr(BRBR) + ⅙ ⟨C, R^{⊗3} C⟩,   ã = a + ½ C:R.
+//! ```
+//!
+//! A general precision `H = [A C; Cᵀ D]` is first decoupled by
+//! `y = η − D⁻¹Cᵀl`, which leaves `η` with covariance `D⁻¹` and the retained
+//! block with precision `A − CD⁻¹Cᵀ`. By the tower property and the law of
+//! total variance, eliminating blocks one after another gives the same
+//! final coefficient `J = E Q + ½ Var P` as eliminating them together, so
+//! spatial, Fourier-tail, separator and temporal blocks are one operation
+//! applied to different index sets.
+//!
+//! A negative or complex contour direction in `D` is handled by the same
+//! algebra as a formal Gaussian; the elimination reports the inertia of `D`
+//! and the caller supplies the contour phase. Tensors are dense: this is the
+//! exact reference for small cores and separators, not a compressed
+//! representation.
+
+use crate::{linalg, SiError};
+
+/// A cubic and a quartic log polynomial over `n` variables, as symmetric
+/// row-major tensors in Taylor form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogJet {
+    pub n: usize,
+    /// `P_k` for `k = 0..=3`, each of `n^k` entries.
+    pub p: [Vec<f64>; 4],
+    /// `Q_k` for `k = 0..=4`, each of `n^k` entries.
+    pub q: [Vec<f64>; 5],
+}
+
+/// The result of integrating out one block.
+#[derive(Debug, Clone)]
+pub struct Elimination {
+    /// The jet over the retained variables, in their given order.
+    pub jet: LogJet,
+    /// The retained precision `A − C D⁻¹ Cᵀ`, row-major.
+    pub schur: Vec<f64>,
+    /// `log |det D|` of the eliminated block.
+    pub log_abs_det: f64,
+    /// Negative eigenvalues of `D`, for the caller's contour phase.
+    pub negative: usize,
+}
+
+fn tensor_len(n: usize, k: usize) -> usize {
+    n.pow(k as u32)
+}
+
+impl LogJet {
+    /// The zero jet over `n` variables.
+    pub fn zeros(n: usize) -> Self {
+        Self {
+            n,
+            p: std::array::from_fn(|k| vec![0.; tensor_len(n, k)]),
+            q: std::array::from_fn(|k| vec![0.; tensor_len(n, k)]),
+        }
+    }
+
+    /// Add `coeff · Π_j ξ_{idx_j}` to `P` (odd = true) or `Q`, spreading the
+    /// coefficient over the symmetric Taylor tensor of order `idx.len()`.
+    pub fn add_monomial(&mut self, odd: bool, idx: &[usize], coeff: f64) -> Result<(), SiError> {
+        let k = idx.len();
+        if (odd && k > 3) || k > 4 || idx.iter().any(|&i| i >= self.n) || !coeff.is_finite() {
+            return Err(SiError::value("invalid log-jet monomial"));
+        }
+        let n = self.n;
+        let t = if odd { &mut self.p[k] } else { &mut self.q[k] };
+        // Each of the k! orderings adds coeff; the Taylor 1/k! then returns
+        // exactly coeff times the monomial.
+        for perm in permutations(k) {
+            let flat = perm.iter().fold(0, |acc, &a| acc * n + idx[a]);
+            t[flat] += coeff;
+        }
+        Ok(())
+    }
+
+    fn check(&self) -> Result<(), SiError> {
+        let n = self.n;
+        let ok = self
+            .p
+            .iter()
+            .enumerate()
+            .all(|(k, t)| t.len() == tensor_len(n, k))
+            && self
+                .q
+                .iter()
+                .enumerate()
+                .all(|(k, t)| t.len() == tensor_len(n, k))
+            && self
+                .p
+                .iter()
+                .chain(&self.q)
+                .flatten()
+                .all(|x| x.is_finite());
+        if ok {
+            Ok(())
+        } else {
+            Err(SiError::value(
+                "log jet tensors have the wrong shape or are not finite",
+            ))
+        }
+    }
+
+    /// `P(x)` and `Q(x)`.
+    pub fn eval(&self, x: &[f64]) -> (f64, f64) {
+        let poly = |ts: &[Vec<f64>]| {
+            let mut total = 0.;
+            let mut fact = 1.;
+            for (k, t) in ts.iter().enumerate() {
+                if k > 0 {
+                    fact *= k as f64;
+                }
+                total += contract_all(t, self.n, k, x) / fact;
+            }
+            total
+        };
+        (poly(&self.p), poly(&self.q))
+    }
+
+    /// The jet in new variables `ζ`, with `ξ = M ζ` and `M` of shape
+    /// `n × new` row-major.
+    pub fn transform(&self, m: &[f64], new: usize) -> Result<Self, SiError> {
+        self.check()?;
+        if m.len() != self.n * new || m.iter().any(|x| !x.is_finite()) {
+            return Err(SiError::value("log jet transform has the wrong shape"));
+        }
+        Ok(Self {
+            n: new,
+            p: std::array::from_fn(|k| transform_tensor(&self.p[k], self.n, k, m, new)),
+            q: std::array::from_fn(|k| transform_tensor(&self.q[k], self.n, k, m, new)),
+        })
+    }
+
+    /// Integrate out every variable not in `keep` under the Gaussian of
+    /// precision `h` (`n × n`, symmetric, row-major). The eliminated block
+    /// must be nonsingular; a negative direction is allowed and counted.
+    pub fn eliminate(&self, h: &[f64], keep: &[usize]) -> Result<Elimination, SiError> {
+        self.check()?;
+        let n = self.n;
+        if h.len() != n * n || h.iter().any(|x| !x.is_finite()) {
+            return Err(SiError::value("log jet precision has the wrong shape"));
+        }
+        let mut seen = vec![false; n];
+        for &i in keep {
+            if i >= n || seen[i] {
+                return Err(SiError::value(
+                    "retained indices repeat or are out of range",
+                ));
+            }
+            seen[i] = true;
+        }
+        let elim: Vec<usize> = (0..n).filter(|&i| !seen[i]).collect();
+        let (r, m) = (keep.len(), elim.len());
+        let a = slice(h, n, &[keep, keep]);
+        let c = slice(h, n, &[keep, &elim]);
+        let d = slice(h, n, &[&elim, &elim]);
+        let (cov, log_abs_det, negative) = if m == 0 {
+            (vec![], 0., 0)
+        } else {
+            let (w, v) = linalg::eigh(&d, m)?;
+            let hi = w.iter().fold(0_f64, |acc, x| acc.max(x.abs()));
+            let lo = w.iter().fold(f64::INFINITY, |acc, x| acc.min(x.abs()));
+            if !(lo > m as f64 * f64::EPSILON * hi) {
+                return Err(SiError::runtime("eliminated precision block is singular"));
+            }
+            let mut cov = vec![0.; m * m];
+            for (k, wk) in w.iter().enumerate() {
+                for i in 0..m {
+                    for j in 0..m {
+                        cov[i * m + j] += v[i * m + k] * v[j * m + k] / wk;
+                    }
+                }
+            }
+            let ld = w.iter().map(|x| x.abs().ln()).sum();
+            (cov, ld, w.iter().filter(|x| **x < 0.).count())
+        };
+        // G = D⁻¹ Cᵀ (m × r); y = η − G l.
+        let mut g = vec![0.; m * r];
+        for i in 0..m {
+            for cc in 0..r {
+                g[i * r + cc] = (0..m).map(|j| cov[i * m + j] * c[cc * m + j]).sum();
+            }
+        }
+        let mut schur = a;
+        for x in 0..r {
+            for y in 0..r {
+                schur[x * r + y] -= (0..m).map(|i| c[x * m + i] * g[i * r + y]).sum::<f64>();
+            }
+        }
+        let st = transpose(&schur, r);
+        for (s, t) in schur.iter_mut().zip(st) {
+            *s = 0.5 * (*s + t);
+        }
+        // ξ_old = M ζ with ζ = (l, η).
+        let mut mm = vec![0.; n * n];
+        for (cc, &i) in keep.iter().enumerate() {
+            mm[i * n + cc] = 1.;
+        }
+        for (k, &i) in elim.iter().enumerate() {
+            mm[i * n + r + k] = 1.;
+            for cc in 0..r {
+                mm[i * n + cc] = -g[k * r + cc];
+            }
+        }
+        let jet = self.transform(&mm, n)?.eliminate_independent(r, &cov)?;
+        Ok(Elimination {
+            jet,
+            schur,
+            log_abs_det,
+            negative,
+        })
+    }
+
+    /// The NLO log coefficient `J = E Q + ½ Var P` under precision `h`.
+    pub fn nlo(&self, h: &[f64]) -> Result<f64, SiError> {
+        Ok(self.eliminate(h, &[])?.jet.q[0][0])
+    }
+
+    /// Integrate out variables `r..n`, which are independent of `0..r` with
+    /// covariance `cov` (`m × m`, `m = n − r`).
+    pub fn eliminate_independent(&self, r: usize, cov: &[f64]) -> Result<Self, SiError> {
+        self.check()?;
+        let n = self.n;
+        if r > n || cov.len() != (n - r) * (n - r) {
+            return Err(SiError::value(
+                "independent elimination has the wrong shape",
+            ));
+        }
+        let m = n - r;
+        let l: Vec<usize> = (0..r).collect();
+        let e: Vec<usize> = (r..n).collect();
+        let (l, e) = (l.as_slice(), e.as_slice());
+        let rr = cov;
+        let p = &self.p;
+        let q = &self.q;
+        let t1l = slice(&p[1], n, &[l]);
+        let t1e = slice(&p[1], n, &[e]);
+        let t2ll = slice(&p[2], n, &[l, l]);
+        let t2el = slice(&p[2], n, &[e, l]);
+        let t2ee = slice(&p[2], n, &[e, e]);
+        let t3lll = slice(&p[3], n, &[l, l, l]);
+        let t3ell = slice(&p[3], n, &[e, l, l]);
+        let t3eel = slice(&p[3], n, &[e, e, l]);
+        let t3eee = slice(&p[3], n, &[e, e, e]);
+        let q1l = slice(&q[1], n, &[l]);
+        let q2ll = slice(&q[2], n, &[l, l]);
+        let q2ee = slice(&q[2], n, &[e, e]);
+        let q3lll = slice(&q[3], n, &[l, l, l]);
+        let q3lee = slice(&q[3], n, &[l, e, e]);
+        let q4llll = slice(&q[4], n, &[l, l, l, l]);
+        let q4llee = slice(&q[4], n, &[l, l, e, e]);
+        let q4eeee = slice(&q[4], n, &[e, e, e, e]);
+        let dot_r = |t: &[f64], lead: usize| -> Vec<f64> {
+            // Contract the last two (eliminated) indices of t with R.
+            (0..lead)
+                .map(|a| (0..m * m).map(|ij| t[a * m * m + ij] * rr[ij]).sum())
+                .collect()
+        };
+
+        // E P.
+        let p0 = p[0][0] + 0.5 * dot_r(&t2ee, 1)[0];
+        let t3lee: Vec<f64> = reorder_last_to_first(&t3eel, m * m, r);
+        let trp: Vec<f64> = dot_r(&t3lee, r);
+        let mut p1 = t1l;
+        for (x, y) in p1.iter_mut().zip(&trp) {
+            *x += 0.5 * y;
+        }
+
+        // E Q.
+        let mut q0 = q[0][0] + 0.5 * dot_r(&q2ee, 1)[0];
+        let q4r: Vec<f64> = dot_r(&q4eeee, m * m);
+        q0 += 0.125 * (0..m * m).map(|ij| q4r[ij] * rr[ij]).sum::<f64>();
+        let mut q1 = q1l;
+        for (x, y) in q1.iter_mut().zip(dot_r(&q3lee, r)) {
+            *x += 0.5 * y;
+        }
+        let mut q2 = q2ll;
+        for (x, y) in q2.iter_mut().zip(dot_r(&q4llee, r * r)) {
+            *x += 0.5 * y;
+        }
+        let mut q3 = q3lll;
+        let mut q4 = q4llll;
+
+        // ½ Var P as a polynomial in l: v0 + v1·l + lᵀV2l + V3[l³] + V4[l⁴].
+        let cr = dot_r(&t3eee, m);
+        let alpha0: Vec<f64> = (0..m).map(|i| t1e[i] + 0.5 * cr[i]).collect();
+        let ra0: Vec<f64> = (0..m)
+            .map(|i| (0..m).map(|j| rr[i * m + j] * alpha0[j]).sum())
+            .collect();
+        let mut v0: f64 = alpha0.iter().zip(&ra0).map(|(x, y)| x * y).sum();
+        let mut v1 = vec![0.; r];
+        let mut v2 = vec![0.; r * r];
+        let mut v3 = vec![0.; r * r * r];
+        let mut v4 = vec![0.; r * r * r * r];
+        // R A1, (m × r), and R A2, (m × r × r).
+        let ra1: Vec<f64> = (0..m * r)
+            .map(|jc| {
+                let (j, cc) = (jc / r, jc % r);
+                (0..m).map(|i| rr[j * m + i] * t2el[i * r + cc]).sum()
+            })
+            .collect();
+        let ra2: Vec<f64> = (0..m * r * r)
+            .map(|jef| {
+                let (j, ef) = (jef / (r * r), jef % (r * r));
+                (0..m).map(|i| rr[j * m + i] * t3ell[i * r * r + ef]).sum()
+            })
+            .collect();
+        for cc in 0..r {
+            v1[cc] += 2. * (0..m).map(|i| ra0[i] * t2el[i * r + cc]).sum::<f64>();
+            for dd in 0..r {
+                v2[cc * r + dd] += (0..m)
+                    .map(|j| t2el[j * r + cc] * ra1[j * r + dd])
+                    .sum::<f64>()
+                    + (0..m)
+                        .map(|i| ra0[i] * t3ell[(i * r + cc) * r + dd])
+                        .sum::<f64>();
+                for ee in 0..r {
+                    v3[(cc * r + dd) * r + ee] += (0..m)
+                        .map(|j| ra1[j * r + cc] * t3ell[(j * r + dd) * r + ee])
+                        .sum::<f64>();
+                    for ff in 0..r {
+                        v4[((cc * r + dd) * r + ee) * r + ff] += 0.25
+                            * (0..m)
+                                .map(|j| t3ell[(j * r + cc) * r + dd] * ra2[(j * r + ee) * r + ff])
+                                .sum::<f64>();
+                    }
+                }
+            }
+        }
+        // ½ tr(BRBR), B = B0 + Σ_c B1_c l_c.
+        let x0 = matmul(&t2ee, rr, m);
+        let xc: Vec<Vec<f64>> = (0..r)
+            .map(|cc| {
+                let b1: Vec<f64> = (0..m * m).map(|ij| t3eel[ij * r + cc]).collect();
+                matmul(&b1, rr, m)
+            })
+            .collect();
+        v0 += 0.5 * trace_prod(&x0, &x0, m);
+        for cc in 0..r {
+            v1[cc] += trace_prod(&x0, &xc[cc], m);
+            for dd in 0..r {
+                v2[cc * r + dd] += 0.5 * trace_prod(&xc[cc], &xc[dd], m);
+            }
+        }
+        // ⅙ ⟨C, R^{⊗3} C⟩.
+        let rc = transform_tensor(&t3eee, m, 3, rr, m);
+        v0 += t3eee.iter().zip(&rc).map(|(x, y)| x * y).sum::<f64>() / 6.;
+
+        // Add ½ Var P in Taylor form: k! · ½ · sym(V_k).
+        q0 += 0.5 * v0;
+        for (x, y) in q1.iter_mut().zip(&v1) {
+            *x += 0.5 * y;
+        }
+        for (k, (dst, v)) in [
+            (2, (&mut q2, &v2)),
+            (3, (&mut q3, &v3)),
+            (4, (&mut q4, &v4)),
+        ] {
+            let scale = 0.5 * (1..=k).product::<usize>() as f64;
+            for (x, y) in dst.iter_mut().zip(symmetrize(v, r, k)) {
+                *x += scale * y;
+            }
+        }
+        // P stays cubic: its quadratic and cubic retained parts are unchanged.
+        let out = Self {
+            n: r,
+            p: [vec![p0], p1, t2ll, t3lll],
+            q: [vec![q0], q1, q2, q3, q4],
+        };
+        out.check()?;
+        Ok(out)
+    }
+}
+
+/// The NLO coefficient of a one-variable saddle with curvature `f2`, third
+/// and fourth derivatives `f3`, `f4`, and log-amplitude derivatives `b1`,
+/// `b2`: the one-variable case of [`LogJet::nlo`]. With `F` the on-shell
+/// action along the period and `B` the leading canonical amplitude, this is
+/// the temporal term of the fixed-energy first correction, with no finite
+/// difference in the period. A negative `f2` is the inverse-Laplace
+/// direction, taken as a formal Gaussian.
+pub fn scalar_nlo(f2: f64, f3: f64, f4: f64, b1: f64, b2: f64) -> f64 {
+    (b1 * b1 + b2) / (2. * f2) - b1 * f3 / (2. * f2 * f2) - f4 / (8. * f2 * f2)
+        + 5. * f3 * f3 / (24. * f2 * f2 * f2)
+}
+
+fn permutations(k: usize) -> Vec<Vec<usize>> {
+    if k == 0 {
+        return vec![vec![]];
+    }
+    let mut out = Vec::new();
+    for p in permutations(k - 1) {
+        for pos in 0..k {
+            let mut q = p.clone();
+            q.insert(pos, k - 1);
+            out.push(q);
+        }
+    }
+    out
+}
+
+fn slice(t: &[f64], n: usize, sets: &[&[usize]]) -> Vec<f64> {
+    let dims: Vec<usize> = sets.iter().map(|s| s.len()).collect();
+    let total: usize = dims.iter().product();
+    let mut out = vec![0.; total];
+    let mut idx = vec![0; sets.len()];
+    for (o, x) in out.iter_mut().enumerate() {
+        let mut rem = o;
+        for a in (0..sets.len()).rev() {
+            idx[a] = rem % dims[a];
+            rem /= dims[a];
+        }
+        let flat = (0..sets.len()).fold(0, |acc, a| acc * n + sets[a][idx[a]]);
+        *x = t[flat];
+    }
+    out
+}
+
+fn mode_product(t: &[f64], dims: &[usize], mode: usize, m: &[f64], new: usize) -> Vec<f64> {
+    let old = dims[mode];
+    let left: usize = dims[..mode].iter().product();
+    let right: usize = dims[mode + 1..].iter().product();
+    let mut out = vec![0.; left * new * right];
+    for a in 0..left {
+        for j in 0..old {
+            for i in 0..new {
+                let w = m[j * new + i];
+                if w == 0. {
+                    continue;
+                }
+                for b in 0..right {
+                    out[(a * new + i) * right + b] += w * t[(a * old + j) * right + b];
+                }
+            }
+        }
+    }
+    out
+}
+
+fn transform_tensor(t: &[f64], n: usize, k: usize, m: &[f64], new: usize) -> Vec<f64> {
+    let mut dims = vec![n; k];
+    let mut cur = t.to_vec();
+    for mode in 0..k {
+        cur = mode_product(&cur, &dims, mode, m, new);
+        dims[mode] = new;
+    }
+    cur
+}
+
+fn contract_all(t: &[f64], n: usize, k: usize, x: &[f64]) -> f64 {
+    let mut cur = t.to_vec();
+    for _ in 0..k {
+        let rows = cur.len() / n;
+        cur = (0..rows)
+            .map(|a| (0..n).map(|j| cur[a * n + j] * x[j]).sum())
+            .collect();
+    }
+    cur[0]
+}
+
+fn symmetrize(t: &[f64], n: usize, k: usize) -> Vec<f64> {
+    let perms = permutations(k);
+    let total = tensor_len(n, k);
+    let mut out = vec![0.; total];
+    let mut idx = vec![0; k];
+    for (o, x) in out.iter_mut().enumerate() {
+        let mut rem = o;
+        for a in (0..k).rev() {
+            idx[a] = rem % n;
+            rem /= n;
+        }
+        *x = perms
+            .iter()
+            .map(|p| t[p.iter().fold(0, |acc, &a| acc * n + idx[a])])
+            .sum::<f64>()
+            / perms.len() as f64;
+    }
+    out
+}
+
+/// `t` of shape (A, B) row-major as (B, A).
+fn reorder_last_to_first(t: &[f64], a: usize, b: usize) -> Vec<f64> {
+    let mut out = vec![0.; a * b];
+    for i in 0..a {
+        for j in 0..b {
+            out[j * a + i] = t[i * b + j];
+        }
+    }
+    out
+}
+
+fn transpose(a: &[f64], n: usize) -> Vec<f64> {
+    reorder_last_to_first(a, n, n)
+}
+
+fn matmul(a: &[f64], b: &[f64], m: usize) -> Vec<f64> {
+    let mut out = vec![0.; m * m];
+    for i in 0..m {
+        for k in 0..m {
+            let x = a[i * m + k];
+            for j in 0..m {
+                out[i * m + j] += x * b[k * m + j];
+            }
+        }
+    }
+    out
+}
+
+fn trace_prod(x: &[f64], y: &[f64], m: usize) -> f64 {
+    (0..m)
+        .map(|i| (0..m).map(|j| x[i * m + j] * y[j * m + i]).sum::<f64>())
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 11) as f64 / (1u64 << 53) as f64) * 2. - 1.
+        }
+    }
+
+    fn random_jet(rng: &mut Lcg, n: usize) -> LogJet {
+        let mut jet = LogJet::zeros(n);
+        for k in 0..=4 {
+            let mut draw = || -> Vec<f64> {
+                let raw: Vec<f64> = (0..tensor_len(n, k)).map(|_| rng.next()).collect();
+                symmetrize(&raw, n, k)
+            };
+            if k <= 3 {
+                jet.p[k] = draw();
+            }
+            jet.q[k] = draw();
+        }
+        jet
+    }
+
+    fn random_precision(rng: &mut Lcg, n: usize) -> Vec<f64> {
+        let b: Vec<f64> = (0..n * n).map(|_| rng.next()).collect();
+        let mut h = vec![0.; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                h[i * n + j] = (0..n).map(|k| b[i * n + k] * b[j * n + k]).sum::<f64>() * 0.5;
+            }
+            h[i * n + i] += 1.5;
+        }
+        h
+    }
+
+    /// Probabilists' Gauss–Hermite nodes and weights, exact to degree 2k−1.
+    fn hermite(k: usize) -> (Vec<f64>, Vec<f64>) {
+        let mut jm = vec![0.; k * k];
+        for i in 1..k {
+            let s = (i as f64).sqrt();
+            jm[i * k + i - 1] = s;
+            jm[(i - 1) * k + i] = s;
+        }
+        let (x, v) = linalg::eigh(&jm, k).unwrap();
+        let w = (0..k).map(|a| v[a] * v[a]).collect();
+        (x, w)
+    }
+
+    /// E Q + ½ Var P under N(0, h⁻¹) by tensor Gauss–Hermite quadrature.
+    fn brute_nlo(jet: &LogJet, h: &[f64]) -> f64 {
+        let n = jet.n;
+        let (w, v) = linalg::eigh(h, n).unwrap();
+        let (x, wt) = hermite(6);
+        let (mut ep, mut ep2, mut eq) = (0., 0., 0.);
+        let total = 6usize.pow(n as u32);
+        for o in 0..total {
+            let mut rem = o;
+            let mut z = vec![0.; n];
+            let mut weight = 1.;
+            for zi in z.iter_mut() {
+                *zi = x[rem % 6];
+                weight *= wt[rem % 6];
+                rem /= 6;
+            }
+            let xi: Vec<f64> = (0..n)
+                .map(|i| (0..n).map(|a| v[i * n + a] * z[a] / w[a].sqrt()).sum())
+                .collect();
+            let (pv, qv) = jet.eval(&xi);
+            ep += weight * pv;
+            ep2 += weight * pv * pv;
+            eq += weight * qv;
+        }
+        eq + 0.5 * (ep2 - ep * ep)
+    }
+
+    #[test]
+    fn joint_elimination_matches_quadrature() {
+        let mut rng = Lcg(7);
+        for n in [1, 2, 4] {
+            let jet = random_jet(&mut rng, n);
+            let h = random_precision(&mut rng, n);
+            let exact = brute_nlo(&jet, &h);
+            let got = jet.nlo(&h).unwrap();
+            assert!(
+                (got - exact).abs() <= 1e-11 * exact.abs().max(1.),
+                "{n}: {got} {exact}"
+            );
+        }
+    }
+
+    #[test]
+    fn sequential_elimination_is_order_independent() {
+        let mut rng = Lcg(31);
+        let n = 4;
+        let jet = random_jet(&mut rng, n);
+        let h = random_precision(&mut rng, n);
+        let joint = jet.nlo(&h).unwrap();
+        let mut ld_joint = 0.;
+        {
+            let (w, _) = linalg::eigh(&h, n).unwrap();
+            ld_joint += w.iter().map(|x| x.ln()).sum::<f64>();
+        }
+        for keep in [vec![0, 2], vec![3], vec![1, 2, 3], vec![2, 0]] {
+            let first = jet.eliminate(&h, &keep).unwrap();
+            let second = first.jet.eliminate(&first.schur, &[]).unwrap();
+            let got = second.jet.q[0][0];
+            assert!(
+                (got - joint).abs() <= 1e-11 * joint.abs().max(1.),
+                "{keep:?}: {got} {joint}"
+            );
+            // Determinants compose: log det H = log det D + log det S.
+            let ld = first.log_abs_det + second.log_abs_det;
+            assert!((ld - ld_joint).abs() < 1e-11);
+            // The retained jet stays cubic/quartic and E P matches.
+            let p_joint = jet.eliminate(&h, &[]).unwrap().jet.p[0][0];
+            assert!((second.jet.p[0][0] - p_joint).abs() < 1e-11);
+        }
+    }
+
+    #[test]
+    fn retained_polynomial_matches_conditional_quadrature() {
+        // With a block-diagonal precision, Q'(l) must equal E_η Q + ½ Var_η P
+        // pointwise in l, so the closure into degree ≤ 4 is checked directly.
+        let mut rng = Lcg(5);
+        let (r, m) = (2, 2);
+        let n = r + m;
+        let jet = random_jet(&mut rng, n);
+        let hm = random_precision(&mut rng, m);
+        let mut h = vec![0.; n * n];
+        for i in 0..r {
+            h[i * n + i] = 1.;
+        }
+        for i in 0..m {
+            for j in 0..m {
+                h[(r + i) * n + r + j] = hm[i * m + j];
+            }
+        }
+        let out = jet.eliminate(&h, &[0, 1]).unwrap().jet;
+        for _ in 0..5 {
+            let lv = [rng.next(), rng.next()];
+            // Fix l and integrate η by quadrature.
+            let (w, v) = linalg::eigh(&hm, m).unwrap();
+            let (x, wt) = hermite(6);
+            let (mut ep, mut ep2, mut eq) = (0., 0., 0.);
+            for a in 0..6 {
+                for b in 0..6 {
+                    let z = [x[a], x[b]];
+                    let eta: Vec<f64> = (0..m)
+                        .map(|i| (0..m).map(|k| v[i * m + k] * z[k] / w[k].sqrt()).sum())
+                        .collect();
+                    let xi = [lv[0], lv[1], eta[0], eta[1]];
+                    let (pv, qv) = jet.eval(&xi);
+                    let ww = wt[a] * wt[b];
+                    ep += ww * pv;
+                    ep2 += ww * pv * pv;
+                    eq += ww * qv;
+                }
+            }
+            let (pl, ql) = out.eval(&lv);
+            assert!((pl - ep).abs() < 1e-11 * ep.abs().max(1.));
+            let want = eq + 0.5 * (ep2 - ep * ep);
+            assert!(
+                (ql - want).abs() < 1e-10 * want.abs().max(1.),
+                "{ql} {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_fixture_real_part() {
+        // P = a x²y + b x y² + c y³ + f x, Q = h x⁴ + j x²y² − k y²z² + m z⁴ + n y²
+        // under unit covariance: J = 3a²/2 + 3ac + 3b²/2 + bf + 15c²/2 + f²/2
+        //                            + 3h + j − k + 3m + n.
+        let (a, b, c, f, h, j, k, m, n) = (0.3, -0.7, 0.2, 1.1, 0.4, -0.5, 0.9, 0.25, -1.3);
+        let mut jet = LogJet::zeros(3);
+        let (x, y, z) = (0, 1, 2);
+        jet.add_monomial(true, &[x, x, y], a).unwrap();
+        jet.add_monomial(true, &[x, y, y], b).unwrap();
+        jet.add_monomial(true, &[y, y, y], c).unwrap();
+        jet.add_monomial(true, &[x], f).unwrap();
+        jet.add_monomial(false, &[x, x, x, x], h).unwrap();
+        jet.add_monomial(false, &[x, x, y, y], j).unwrap();
+        jet.add_monomial(false, &[y, y, z, z], -k).unwrap();
+        jet.add_monomial(false, &[z, z, z, z], m).unwrap();
+        jet.add_monomial(false, &[y, y], n).unwrap();
+        let want =
+            1.5 * a * a + 3. * a * c + 1.5 * b * b + b * f + 7.5 * c * c + 0.5 * f * f + 3. * h + j
+                - k
+                + 3. * m
+                + n;
+        let eye = linalg::eye(3);
+        assert!((jet.nlo(&eye).unwrap() - want).abs() < 1e-13);
+        // y first, then z, then x, as in the fixture.
+        let s1 = jet.eliminate(&eye, &[0, 2]).unwrap();
+        let s2 = s1.jet.eliminate(&s1.schur, &[0]).unwrap();
+        let s3 = s2.jet.eliminate(&s2.schur, &[]).unwrap();
+        assert!((s3.jet.q[0][0] - want).abs() < 1e-13);
+        // After y, z: P_yz = (b + f) x.
+        assert!((s2.jet.p[1][0] - (b + f)).abs() < 1e-14);
+    }
+
+    #[test]
+    fn scalar_nlo_is_the_one_variable_elimination() {
+        for (f2, f3, f4, b1, b2) in [(1.7, 0.4, -0.9, 0.3, 1.1), (-0.6, 1.2, 0.5, -0.8, 0.2)] {
+            let mut jet = LogJet::zeros(1);
+            jet.p[1][0] = b1;
+            jet.p[3][0] = -f3;
+            jet.q[2][0] = b2;
+            jet.q[4][0] = -f4;
+            let got = jet.nlo(&[f2]).unwrap();
+            let want = scalar_nlo(f2, f3, f4, b1, b2);
+            assert!(
+                (got - want).abs() < 1e-13 * want.abs().max(1.),
+                "{got} {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn signed_block_is_counted_and_formal() {
+        let mut rng = Lcg(11);
+        let jet = random_jet(&mut rng, 2);
+        let h = vec![1.3, 0.2, 0.2, -0.8];
+        let e = jet.eliminate(&h, &[0]).unwrap();
+        assert_eq!(e.negative, 1);
+        assert!(jet.eliminate(&vec![1., 0., 0., 0.], &[0]).is_err());
+    }
+}
