@@ -2254,6 +2254,48 @@ mod tests {
         );
     }
 
+    /// Switches the chord Hessian carry off on drop.
+    struct HessianCarryScope;
+
+    impl Drop for HessianCarryScope {
+        fn drop(&mut self) {
+            crate::galerkin::set_chord_hessian_carry(false);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_chord_hessian_carry_saves_the_refinement_sweep_at_150_kelvin() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let _restore = HessianCarryScope;
+        let (mut pes, saddle, energy) = physical_cbe();
+        let temperature = spectral::pre_codata_kelvin(150.0);
+        let measured = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("measured");
+        crate::galerkin::set_chord_hessian_carry(true);
+        let carried = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("carried");
+        let cost = |row: &CbeLnKappa| row.forces + 2 * row.hvps;
+        eprintln!(
+            "150 K gradient equivalents: measured {} carried {}; ln kappa {:.12} {:.12}",
+            cost(&measured),
+            cost(&carried),
+            measured.log_kappa,
+            carried.log_kappa
+        );
+        // The refinement at 64 cosines reuses the 65 node Hessians of the
+        // Newton solve at 32 cosines: one product per node and coordinate.
+        assert_eq!(measured.hvps - carried.hvps, 65 * 18);
+        assert!(cost(&carried) < cost(&measured));
+        assert_eq!(carried.k_count, measured.k_count);
+        let shift = (carried.log_kappa - measured.log_kappa).abs();
+        assert!(
+            shift <= carried.bar + measured.bar,
+            "ln kappa moved by {shift:e}"
+        );
+    }
+
     #[test]
     #[cfg(feature = "cbe-surface")]
     fn the_refined_saddle_orbit_shares_33_hessians_with_the_300_kelvin_hill_grid() {
@@ -3146,6 +3188,9 @@ mod tests {
         if std::env::var("SI_PROFILE_SECANT_JACOBIAN").is_ok() {
             crate::galerkin::set_orbit_secant_jacobian(true);
         }
+        if std::env::var("SI_PROFILE_HESSIAN_CARRY").is_ok() {
+            crate::galerkin::set_chord_hessian_carry(true);
+        }
         if let Ok(target) = std::env::var("SI_PROFILE_TARGET") {
             hill::set_ln_kappa_target(Some(target.parse().expect("target"))).expect("target");
         }
@@ -3238,6 +3283,7 @@ mod tests {
             }
         }
         crate::galerkin::set_orbit_secant_jacobian(false);
+        crate::galerkin::set_chord_hessian_carry(false);
         crate::orbit::set_amplitude_root(crate::orbit::AmplitudeRoot::Bisection);
         crate::orbit::set_intermediate_rung_factor(crate::orbit::INTERMEDIATE_RUNG_FACTOR);
         crate::orbit::set_intermediate_rungs(2, false);

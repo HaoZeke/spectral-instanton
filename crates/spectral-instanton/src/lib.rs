@@ -283,7 +283,7 @@ pub use transverse_gy::{
 };
 pub use fold::{exact_sum, si_graphs, tabulated_cosine, CcTable, SiGraph};
 pub use forcegate::RgpotGate;
-pub use galerkin::{set_orbit_secant_jacobian, ORBIT_STEPS};
+pub use galerkin::{set_chord_hessian_carry, set_orbit_secant_jacobian, ORBIT_STEPS};
 pub use hill::{
     action_tolerance, hill_log_ratio, hill_log_ratio_bordered, hill_log_ratio_harmonic_tail,
     hill_log_ratio_local_harmonic, hill_log_ratio_tol, hill_low_rank_audit, hill_matrix_audit,
