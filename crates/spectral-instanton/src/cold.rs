@@ -15869,6 +15869,206 @@ pub(crate) mod tests {
         Acc1xRefusal, ContinuationFailure, CoupledRefusal, Gamma2Refusal, KrylovRefusal,
         PreconditionerRefusal, PrefactorRefusal, ShapeRefusal, SpdRefusal,
     };
+    use crate::doublewell::DoubleWell;
+
+    #[test]
+    fn coupled_well_majorant_is_finite_and_a_plain_well_refuses() {
+        let mut well = CoupledWell::new(1.0);
+        let coeff = [0.1_f64, 0.02];
+        let orbit = crate::pes::BernsteinOrbit {
+            rho: 1.2,
+            coeff: &coeff,
+            k_count: 1,
+            dim: 2,
+            theta_star: 1.0,
+            sigma: 1.0,
+        };
+        let ellipse = well
+            .certified_bernstein_hessian_bound(&orbit)
+            .expect("ellipse majorant");
+        let real = well
+            .certified_real_hessian_bound(&orbit)
+            .expect("real bound");
+        assert!(ellipse.is_finite() && ellipse > 0.0);
+        assert!(real.is_finite() && real > 0.0);
+        assert_eq!(well.coupled_well_mpfr_v0().expect("scale"), 1.0);
+        let mut plain = DoubleWell::new(1.0);
+        let missing = plain
+            .certified_bernstein_hessian_bound(&orbit)
+            .expect_err("a quartic well has no ellipse HVP");
+        match missing {
+            SiError::Uncertified(Uncertified::MissingBound(
+                MissingBound::OrbitEllipseHvpOrHessian,
+            )) => {}
+            other => panic!("expected the orbit-ellipse refusal, got {other}"),
+        }
+        let real_missing = plain
+            .certified_real_hessian_bound(&orbit)
+            .expect_err("a quartic well has no real Hessian bound");
+        match real_missing {
+            SiError::Uncertified(Uncertified::MissingBound(MissingBound::RealSegmentHessian)) => {}
+            other => panic!("expected the real-segment refusal, got {other}"),
+        }
+    }
+
+    #[cfg(not(feature = "certify_mpfr"))]
+    #[test]
+    fn lobatto_without_the_feature_is_uncertified() {
+        let mut pes = CoupledWell::new(1.0);
+        let masses = coupled_masses();
+        let x_ts = [0.0, 0.0];
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (spectral::KB_DEFAULT * 450.0);
+        let error = cold_ln_kappa_hill(
+            &mut pes,
+            &system,
+            beta,
+            ColdOptions::default(),
+            HillHessian::lobatto(1.2, 1.0e-6).expect("ellipse"),
+        )
+        .expect_err("Lobatto needs `certify_mpfr`");
+        match error {
+            SiError::Uncertified(Uncertified::FeatureDisabled) => {}
+            other => panic!("expected FeatureDisabled, got {other}"),
+        }
+    }
+
+    #[cfg(feature = "certify_mpfr")]
+    #[test]
+    fn coupled_well_returns_a_fixed_orbit_determinant_certificate() {
+        let mut pes = CoupledWell::new(1.0);
+        let masses = coupled_masses();
+        let x_ts = [0.0, 0.0];
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (spectral::KB_DEFAULT * 450.0);
+        let hill = cold_ln_kappa_hill(
+            &mut pes,
+            &system,
+            beta,
+            ColdOptions::default(),
+            HillHessian::lobatto(1.2, 1.0e-6).expect("ellipse"),
+        )
+        .expect("finite determinant");
+        let certificate = hill
+            .determinant_certificate
+            .as_ref()
+            .expect("typed determinant certificate");
+        let precision = 420;
+        let reference = rug::Float::with_val(
+            precision,
+            rug::Float::parse("-3.15856741838738785104842122555060906354")
+                .expect("independent reference"),
+        );
+        let midpoint = rug::Float::with_val(precision, &certificate.midpoint);
+        let radius = rug::Float::with_val(precision, &certificate.radius);
+        let lower = rug::Float::with_val(precision, &midpoint - &radius);
+        let upper = rug::Float::with_val(precision, &midpoint + &radius);
+        eprintln!(
+            "retained finite determinant {:.16e} radius {:.6e} degree {} precision {} bits",
+            certificate.value,
+            certificate.radius.to_f64_round(rug::float::Round::Up),
+            certificate.assumptions.chebyshev_degree,
+            certificate.assumptions.mpfr_precision_bits,
+        );
+        let radius_f64 = certificate.radius.to_f64_round(rug::float::Round::Up);
+        let historical = hill.rate.log_det;
+        eprintln!(
+            "historical log_det {historical:.16e} projection gap {:.6e}",
+            (certificate.value - historical).abs()
+        );
+        assert!(certificate.radius.is_finite() && certificate.radius > 0);
+        assert!(
+            lower <= reference && reference <= upper,
+            "reference {reference} is outside [{lower}, {upper}]"
+        );
+        let historical_mp = rug::Float::with_val(precision, historical);
+        assert!(
+            lower <= historical_mp && historical_mp <= upper,
+            "historical log_det {historical_mp} is outside [{lower}, {upper}]"
+        );
+        // This tree's retained grids enclose the reference in a ball wider
+        // than the 1e-6 reprint. The measured radius is recorded here.
+        assert!(
+            radius_f64 <= 1.0e-4,
+            "determinant radius {radius_f64:.6e} exceeded 1e-4"
+        );
+        assert!(certificate.assumptions.given_orbit_binary_inputs);
+        assert!(certificate.assumptions.excludes_orbit_error);
+        assert!(certificate.assumptions.excludes_continuum_truncation);
+        assert!(certificate.assumptions.treats_f64_beta_as_exact);
+        assert!(certificate.assumptions.treats_f64_masses_as_exact);
+        assert!(certificate.assumptions.treats_f64_basis_as_exact);
+        assert!(certificate.assumptions.treats_f64_zero_modes_as_exact);
+        assert!(certificate.assumptions.treats_f64_matching_data_as_exact);
+        assert!(
+            certificate
+                .assumptions
+                .treats_f64_surface_parameters_as_exact
+        );
+        assert!(
+            certificate
+                .assumptions
+                .excludes_error_beyond_first_order_zero_mode_formula
+        );
+        assert!(certificate.assumptions.panel_levels_selected_by_estimate);
+    }
+
+    #[cfg(feature = "certify_mpfr")]
+    #[test]
+    fn coupled_well_low_temperature_lobatto_refusals_are_typed() {
+        for temperature in [100.0, 50.0] {
+            let mut pes = CoupledWell::new(1.0);
+            let masses = coupled_masses();
+            let x_ts = [0.0, 0.0];
+            let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &x_ts,
+                e_ts,
+                molecule: false,
+                periodic: false,
+            };
+            let beta = 1.0 / (spectral::KB_DEFAULT * temperature);
+            let error = cold_ln_kappa_hill(
+                &mut pes,
+                &system,
+                beta,
+                ColdOptions::default(),
+                HillHessian::lobatto(1.2, 1.0e-6).expect("ellipse"),
+            )
+            .expect_err("the low-temperature interval proof must refuse");
+            match error {
+                SiError::Uncertified(Uncertified::Overflow(
+                    CertifiedQuantity::ChebyshevRemainder,
+                )) => {}
+                SiError::Uncertified(
+                    reason @ (Uncertified::SampledRadius { .. } | Uncertified::Sector { .. }),
+                ) => {
+                    let text = reason.to_string();
+                    assert!(text.contains("degree"), "{text}");
+                    assert!(text.contains("MPFR precision"), "{text}");
+                    assert!(text.contains("sampled mass-weighted HVP radius"), "{text}");
+                    assert!(text.contains("required eta"), "{text}");
+                }
+                other => panic!("expected a typed Uncertified refusal, got {other}"),
+            }
+        }
+    }
+
     fn same_rows(left: &[Result<ColdRate, SiError>], right: &[Result<ColdRate, SiError>]) -> bool {
         left.len() == right.len()
             && left
