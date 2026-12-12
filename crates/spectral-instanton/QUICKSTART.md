@@ -251,9 +251,7 @@ Hessian statistics are emitted with each row. Without the feature, a
 `gpridge` configuration is refused at run time.
 
 The tests behind `--features gpridge` read the library path from the
-`GPR_CAPI` environment variable and fail if it is unset. Read the limitations page of the documentation
-(`docs/orgmode/limitations.org` in the repository) before using Gaussian process
-curvature in a rate.
+`GPR_CAPI` environment variable and fail if it is unset. Check the curvature against derivatives of the oracle on the converged path. A small force residual alone does not establish accuracy of the fluctuation determinant.
 
 ## Optional: CPMD
 

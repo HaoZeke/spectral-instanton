@@ -1,21 +1,14 @@
 # spectral-instanton
 
-Rust port of the cosine instanton. The hot path does not call Python.
-v1 is serial: one core, and a threaded BLAS pinned to one thread, so a paper
-wall stays a serial wall. `Pes::evaluate` is the batch a device surface can
-own later (rsx, or CPMD through rgpot). The cosine Jacobian is the dense
-contraction in `galerkin`.
+The solver represents an instanton as a cosine series. The calculation runs in Rust. Each potential surface implements `Pes::evaluate` for batches of geometries. The analytic methane surface also supports Hessian products.
 
-Build with a system LAPACK and BLAS (`liblapack-dev` on Debian). The
-[installation page](../../docs/orgmode/install.org) lists every prerequisite and
-the cargo features.
+Follow the [build instructions](../../README.md#build-and-check) for the numerical release. The parity comparison with the methane surface uses
 
 ```
-cargo test --release --test parity
+cargo test --locked --release --features cbe-surface --test parity
 ```
 
-The H + CH4 parity test is ignored unless the crate is built with
-`--features cbe-surface` (which needs `python3` and `gfortran`).
+This command builds the methane library with Python 3 and GNU Fortran. The parity tests use NumPy and SciPy.
 
 For the configuration-driven `spectral-instanton rate|orbit|scan` CLI,
 JSON/CSV schemas, rgpot/gpridge setup, and Python bindings, see
@@ -78,8 +71,8 @@ refuses a bad checksum, a different model digest, or a different system.
 `cold_ladder_checkpoint` writes an SICD file after every station, including
 a station that came back as an error. `cold_ladder_resume` returns those
 stored rows and solves the rest, then replaces the file again. The format,
-the version checksum, and the refusal rules are in
-`docs/measurements/cold-checkpoint.md`.
+the version checksum and the refusal rules are defined in
+[the checkpoint reader and writer](src/cold/checkpoint.rs).
 
 ## Stack
 
