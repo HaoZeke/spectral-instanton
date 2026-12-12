@@ -67,96 +67,134 @@ impl Train {
         }
         Self(out)
     }
-    fn eval(&self, v: &[f64]) -> f64 {
-        let mut previous = vec![1.];
+    fn eval_with_scratch(&self, v: &[f64], prev: &mut Vec<f64>, next: &mut Vec<f64>) -> f64 {
+        prev.clear();
+        prev.push(1.0);
         for c in &self.0 {
-            let mut next = vec![0.; c.r];
-            for (i, &x) in previous.iter().enumerate() {
+            next.clear();
+            next.resize(c.r, 0.0);
+            for (i, &x) in prev.iter().enumerate() {
+                if x == 0.0 {
+                    continue;
+                }
+                let base_i = i * c.n;
                 for (j, &y) in v.iter().enumerate() {
-                    for (k, o) in next.iter_mut().enumerate() {
-                        *o += x * y * c.at(i, j, k);
+                    let xy = x * y;
+                    if xy == 0.0 {
+                        continue;
+                    }
+                    let row_start = (base_i + j) * c.r;
+                    let row = &c.a[row_start..row_start + c.r];
+                    for (o, &cij) in next.iter_mut().zip(row) {
+                        *o += xy * cij;
                     }
                 }
             }
-            previous = next;
+            std::mem::swap(prev, next);
         }
-        previous[0]
+        prev[0]
     }
     fn transport(&mut self, p: &[f64], d: usize) {
+        if d == 0 {
+            return;
+        }
+        use ndarray::linalg::general_mat_mul;
+        use ndarray::{s, ArrayView2, ArrayViewMut2};
+        let n = self.0[0].n;
+        let p_view = ArrayView2::from_shape((n, n), p).expect("n × n transfer");
+        let p_lead = p_view.slice(s![..d, ..d]);
+        let qt = p_lead.t();
+        let max_r = self.0.iter().map(|c| c.r).max().unwrap_or(0);
+        let mut buf = vec![0.0; d * max_r];
         for c in &mut self.0 {
-            let mut out = c.clone();
-            let n = c.n;
+            let r = c.r;
+            let stride = c.n * r;
+            let lead = d * r;
             for i in 0..c.l {
-                for j in 0..d {
-                    for k in 0..c.r {
-                        out.set(i, j, k, (0..d).map(|h| p[h * n + j] * c.at(i, h, k)).sum())
-                    }
+                let slice = &mut c.a[i * stride..i * stride + lead];
+                {
+                    let src = ArrayView2::from_shape((d, r), slice).expect("d × r core");
+                    let mut dst =
+                        ArrayViewMut2::from_shape((d, r), &mut buf[..lead]).expect("d × r buf");
+                    general_mat_mul(1.0, &qt, &src, 0.0, &mut dst);
                 }
+                slice.copy_from_slice(&buf[..lead]);
             }
-            *c = out;
         }
     }
     fn round(&mut self, tol: f64) -> Result<f64, SiError> {
-        // Left orthogonalize by thin SVD absorption.
+        use ndarray::linalg::general_mat_mul;
+        use ndarray::{ArrayView2, ArrayViewMut2};
+        // Left orthogonalize by thin QR absorption (Oseledets TT-rounding).
         for i in 0..2 {
             let c = &self.0[i];
             let (l, n, r) = (c.l, c.n, c.r);
-            let (u, s, vt) = linalg::svd_full_thin(&c.a, l * n, r)?;
-            let q = s.len();
-            let next = &self.0[i + 1];
-            let mut b = Core::new(q, next.n, next.r);
-            for j in 0..q {
-                for k in 0..next.n {
-                    for h in 0..next.r {
-                        b.set(
-                            j,
-                            k,
-                            h,
-                            s[j] * (0..r)
-                                .map(|a| vt[j * r + a] * next.at(a, k, h))
-                                .sum::<f64>(),
-                        );
-                    }
-                }
-            }
-            self.0[i] = Core { l, n, r: q, a: u };
-            self.0[i + 1] = b;
+            let (q_mat, r_mat) = linalg::qr_thin(&c.a, l * n, r)?;
+            let q = (l * n).min(r);
+            let (next_n, next_r, b) = {
+                let next = &self.0[i + 1];
+                let next_cols = next.n * next.r;
+                let mut b = vec![0.0; q * next_cols];
+                let rv = ArrayView2::from_shape((q, r), &r_mat).expect("q × r");
+                let nv = ArrayView2::from_shape((r, next_cols), &next.a).expect("r × nr");
+                let mut bv = ArrayViewMut2::from_shape((q, next_cols), &mut b).expect("q × nr");
+                general_mat_mul(1.0, &rv, &nv, 0.0, &mut bv);
+                (next.n, next.r, b)
+            };
+            self.0[i] = Core {
+                l,
+                n,
+                r: q,
+                a: q_mat,
+            };
+            self.0[i + 1] = Core {
+                l: q,
+                n: next_n,
+                r: next_r,
+                a: b,
+            };
         }
         let mut discarded = 0.;
         for i in (1..3).rev() {
             let c = &self.0[i];
             let (l, n, r) = (c.l, c.n, c.r);
             let (u, s, vt) = linalg::svd_full_thin(&c.a, l, n * r)?;
-            let mut q = s.len();
+            let k_svd = s.len();
+            let mut q = k_svd;
             let mut tail = 0.;
             while q > 1 && tail + s[q - 1] * s[q - 1] <= tol * tol / 2. {
                 q -= 1;
                 tail += s[q] * s[q];
             }
             discarded += tail;
-            let prev = &self.0[i - 1];
-            let mut b = Core::new(prev.l, prev.n, q);
-            for a in 0..prev.l {
-                for k in 0..prev.n {
-                    for j in 0..q {
-                        b.set(
-                            a,
-                            k,
-                            j,
-                            s[j] * (0..l)
-                                .map(|h| prev.at(a, k, h) * u[h * s.len() + j])
-                                .sum::<f64>(),
-                        );
-                    }
+            let mut us = vec![0.0; l * q];
+            for h in 0..l {
+                for j in 0..q {
+                    us[h * q + j] = u[h * k_svd + j] * s[j];
                 }
             }
+            let (prev_l, prev_n, b) = {
+                let prev = &self.0[i - 1];
+                let prev_rows = prev.l * prev.n;
+                let mut b = vec![0.0; prev_rows * q];
+                let pv = ArrayView2::from_shape((prev_rows, l), &prev.a).expect("ln × l");
+                let usv = ArrayView2::from_shape((l, q), &us).expect("l × q");
+                let mut bv = ArrayViewMut2::from_shape((prev_rows, q), &mut b).expect("ln × q");
+                general_mat_mul(1.0, &pv, &usv, 0.0, &mut bv);
+                (prev.l, prev.n, b)
+            };
             self.0[i] = Core {
                 l: q,
                 n,
                 r,
                 a: vt[..q * n * r].to_vec(),
             };
-            self.0[i - 1] = b;
+            self.0[i - 1] = Core {
+                l: prev_l,
+                n: prev_n,
+                r: q,
+                a: b,
+            };
         }
         Ok(discarded.sqrt())
     }
@@ -241,6 +279,9 @@ where
         max_rank: 0,
         max_core_entries: 0,
     };
+    let mut eval_prev = Vec::new();
+    let mut eval_next = Vec::new();
+    let mut moved_group: Vec<(f64, Vec<f64>)> = Vec::new();
     for (i, t) in terms.iter().enumerate() {
         let st: Vec<_> = t
             .iter()
@@ -251,14 +292,17 @@ where
                 )
             })
             .collect();
-        for (w, v) in t {
-            for (a, z) in &st {
-                answer.value += w * a * dot(v, z).powi(3);
+        for a_idx in 0..t.len() {
+            let (w, ref v) = t[a_idx];
+            let (a_w, ref z_diag) = st[a_idx];
+            answer.value += w * a_w * dot(v, z_diag).powi(3);
+            for (b_w, z) in &st[a_idx + 1..] {
+                answer.value += 2.0 * w * b_w * dot(v, z).powi(3);
             }
         }
         if let Some(p) = &prefix {
             for (w, v) in &st {
-                answer.value += 2. * w * p.eval(v);
+                answer.value += 2. * w * p.eval_with_scratch(v, &mut eval_prev, &mut eval_next);
             }
         }
         if i + 1 == n {
@@ -276,9 +320,23 @@ where
         if let Some(p) = &mut prefix {
             p.transport(&transfers[i], d);
         }
+        let tr = &transfers[i];
         for group in t.chunks(r) {
-            let mut z = Train::cp(group, r);
-            z.transport(&transfers[i], d);
+            // Transport the rank-one CP vectors directly (`O(m d^2)`) rather
+            // than transporting the materialized `(m, r, m)` core (`O(m^2 d^2)`).
+            moved_group.clear();
+            for (w, v) in group {
+                let mut mv = v.clone();
+                for (j, slot) in mv.iter_mut().take(d).enumerate() {
+                    let mut sum = 0.0;
+                    for (h, &vh) in v.iter().take(d).enumerate() {
+                        sum += tr[h * r + j] * vh;
+                    }
+                    *slot = sum;
+                }
+                moved_group.push((*w, mv));
+            }
+            let z = Train::cp(&moved_group, r);
             let mut p = match prefix {
                 Some(q) => q.add(&z),
                 None => z,

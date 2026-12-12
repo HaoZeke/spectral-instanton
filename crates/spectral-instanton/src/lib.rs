@@ -85,6 +85,8 @@ pub use cold::{
     StepPairRate,
 };
 pub use cold::{cold_ln_kappa_from_uniform_with_seed_beta, UniformSeed};
+mod trace;
+pub use trace::{SolverEvent, SolverTraceSink};
 /// The forcing rule of [`Forcing::EisenstatWalker`].
 pub use rgmin_krylov::EisenstatWalker;
 mod detprime;
@@ -109,7 +111,19 @@ pub mod tensor_prefix;
 pub mod log_jet;
 pub mod feshbach;
 pub mod soft_mode;
+pub mod certified_orbit;
 pub mod symbol_tail;
+pub mod ohtst_response;
+pub mod kubo_mori;
+pub mod variational_schur;
+pub mod dissipative_hill;
+pub mod transmission_enclosure;
+pub mod isotope_transport;
+pub mod channel_operator;
+pub mod cci_channels;
+pub mod cci_optical_bounds;
+pub mod coherent_certificate;
+pub mod goal_acquisition;
 mod matched_molecule;
 mod matched_thermal;
 mod qnf;
@@ -313,9 +327,10 @@ pub use odd_wkb::{
 };
 pub use orbit::{
     amplitude_root, bracket_amplitude, find_instanton, find_instanton_continue,
-    find_instanton_from, fluctuation_nq, set_amplitude_bracket, set_amplitude_root,
+    find_instanton_from, fluctuation_nq, intermediate_rung_factor, set_amplitude_bracket,
+    set_amplitude_root, set_intermediate_rung_factor, set_intermediate_rungs,
     set_surrogate_stall_ratio, solve_orbit, surrogate_orbit, surrogate_stall_ratio, AmplitudeRoot,
-    Instanton, OrbitFrame, OrbitSeed, COSINE_LIMIT,
+    Instanton, OrbitFrame, OrbitSeed, COSINE_LIMIT, INTERMEDIATE_RUNG_FACTOR,
 };
 pub use pbc::{displacement, prepare_cell, ring_neighbours, shifted_pairs, ShiftedPair, VerletSkin};
 pub use pes::{

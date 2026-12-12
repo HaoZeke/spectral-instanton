@@ -151,11 +151,26 @@ fn read_f64(path: &std::path::Path) -> Result<Vec<f64>, SiError> {
         .collect())
 }
 
+fn controls(options: &ColdOptions<'_>) -> ColdOptions<'static> {
+    ColdOptions {
+        minimum_cosines: options.minimum_cosines,
+        grid_map: options.grid_map,
+        slope_rung: options.slope_rung,
+        determinant: options.determinant,
+        certify: options.certify,
+        fluctuation: options.fluctuation,
+        estimate: options.estimate,
+        principal_axes: options.principal_axes,
+        curvature: options.curvature,
+        trace: None,
+    }
+}
+
 fn proton(
     rungs: &[(f64, f64)],
     ladder_only: bool,
     cold_only: bool,
-    options: ColdOptions,
+    options: &ColdOptions<'_>,
     conditioning: bool,
 ) -> Result<(), SiError> {
     let temperatures: Vec<f64> = rungs.iter().map(|r| r.0).collect();
@@ -182,7 +197,7 @@ fn proton(
             *t,
             "cold",
             Some(*r),
-            &cold_ln_kappa_with_options(&mut pes, &system, *b, options),
+            &cold_ln_kappa_with_options(&mut pes, &system, *b, controls(options)),
             conditioning,
         );
     }
@@ -193,7 +208,7 @@ fn proton(
             &system,
             &betas,
             ColdLadderRoute::BetaRecycled,
-            options,
+            controls(options),
         );
         for ((t, r), row) in temperatures.iter().zip(&referees).zip(&ladder) {
             print_row("proton", *t, "ladder", Some(*r), row, conditioning);
@@ -207,7 +222,7 @@ fn cbe(
     referees: &[Option<f64>],
     ladder_only: bool,
     cold_only: bool,
-    options: ColdOptions,
+    options: &ColdOptions<'_>,
     conditioning: bool,
 ) -> Result<(), SiError> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -232,7 +247,7 @@ fn cbe(
             *t,
             "cold",
             *r,
-            &cold_ln_kappa_with_options(&mut pes, &system, *b, options),
+            &cold_ln_kappa_with_options(&mut pes, &system, *b, controls(options)),
             conditioning,
         );
     }
@@ -242,7 +257,7 @@ fn cbe(
             &system,
             &betas,
             ColdLadderRoute::BetaRecycled,
-            options,
+            controls(options),
         );
         for ((t, r), row) in temperatures.iter().zip(referees).zip(&ladder) {
             print_row("cbe", *t, "ladder", *r, row, conditioning);
@@ -275,13 +290,13 @@ fn main() -> Result<(), SiError> {
     match which {
         "table" => {
             let rungs = &PROTON_REFEREES[..3];
-            proton(rungs, ladder_only, cold_only, options, conditioning)?;
+            proton(rungs, ladder_only, cold_only, &options, conditioning)?;
             cbe(
                 &[150.0, 100.0],
                 &[Some(11.45022621209), Some(28.543903951198)],
                 ladder_only,
                 cold_only,
-                options,
+                &options,
                 conditioning,
             )?;
         }
@@ -289,7 +304,7 @@ fn main() -> Result<(), SiError> {
             &PROTON_REFEREES[..3],
             ladder_only,
             cold_only,
-            options,
+            &options,
             conditioning,
         )?,
         "cbe" => cbe(
@@ -297,14 +312,14 @@ fn main() -> Result<(), SiError> {
             &[Some(11.45022621209), Some(28.543903951198)],
             ladder_only,
             cold_only,
-            options,
+            &options,
             conditioning,
         )?,
         "proton-deep" => proton(
             &PROTON_REFEREES,
             ladder_only,
             cold_only,
-            options,
+            &options,
             conditioning,
         )?,
         "hch4" => cbe(
@@ -312,7 +327,7 @@ fn main() -> Result<(), SiError> {
             &[Some(2.27340607912810677), None, None, Some(11.45022621209)],
             ladder_only,
             cold_only,
-            options,
+            &options,
             conditioning,
         )?,
         "cbe-deep" => cbe(
@@ -320,7 +335,7 @@ fn main() -> Result<(), SiError> {
             &[Some(11.45022621209), Some(28.543903951198), None, None],
             ladder_only,
             cold_only,
-            options,
+            &options,
             conditioning,
         )?,
         other => return Err(SiError::value(format!("unknown surface set {other}"))),

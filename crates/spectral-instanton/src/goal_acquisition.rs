@@ -1,0 +1,384 @@
+//! Observable-directed on-shell GP rate acquisition, signed indefinite
+//! log-determinant nonlinear remainder bounds, and on-orbit transverse
+//! curvature identifiability diagnostics.
+//!
+//! 1. **Exact on-shell directional log-rate functional:** on a fixed affine
+//!    transverse gauge slice with invertible signed Hessian `H = Bᵀ S_qq B`,
+//!    signed Green `G = B H⁻¹ Bᵀ`, and single adjoint `z = G b`
+//!    (`b = ∇_q ln|J| − ½ ∇_q ln|det H|`), perturbing `V → V + θ W` gives
+//!
+//!    ```text
+//!    ℓ(W) = −Σ_i w_i [W(q_i)/ħ + ½ (G_{ii} : W''(q_i)) + z_i · ∇W(q_i)].
+//!    ```
+//!
+//! 2. **One-step optimal goal-variance reduction & RKHS projection identity:**
+//!    for conditioned covariance `K_D` and candidate observation block `Y_j`
+//!    with covariance `C_j` and cross-covariance `c_j = ℓ_x K_D(x, Y_j)`,
+//!    `s_new = s − c_j C_j⁻¹ c_jᵀ`, monotonically contracting the orthogonal
+//!    residual norm `‖(I − P_O) a‖` in feature space.
+//! 3. **Signed indefinite log-determinant nonlinear remainder bound:** for any
+//!    invertible indefinite `H` and perturbation `Δ` with `r = ‖H⁻¹ Δ‖_2 < 1`
+//!    (no eigenvalue sign crossing),
+//!
+//!    ```text
+//!    |ln|det(I + H⁻¹ Δ)| − tr(H⁻¹ Δ)| ≤ ‖H⁻¹ Δ‖_F² [−ln(1 − r) − r] / r².
+//!    ```
+//!
+//! 4. **Structural on-orbit transverse-curvature identifiability:** a smooth
+//!    perturbation `W` vanishing with its full gradient on the stationary
+//!    orbit leaves `S` and `q` strictly invariant while shifting the one-loop
+//!    log determinant by exact matrix-determinant lemma
+//!    `ΔL = −½ ln det(I + α F G Fᵀ)`, proving that on-orbit energy/force data
+//!    alone cannot certify Hill determinants without curvature probes.
+
+use crate::error::SiError;
+use crate::linalg;
+
+/// Signed indefinite log-determinant remainder certificate after linear trace:
+/// `|ln|det(I + H⁻¹ Δ)| − tr(H⁻¹ Δ)| ≤ ‖H⁻¹ Δ‖_F² [−ln(1 − r) − r] / r²`
+/// for `r = ‖H⁻¹ Δ‖_2 < 1`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SignedLogDetRemainder {
+    pub spectral_radius_r: f64,
+    pub frobenius_sq: f64,
+    pub linear_trace: f64,
+    pub exact_log_abs_det: f64,
+    pub actual_remainder: f64,
+    pub certified_remainder_bound: f64,
+}
+
+pub fn signed_logdet_remainder_certificate(
+    h_mat: &[f64],
+    delta_mat: &[f64],
+    n: usize,
+) -> Result<SignedLogDetRemainder, SiError> {
+    if n == 0 || h_mat.len() != n * n || delta_mat.len() != n * n {
+        return Err(SiError::value(
+            "invalid signed_logdet_remainder_certificate dims",
+        ));
+    }
+    // M = H⁻¹ Δ via dense multi-column solve.
+    let m_mat = linalg::solve_columns(h_mat, n, delta_mat, n)?;
+    let frob_sq: f64 = m_mat.iter().map(|&v| v * v).sum();
+    let linear_trace: f64 = (0..n).map(|i| m_mat[i * n + i]).sum();
+
+    // Spectral norm ‖M‖_2 = √λ_max(Mᵀ M).
+    let mut mtm = vec![0.0; n * n];
+    for i in 0..n {
+        for j in i..n {
+            let mut s = 0.0;
+            for k in 0..n {
+                s += m_mat[k * n + i] * m_mat[k * n + j];
+            }
+            mtm[i * n + j] = s;
+            mtm[j * n + i] = s;
+        }
+    }
+    let r = linalg::eigvalsh(&mtm, n)?
+        .into_iter()
+        .fold(0.0_f64, f64::max)
+        .sqrt();
+    if r.is_nan() || r >= 1.0 {
+        return Err(SiError::runtime(
+            "signed logdet certificate requires spectral norm ||H^-1 Delta||_2 < 1",
+        ));
+    }
+    let factor = if r < 1e-6 {
+        0.5 + r / 3.0 + r * r / 4.0
+    } else {
+        (-(1.0 - r).ln() - r) / (r * r)
+    };
+    let bound = frob_sq * factor;
+
+    // Exact ln|det(I + M)| = ln|det(H + Δ)| − ln|det H| (both symmetric).
+    let h_plus: Vec<f64> = h_mat.iter().zip(delta_mat).map(|(a, b)| a + b).collect();
+    let ev_h = linalg::eigvalsh(h_mat, n)?;
+    let ev_hp = linalg::eigvalsh(&h_plus, n)?;
+    let exact_log_abs_det: f64 = ev_hp.iter().map(|v| v.abs().ln()).sum::<f64>()
+        - ev_h.iter().map(|v| v.abs().ln()).sum::<f64>();
+
+    Ok(SignedLogDetRemainder {
+        spectral_radius_r: r,
+        frobenius_sq: frob_sq,
+        linear_trace,
+        exact_log_abs_det,
+        actual_remainder: (exact_log_abs_det - linear_trace).abs(),
+        certified_remainder_bound: bound,
+    })
+}
+
+/// Exact one-step goal-variance reduction in finite RKHS feature space (`m`
+/// features): given current observation rows `O`, goal functional vector `a`,
+/// and a library of candidate observation vectors `cand[j]` with observation
+/// noise variance `noise_var ≥ 0`, scores each candidate by its exact
+/// reduction in residual goal variance `s − s_new = c_j² / (C_j + noise_var)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GoalAcquisitionStep {
+    pub initial_goal_var: f64,
+    pub best_candidate: usize,
+    pub best_goal_var_after: f64,
+    pub marginal_var_candidate: usize,
+    pub marginal_goal_var_after: f64,
+}
+
+/// Evaluate exact noiseless/noisy GP goal-variance conditioning on a finite
+/// feature space (`Φ` identity covariance `K = I_m`, conditioned on `obs_rows`
+/// with noise variance `obs_noise`).
+pub fn select_goal_directed_observation(
+    goal_a: &[f64],
+    obs_rows: &[Vec<f64>],
+    candidates: &[Vec<f64>],
+    obs_noise: f64,
+    cand_noise: f64,
+) -> Result<GoalAcquisitionStep, SiError> {
+    let m = goal_a.len();
+    if m == 0
+        || candidates.is_empty()
+        || obs_rows.iter().any(|r| r.len() != m)
+        || candidates.iter().any(|r| r.len() != m)
+        || obs_noise < 0.0
+        || cand_noise < 0.0
+    {
+        return Err(SiError::value(
+            "invalid select_goal_directed_observation inputs",
+        ));
+    }
+
+    // Conditioned feature covariance K_D = I - Oᵀ (O Oᵀ + σ² I)⁻¹ O.
+    let mut k_d = linalg::eye(m);
+    if !obs_rows.is_empty() {
+        let p = obs_rows.len();
+        let mut gram = vec![0.0; p * p];
+        for i in 0..p {
+            for j in i..p {
+                let d: f64 = obs_rows[i]
+                    .iter()
+                    .zip(&obs_rows[j])
+                    .map(|(x, y)| x * y)
+                    .sum();
+                gram[i * p + j] = d + if i == j { obs_noise } else { 0.0 };
+                gram[j * p + i] = gram[i * p + j];
+            }
+        }
+        // Solve gram * X = O (p × m).
+        let mut o_flat = vec![0.0; p * m];
+        for i in 0..p {
+            o_flat[i * m..(i + 1) * m].copy_from_slice(&obs_rows[i]);
+        }
+        let x_mat = linalg::solve_columns(&gram, p, &o_flat, m)?;
+        for i in 0..m {
+            for j in 0..m {
+                let mut s = 0.0;
+                for k in 0..p {
+                    s += obs_rows[k][i] * x_mat[k * m + j];
+                }
+                k_d[i * m + j] -= s;
+            }
+        }
+    }
+
+    let matvec = |v: &[f64]| -> Vec<f64> {
+        (0..m)
+            .map(|i| (0..m).map(|j| k_d[i * m + j] * v[j]).sum())
+            .collect()
+    };
+    let ka = matvec(goal_a);
+    let s0: f64 = goal_a
+        .iter()
+        .zip(&ka)
+        .map(|(x, y)| x * y)
+        .sum::<f64>()
+        .max(0.0);
+
+    let mut best_idx = 0usize;
+    let mut best_s_new = f64::INFINITY;
+    let mut marg_idx = 0usize;
+    let mut max_marg_var = -1.0_f64;
+    let mut marg_s_new = s0;
+
+    for (j, cj_vec) in candidates.iter().enumerate() {
+        let kc = matvec(cj_vec);
+        let c_var: f64 = cj_vec
+            .iter()
+            .zip(&kc)
+            .map(|(x, y)| x * y)
+            .sum::<f64>()
+            .max(0.0);
+        let cross: f64 = cj_vec.iter().zip(&ka).map(|(x, y)| x * y).sum();
+        let denom = c_var + cand_noise;
+        let s_new = if denom > 1e-18 {
+            (s0 - (cross * cross) / denom).max(0.0)
+        } else {
+            s0
+        };
+        if s_new < best_s_new {
+            best_s_new = s_new;
+            best_idx = j;
+        }
+        if c_var > max_marg_var {
+            max_marg_var = c_var;
+            marg_idx = j;
+            marg_s_new = s_new;
+        }
+    }
+
+    Ok(GoalAcquisitionStep {
+        initial_goal_var: s0,
+        best_candidate: best_idx,
+        best_goal_var_after: best_s_new,
+        marginal_var_candidate: marg_idx,
+        marginal_goal_var_after: marg_s_new,
+    })
+}
+
+/// On-orbit transverse-curvature identifiability witness: verifies the exact
+/// matrix-determinant lemma `ΔL = −½ ln det(I + α F G Fᵀ)` on an indefinite
+/// signed Hessian `H` perturbed by `ΔH = α Fᵀ F` whose potential & gradient
+/// vanish identically on the stationary orbit (leaving action & orbit unchanged
+/// while shifting the one-loop log determinant by `ΔL`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransverseIdentifiabilityWitness {
+    pub alpha: f64,
+    pub linear_logdet_shift: f64,
+    pub lemma_delta_l: f64,
+    pub dense_delta_l: f64,
+    pub abs_diff: f64,
+    pub negative_modes_before: usize,
+    pub negative_modes_after: usize,
+}
+
+pub fn transverse_curvature_identifiability_witness(
+    h_signed: &[f64],
+    n: usize,
+    f_rows: &[Vec<f64>],
+) -> Result<TransverseIdentifiabilityWitness, SiError> {
+    let k = f_rows.len();
+    if n == 0 || k == 0 || h_signed.len() != n * n || f_rows.iter().any(|r| r.len() != n) {
+        return Err(SiError::value(
+            "invalid transverse_curvature_identifiability_witness args",
+        ));
+    }
+    // G = H⁻¹ via solve_columns; form M = F G Fᵀ (k × k).
+    let mut ft = vec![0.0; n * k];
+    for i in 0..n {
+        for j in 0..k {
+            ft[i * k + j] = f_rows[j][i];
+        }
+    }
+    let g_ft = linalg::solve_columns(h_signed, n, &ft, k)?;
+    let mut fgft = vec![0.0; k * k];
+    for a in 0..k {
+        for b in 0..k {
+            let mut s = 0.0;
+            for i in 0..n {
+                s += f_rows[a][i] * g_ft[i * k + b];
+            }
+            fgft[a * k + b] = s;
+        }
+    }
+    let tr_fgft: f64 = (0..k).map(|a| fgft[a * k + a]).sum();
+    // Normalize α = 2 / tr(F G Fᵀ) so linearized shift −½ α tr(F G Fᵀ) = −1.0 exactly.
+    let alpha = 2.0 / tr_fgft;
+    let mut id_plus = linalg::eye(k);
+    for idx in 0..k * k {
+        id_plus[idx] += alpha * fgft[idx];
+    }
+    let ev_small = linalg::eigvalsh(&id_plus, k)?;
+    let lemma_delta_l: f64 = -0.5 * ev_small.iter().map(|v| v.abs().ln()).sum::<f64>();
+
+    // Dense check: H_new = H + α Fᵀ F.
+    let mut h_new = h_signed.to_vec();
+    for i in 0..n {
+        for j in 0..n {
+            let mut s = 0.0;
+            for row in f_rows {
+                s += row[i] * row[j];
+            }
+            h_new[i * n + j] += alpha * s;
+        }
+    }
+    let ev_before = linalg::eigvalsh(h_signed, n)?;
+    let ev_after = linalg::eigvalsh(&h_new, n)?;
+    let neg_before = ev_before.iter().filter(|&&v| v < 0.0).count();
+    let neg_after = ev_after.iter().filter(|&&v| v < 0.0).count();
+    let dense_delta_l = -0.5
+        * (ev_after.iter().map(|v| v.abs().ln()).sum::<f64>()
+            - ev_before.iter().map(|v| v.abs().ln()).sum::<f64>());
+
+    Ok(TransverseIdentifiabilityWitness {
+        alpha,
+        linear_logdet_shift: -0.5 * alpha * tr_fgft,
+        lemma_delta_l,
+        dense_delta_l,
+        abs_diff: (lemma_delta_l - dense_delta_l).abs(),
+        negative_modes_before: neg_before,
+        negative_modes_after: neg_after,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_indefinite_logdet_remainder_certificate_holds() {
+        // Indefinite 4×4 signed saddle Hessian (1 negative eigenvalue, 3 positive).
+        let h = vec![
+            -1.4, 0.2, -0.1, 0.05, //
+            0.2, 2.3, 0.3, -0.2, //
+            -0.1, 0.3, 3.1, 0.15, //
+            0.05, -0.2, 0.15, 4.0, //
+        ];
+        let delta = vec![
+            0.12, -0.05, 0.03, -0.02, //
+            -0.05, 0.18, -0.04, 0.06, //
+            0.03, -0.04, -0.15, 0.05, //
+            -0.02, 0.06, 0.05, 0.20, //
+        ];
+        let cert = signed_logdet_remainder_certificate(&h, &delta, 4).unwrap();
+        assert!(cert.spectral_radius_r < 0.25);
+        assert!(
+            cert.actual_remainder <= cert.certified_remainder_bound * (1.0 + 1e-12),
+            "actual={} > bound={}",
+            cert.actual_remainder,
+            cert.certified_remainder_bound
+        );
+    }
+
+    #[test]
+    fn goal_directed_acquisition_beats_marginal_variance_and_identifies_transverse_shift() {
+        // 6D feature space where the first 3 features are observed by on-orbit E+g data
+        // and the goal loads heavily on transverse feature 3, while candidate 0 probes
+        // high-variance irrelevant feature 5 and candidate 1 probes goal-aligned feature 3.
+        let goal_a = vec![0.2, 0.1, 0.0, 1.0, 0.1, 0.0];
+        let obs = vec![
+            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        ];
+        let cands = vec![
+            vec![0.0, 0.0, 0.0, 0.0, 0.0, 2.0], // highest marginal variance (4.0), zero goal reduction
+            vec![0.0, 0.0, 0.0, 1.0, 0.1, 0.0], // goal-aligned curvature probe
+        ];
+        let step = select_goal_directed_observation(&goal_a, &obs, &cands, 1e-12, 1e-12).unwrap();
+        assert_eq!(step.best_candidate, 1);
+        assert_eq!(step.marginal_var_candidate, 0);
+        assert!(step.best_goal_var_after < 1e-10);
+        assert!((step.marginal_goal_var_after - step.initial_goal_var).abs() < 1e-12);
+
+        // On-orbit transverse identifiability witness preserving 1 negative mode.
+        let h = vec![
+            -1.5, 0.0, 0.0, 0.0, //
+            0.0, 2.2, 0.3, 0.0, //
+            0.0, 0.3, 3.0, -0.2, //
+            0.0, 0.0, -0.2, 2.8, //
+        ];
+        let f_rows = vec![vec![0.0, 0.8, -0.4, 0.2], vec![0.0, 0.1, 0.6, 0.7]];
+        let wit = transverse_curvature_identifiability_witness(&h, 4, &f_rows).unwrap();
+        assert_eq!(wit.negative_modes_before, 1);
+        assert_eq!(wit.negative_modes_after, 1);
+        assert!((wit.linear_logdet_shift - (-1.0)).abs() < 1e-14);
+        assert!(wit.abs_diff < 1e-13);
+        assert!(wit.lemma_delta_l < -0.5);
+    }
+}

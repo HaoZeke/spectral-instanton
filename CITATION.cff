@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "Please cite the software and its accompanying benchmark data."
 type: software
 title: "spectral-instanton"
-version: "v0.7.0"
+version: "v0.11.0"
 license: [MIT, Apache-2.0]
 repository-code: "https://github.com/HaoZeke/spectral-instanton"
 authors:
