@@ -389,28 +389,9 @@ fn two_grid_action_change<P: Pes>(
 /// and can stop just inside the target.
 pub(crate) const DETERMINANT_RESIDUAL_FRACTION: f64 = 1e-2;
 
-/// The returned orbit, taken by Newton to [`DETERMINANT_RESIDUAL_FRACTION`] times `tol`,
-/// or to the residual floor of the surface below `tol`.
-///
-/// The last continuation rung needs the same refinement on its retained
-/// modes, before measuring the index and tangent.
-#[allow(clippy::too_many_arguments)]
-fn converge_for_determinant<P: Pes>(
-    mut instanton: Instanton,
-    beta: f64,
-    masses: &[f64],
-    motion: crate::spectral::ExternalMotion,
-    pes: &mut P,
-    counter: &mut CallCounter,
-    tol: f64,
-) -> Result<Instanton, SiError> {
-    let k = instanton.k_count;
-    let converged = determinant_step(&instanton.coeff, k, beta, masses, motion, pes, counter, tol)?;
-    instanton.coeff = converged.coeff;
-    instanton.newton.extend(converged.iterates);
-    Ok(instanton)
-}
-
+/// Refine on the retained grid before computing the index and tangent.
+/// The action is stationary, but the determinant depends on the orbit at
+/// first order, including the low modes of a two-grid correction.
 #[allow(clippy::too_many_arguments)]
 fn determinant_step<P: Pes>(
     coeff: &[f64],
@@ -698,16 +679,20 @@ fn from_saddle<P: Pes>(
     eprintln!("from saddle at beta {beta:.5e}");
     let amp = bracket_amplitude(x_ts, mode, masses, beta, rayleigh, pes, counter, tol)?;
     let coeff = spectral::initial_coefficients(x_ts, mode, amp, 2);
-    let (coeff, k, newton) =
-        converge_cosines(&coeff, 2, beta, masses, motion, pes, counter, e_ts, tol)?;
-    let (index, tangent) = index_and_tangent(&coeff, k, beta, masses, motion, pes, counter)?;
-    Ok(CosineSolve {
-        coeff,
-        k_count: k,
-        index,
-        tangent,
-        newton,
-    })
+    converge_then_index(
+        &coeff,
+        2,
+        beta,
+        masses,
+        motion,
+        pes,
+        counter,
+        ConvergenceCriteria {
+            e_ts,
+            tol,
+            target: OrbitTarget::Direct,
+        },
+    )
 }
 
 fn continue_in_beta<P: Pes>(
@@ -782,7 +767,11 @@ fn continue_in_beta<P: Pes>(
             ConvergenceCriteria {
                 e_ts,
                 tol,
-                determinant: final_period && target == beta1,
+                target: if final_period && target == beta1 {
+                    OrbitTarget::Continued
+                } else {
+                    OrbitTarget::Predictor
+                },
             },
         ) {
             Ok(CosineSolve {
@@ -829,10 +818,20 @@ fn continue_in_beta<P: Pes>(
 }
 
 #[derive(Clone, Copy)]
+enum OrbitTarget {
+    /// Carry a compact basis to the next period.
+    Predictor,
+    /// Retain the compact basis and refine for the final determinant.
+    Continued,
+    /// A saddle or stored orbit at this period keeps the full accepted grid.
+    Direct,
+}
+
+#[derive(Clone, Copy)]
 struct ConvergenceCriteria {
     e_ts: f64,
     tol: f64,
-    determinant: bool,
+    target: OrbitTarget,
 }
 
 fn converge_then_index<P: Pes>(
@@ -848,7 +847,7 @@ fn converge_then_index<P: Pes>(
     let ConvergenceCriteria {
         e_ts,
         tol,
-        determinant,
+        target: goal,
     } = criteria;
     let (corrected, kc, mut newton) = converge_cosines(
         predicted, k, target, masses, motion, pes, counter, e_ts, tol,
@@ -857,11 +856,16 @@ fn converge_then_index<P: Pes>(
     // determinant responds at first order, including in the retained modes.
     // Refine on the retained grid so the index, tangent and cached Hessians
     // all refer to the orbit that supplies the fluctuations.
-    let (mut kept, kk) = trim_tail(&corrected, kc, masses, target, 0.5 * tol);
+    let (mut kept, kk) = match goal {
+        OrbitTarget::Direct => (corrected, kc),
+        OrbitTarget::Predictor | OrbitTarget::Continued => {
+            trim_tail(&corrected, kc, masses, target, 0.5 * tol)
+        }
+    };
     if kk < kc {
         eprintln!("continuation: carrying {kk} cosines instead of {kc}");
     }
-    if determinant {
+    if !matches!(goal, OrbitTarget::Predictor) {
         let refined = determinant_step(&kept, kk, target, masses, motion, pes, counter, tol)?;
         kept = refined.coeff;
         newton.extend(refined.iterates);
@@ -978,23 +982,15 @@ fn orbit_from_saddle<P: Pes>(
             .map_err(|_| SiError::runtime("the saddle orbit index is negative"))?;
         return Err(SiError::index(1, found));
     }
-    converge_for_determinant(
-        Instanton {
-            coeff,
-            tangent,
-            k_count: k,
-            n_dof: masses.len(),
-            index,
-            from_saddle: true,
-            newton,
-        },
-        beta,
-        masses,
-        motion,
-        pes,
-        counter,
-        tol,
-    )
+    Ok(Instanton {
+        coeff,
+        tangent,
+        k_count: k,
+        n_dof: masses.len(),
+        index,
+        from_saddle: true,
+        newton,
+    })
 }
 
 /// Coefficient of `s⁴` in the saddle jet, `D⁴V(mode⁴) / 4!`.
@@ -1608,23 +1604,15 @@ pub(crate) fn solve_orbit_any_index<P: Pes>(
                     index,
                     tangent,
                     newton,
-                }) => converge_for_determinant(
-                    Instanton {
-                        coeff,
-                        tangent,
-                        k_count: k,
-                        n_dof: d,
-                        index,
-                        from_saddle: true,
-                        newton,
-                    },
-                    beta,
-                    masses,
-                    motion,
-                    pes,
-                    counter,
-                    tol,
-                ),
+                }) => Ok(Instanton {
+                    coeff,
+                    tangent,
+                    k_count: k,
+                    n_dof: d,
+                    index,
+                    from_saddle: true,
+                    newton,
+                }),
                 Err(SiError::Runtime(e)) => {
                     eprintln!("direct solve failed ({e}); continuing in beta from half beta");
                     find_instanton_any_index(
@@ -1647,27 +1635,29 @@ pub(crate) fn solve_orbit_any_index<P: Pes>(
             }
         }
         OrbitSeed::Orbit { coeff, k } => {
-            let (corrected, kc, newton) =
-                converge_cosines(coeff, k, beta, masses, motion, pes, counter, e_ts, tol)?;
-            let (index, tangent) =
-                index_and_tangent(&corrected, kc, beta, masses, motion, pes, counter)?;
-            converge_for_determinant(
-                Instanton {
-                    coeff: corrected,
-                    tangent,
-                    k_count: kc,
-                    n_dof: d,
-                    index,
-                    from_saddle: false,
-                    newton,
-                },
+            let solution = converge_then_index(
+                coeff,
+                k,
                 beta,
                 masses,
                 motion,
                 pes,
                 counter,
-                tol,
-            )
+                ConvergenceCriteria {
+                    e_ts,
+                    tol,
+                    target: OrbitTarget::Direct,
+                },
+            )?;
+            Ok(Instanton {
+                coeff: solution.coeff,
+                tangent: solution.tangent,
+                k_count: solution.k_count,
+                n_dof: d,
+                index: solution.index,
+                from_saddle: false,
+                newton: solution.newton,
+            })
         }
         OrbitSeed::OrbitAt {
             coeff,
@@ -2115,31 +2105,21 @@ pub fn find_instanton_from<P: Pes>(
     if coeff.len() != k * d {
         return Err(SiError::value("seed coefficients: length is not k * n_dof"));
     }
-    let (corrected, kc, newton) =
-        converge_cosines(coeff, k, beta, masses, motion, pes, counter, e_ts, tol)?;
-    let (index, tangent) = index_and_tangent(&corrected, kc, beta, masses, motion, pes, counter)?;
-    if index != 1 {
-        let found = usize::try_from(index)
-            .map_err(|_| SiError::runtime("the continued orbit index is negative"))?;
-        return Err(SiError::index(1, found));
-    }
-    converge_for_determinant(
-        Instanton {
-            coeff: corrected,
-            tangent,
-            k_count: kc,
-            n_dof: d,
-            index,
-            from_saddle: false,
-            newton,
-        },
+    let orbit = solve_orbit_any_index(
+        &OrbitSeed::Orbit { coeff, k },
+        &OrbitFrame { masses, motion },
+        e_ts,
         beta,
-        masses,
-        motion,
         pes,
         counter,
         tol,
-    )
+    )?;
+    if orbit.index != 1 {
+        let found = usize::try_from(orbit.index)
+            .map_err(|_| SiError::runtime("the continued orbit index is negative"))?;
+        return Err(SiError::index(1, found));
+    }
+    Ok(orbit)
 }
 
 /// Smallest power of two not below `4 * dealias_M(k)`.
