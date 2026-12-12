@@ -1,1 +1,0 @@
-A rate calculation that continues from a seed period no longer refines the seed orbit for a determinant. The seed only starts the continuation, so it is carried as a predictor and the determinant refinement is left to the last rung. A solve that starts at the requested period is unchanged.
