@@ -2864,6 +2864,7 @@ mod tests {
         let energy = q[0] + q[1] + q[2] - root;
         let mut gradient = [0.0; 9];
         let mut hessian = [0.0; 81];
+        let mut units = [[0.0; 3]; 3];
         for (p, (atom_a, atom_b)) in pairs.iter().enumerate() {
             let length = if dist[p] > 1.0e-14 { dist[p] } else { 1.0e-14 };
             let mut unit = [0.0; 3];
@@ -2891,6 +2892,32 @@ mod tests {
                 }
                 gradient[ia + row] -= first * unit[row];
                 gradient[ib + row] += first * unit[row];
+            }
+            units[p] = unit;
+        }
+        // The exchange couples distinct pairs. Each mixed radial derivative
+        // is carried into Cartesian coordinates by that pair's unit vector.
+        for p in 0..3 {
+            for q in 0..3 {
+                if p == q {
+                    continue;
+                }
+                let mixed = d2_radius[p][q];
+                let (start_p, end_p) = pairs[p];
+                let (start_q, end_q) = pairs[q];
+                for (atom_p, sign_p) in [(start_p, -1.0), (end_p, 1.0)] {
+                    for (atom_q, sign_q) in [(start_q, -1.0), (end_q, 1.0)] {
+                        let coeff = mixed * sign_p * sign_q;
+                        let ia = 3 * atom_p;
+                        let ib = 3 * atom_q;
+                        for row in 0..3 {
+                            for col in 0..3 {
+                                hessian[(ia + row) * 9 + ib + col] +=
+                                    coeff * units[p][row] * units[q][col];
+                            }
+                        }
+                    }
+                }
             }
         }
         (energy, gradient, hessian)
@@ -3090,7 +3117,7 @@ mod tests {
         let (values, _vectors) = crate::linalg::eigh(&weighted, 9).expect("saddle spectrum");
         let negative = values.iter().filter(|value| **value < -1.0e-12).count();
         let kernel = values.iter().filter(|value| value.abs() <= 1.0e-12).count();
-        assert_eq!(negative, 2, "saddle eigenvalues {values:?}");
+        assert_eq!(negative, 1, "saddle eigenvalues {values:?}");
         assert_eq!(kernel, 5, "saddle eigenvalues {values:?}");
     }
 
@@ -3131,7 +3158,19 @@ mod tests {
             &mut counter,
             action_tolerance(),
         );
-        assert!(refused.is_err());
+        let Err(error) = refused else {
+            panic!("a nonlinear frame on the collinear saddle must refuse");
+        };
+        assert!(
+            matches!(
+                error,
+                SiError::RotationalRankMismatch {
+                    orbit_rot_rank: 3,
+                    ts_rot_rank: 2,
+                }
+            ),
+            "{error}"
+        );
         let (_energy, _gradient, hessian) = leps_jet(&x_ts);
         let root = H_MASS.sqrt();
         let mut weighted = hessian;
@@ -3153,10 +3192,76 @@ mod tests {
             "H+H2 saddle period 300 K negative {} osc {} maslov {}",
             mono.unstable, sturm.total, sturm.maslov
         );
-        assert_eq!(mono.unstable, 4);
-        assert_eq!(sturm.total, 4);
-        assert_eq!(sturm.maslov, 4);
+        assert_eq!(mono.unstable, 5);
+        assert_eq!(sturm.total, 5);
+        assert_eq!(sturm.maslov, 5);
     }
+
+    #[test]
+    fn collinear_h3_cold_rate_keeps_five_rigid_modes_and_a_finite_log_kappa() {
+        let (x_ts, e_ts) = leps_saddle();
+        let masses = vec![H_MASS; 9];
+        let system = crate::ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: true,
+            periodic: false,
+        };
+        let motion = crate::cold::system_motion(&system).expect("frame");
+        let modes = crate::cold::system_rigid_modes(&system).expect("rigid modes");
+        assert_eq!(
+            (modes.translations, modes.rotations, modes.count()),
+            (3, 2, 5)
+        );
+        let (eckart, _log_i, _moments) = spectral::eckart_basis(&x_ts, &masses).expect("eckart");
+        assert_eq!(eckart.len() / x_ts.len(), 5);
+
+        let mut pes = LepsH2;
+        let (_mode, spectrum, _) =
+            unstable_direction(&mut pes, &x_ts, &masses, motion).expect("unstable mode");
+        let lowest = spectrum.iter().copied().fold(f64::INFINITY, f64::min);
+        let omega_b = (-lowest).sqrt();
+        let beta_c = 2.0 * spectral::PI / omega_b;
+        let crossover = 1.0 / (KB_DEFAULT * beta_c);
+        let temperature = 0.75 * crossover;
+        let ratio = temperature / crossover;
+        assert!(
+            (0.7..0.8).contains(&ratio),
+            "T/Tc {ratio} from Tc {crossover}"
+        );
+        let beta = 1.0 / (KB_DEFAULT * temperature);
+        let mut options = crate::ColdOptions::default();
+        options.certify.strict = true;
+        let rate =
+            crate::cold_ln_kappa_with_options(&mut pes, &system, beta, options).expect("cold rate");
+        assert!(rate.log_kappa.is_finite(), "log_kappa {}", rate.log_kappa);
+        crate::cold::tests::assert_certified(&rate, 1);
+        eprintln!(
+            "collinear H3 Tc {crossover:.6} K T {temperature:.6} K log_kappa {:.12} bar {:.3e}",
+            rate.log_kappa, rate.bar
+        );
+
+        let forced = crate::galerkin::rigid_generators(
+            &x_ts,
+            1,
+            beta,
+            &masses,
+            crate::galerkin::dealias_m(1),
+            spectral::ExternalMotion::Molecule { linear: false },
+        );
+        assert!(
+            matches!(
+                forced,
+                Err(SiError::RotationalRankMismatch {
+                    orbit_rot_rank: 3,
+                    ts_rot_rank: 2,
+                })
+            ),
+            "a forced nonlinear frame must refuse, got {forced:?}"
+        );
+    }
+
     /// Call profile of the uniform route on H + CH4 under each cost switch.
     /// Run with `--ignored --nocapture`; it asserts nothing.
     #[test]

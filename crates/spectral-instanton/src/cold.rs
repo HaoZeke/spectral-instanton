@@ -100,7 +100,7 @@ pub(crate) fn system_motion(system: &ColdSystem<'_>) -> Result<spectral::Externa
     Ok(spectral::ExternalMotion::Molecule { linear })
 }
 
-fn system_rigid_modes(system: &ColdSystem<'_>) -> Result<spectral::RigidModes, SiError> {
+pub(crate) fn system_rigid_modes(system: &ColdSystem<'_>) -> Result<spectral::RigidModes, SiError> {
     let motion = system_motion(system)?;
     let atoms = spectral::frame_atoms(motion, system.masses.len())?;
     Ok(spectral::rigid_modes(motion, atoms))
@@ -15478,7 +15478,7 @@ fn non_descending_temperature(betas: &[f64]) -> Option<SiError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::bordered::BorderedPreconditioner;
     use crate::doublewell::{coupled_masses, CoupledWell};
@@ -24907,7 +24907,7 @@ mod tests {
         chirped_periodic_index(&rate.coeff, rate.k_count, beta, map, &masses, &mut pes)
     }
 
-    fn assert_certified(rate: &ColdRate, index: usize) {
+    pub(crate) fn assert_certified(rate: &ColdRate, index: usize) {
         let tol = crate::hill::action_tolerance() / (rate.coeff.len() as f64).sqrt();
         assert!(
             rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR,

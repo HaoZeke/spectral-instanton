@@ -59,4 +59,4 @@ Unchirped cosine orbit, plain `KB_DEFAULT * 300`. Periodic index 1, one conjugat
 
 ## H+H2
 
-The Cartesian LEPS saddle has two negative mass-weighted curvatures and five rigid zeros. `solve_orbit` at 300 K and the certification tolerance refuses. The periodic index of that constant saddle Hessian on the 300 K period is 4, with 4 conjugate points and Maslov 4. The collinear sheet is not an index-1 instanton.
+The Cartesian LEPS saddle has one negative mass-weighted curvature and five rigid zeros. `solve_orbit` at 300 K with a nonlinear frame returns `RotationalRankMismatch`: the geometry is collinear, and the linear rotor keeps two rotations. The periodic index of that constant saddle Hessian on the 300 K period is 5, with 5 conjugate points and Maslov 5. The classified cold rate at three quarters of the crossover is finite, with orbit index 1.
