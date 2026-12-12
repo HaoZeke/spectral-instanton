@@ -5,32 +5,29 @@ This page states what the code computes and the conventions it uses. The derivat
 
 * Units and conventions
 - Hartree atomic units throughout: energies in Hartree, lengths in bohr, masses in electron masses, and =ħ = 1=. Geometry files are in ångström and daltons and are converted on input.
-- =β = 1 / (k_B T)= with =k_B = 3.1668115634556e-6= Hartree per kelvin (CODATA 2018) by default. Every record of the manuscript was computed with =3.1668152e-6=, the kelvin unit of i-PI 3.3.1; =kb_convention = "pre_codata"= selects it here to reproduce their =β=. The =CONSTANTS.tsv= of the paper repository states which value each part uses.
+- =β = 1 / (k_B T)= with =k_B = 3.1668115634556e-6= Hartree per kelvin (CODATA 2018) by default. The molecular reference ladders use =3.1668152e-6=, the kelvin unit of i-PI 3.3.1. Select =kb_convention = "pre_codata"= to reproduce their =β=. Check the convention in each record when comparing rates.
 - Hessians are mass-weighted, =H_ij / sqrt(m_i m_j)=, before any eigenvalue is taken.
 - A gradient is the derivative of the energy, not the force.
 
 * The orbit
 Below the crossover temperature the stationary path of the Euclidean action
 
-\\
 \[
-S[x] = \int_0^{\beta} \left[ \tfrac{1}{2}\,\dot{x}^{\mathsf T} M \dot{x} + V(x) \right] d\tau \
+S[x] = \int_0^{\beta} \left[ \tfrac{1}{2}\,\dot{x}^{\mathsf T} M \dot{x} + V(x) \right] d\tau
 \]
 
 with period =β= is the instanton. It is time-reversal symmetric, so it is written as a cosine series over the full period,
 
-\\
 \[
-x(\tau) = \sum_{k=0}^{K-1} c_k \cos\!\left(\frac{2\pi k \tau}{\beta}\right). \
+x(\tau) = \sum_{k=0}^{K-1} c_k \cos\!\left(\frac{2\pi k \tau}{\beta}\right).
 \]
 
-The series spans the whole period =β=, not half of it, and every integral below is a full-period integral. No factor of two is added for a half orbit.
+Every integral below covers the full period =β=. Reflection reconstructs the second half of a retracing orbit.
 
-The coefficients solve the Galerkin projection of =M ẍ = ∇V(x)=. The nonlinear term is evaluated on a Clenshaw--Curtis grid fine enough that the projection of the retained modes is not aliased. Newton's method solves for the coefficients; the number of cosines doubles until the action stops changing within the orbit's share of the tolerance. Colder temperatures are reached by continuation in =β= from an orbit just below the crossover,
+The coefficients solve the Galerkin projection of =M ẍ = ∇V(x)=. Oversampling the nonlinear term on a Clenshaw--Curtis grid reduces aliasing of its projection. Newton's method solves for the coefficients; the number of cosines doubles until the action stops changing within the orbit's share of the tolerance. Colder temperatures are reached by continuation in =β= from an orbit just below the crossover,
 
-\\
 \[
-\beta_c = \frac{2\pi}{\omega_b}, \
+\beta_c = \frac{2\pi}{\omega_b},
 \]
 
 where =ω_b= is the magnitude of the imaginary frequency at the saddle.
@@ -38,23 +35,14 @@ where =ω_b= is the magnitude of the imaginary frequency at the saddle.
 * The rate formula
 The code reports the tunnelling factor
 
-\\
 \[
-\kappa = \frac{k_{\text{inst}}}{k_{\text{HQTST}}}, \
+\kappa = \frac{k_{\text{inst}}}{k_{\text{HQTST}}},
 \]
 
-the instanton rate over quantum harmonic transition-state theory. In the reference form with =ħ = 1=,
+the ratio of the instanton rate to the quantum harmonic transition-state rate. For a common reactant reference the reactant partition function cancels from this ratio. The code evaluates
 
-\\
 \[
-k_{\text{inst}}\,Q_r = \sqrt{\frac{B}{2\pi}}\;\left|\frac{\det{}'\,\Lambda}{\det \Lambda_r}\right|^{-1/2} e^{-S}, \
-\]
-
-where =Λ= is the second variation of the action on the orbit, the prime removes its zero modes, and the subscript =r= marks the reactant. Dividing by the harmonic transition-state rate gives what is coded:
-
-\\
-\[
-\ln \kappa \;=\; \ln D \;+\; \tfrac{1}{2}\ln(2\pi B) \;+\; \ln R \;+\; \sum_{j \in \text{TS}} \ln\!\left[2\sinh\!\left(\tfrac{1}{2}\beta\omega_j\right)\right] \;-\; \left(S - \beta V^{\ddagger}\right). \
+\ln \kappa \;=\; \ln D \;+\; \tfrac{1}{2}\ln(2\pi B) \;+\; \ln R \;+\; \sum_{j \in \text{TS}} \ln\!\left[2\sinh\!\left(\tfrac{1}{2}\beta\omega_j\right)\right] \;-\; \left(S - \beta V^{\ddagger}\right).
 \]
 
 Each term is a field of the output row:
@@ -62,41 +50,43 @@ Each term is a field of the output row:
 | Term                                  | Output field                 | Definition                                                                                                                                                                                                         |
 |---------------------------------------+------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | $S - \beta V^{\ddagger}$              | =components.action=          | The action referenced to the saddle energy $V^{\ddagger}$: the full-period integral of $V - V^{\ddagger}$ plus the kinetic term. It is negative below the crossover.                                               |
-| $\tfrac12\ln(2\pi B)$                 | =components.phase=           | The factor of the time-translation zero mode, with $B = \int_0^{\beta \dot x}{\mathsf T} M \dot x, d\tau$ over the full period. It combines the zero-mode Jacobian $\sqrt{B/2\pi}$ with the $2\pi$ of $k_B T / h$. |
+| $\tfrac12\ln(2\pi B)$                 | =components.phase=           | The factor of the time-translation zero mode, with $B = \int_0^\beta \dot x^{\mathsf T} M \dot x\,d\tau$ over the full period. It combines the zero-mode Jacobian $\sqrt{B/2\pi}$ with the $2\pi$ of $k_B T / h$. |
 | $\ln D$                               | =components.log_determinant= | The fluctuation factor, described below.                                                                                                                                                                           |
 | $\ln R$                               | =components.rotation=        | For a molecule, half the logarithm of the ratio of the orbit-averaged inertia determinant to the saddle's.                                                                                                         |
 | $\sum_j \ln[2\sinh(\beta\omega_j/2)]$ | =components.stable_modes=    | The sum over the stable vibrations of the saddle, after translations and rotations are projected out of a molecule.                                                                                                |
 
-The reactant does not appear in =ln κ=. Its partition function enters only through the harmonic transition-state rate,
+For bound reactants with common external factors, the vibrational contribution to the harmonic transition-state rate is
 
-\\
 \[
-k_{\text{HQTST}} = \frac{1}{2\pi\beta}\; \frac{\prod_{j \in r} 2\sinh(\beta\omega^{r}_j/2)}{\prod_{j \in \text{TS}} 2\sinh(\beta\omega_j/2)}\; e^{-\beta\,\Delta V}, \
+k_{\text{HQTST}} = \frac{1}{2\pi\beta}\; \frac{\prod_{j \in r} 2\sinh(\beta\omega^{r}_j/2)}{\prod_{j \in \text{TS}} 2\sinh(\beta\omega_j/2)}\; e^{-\beta\,\Delta V},
 \]
 
-with $\Delta V$ the barrier from the reactant minimum to the saddle, and cancels in the rate $k = \kappa,k_{\text{HQTST}}$. The action referenced to the reactant is the output =action= plus $\beta,\Delta V$.
+where $\Delta V$ is the saddle energy minus the reactant minimum. Absolute rate calculations require consistent rotational, translational and symmetry factors. The rate is $k=\kappa\,k_{\text{HQTST}}$. The action referenced to the reactant is the output =action= plus $\beta\,\Delta V$.
 
 * The fluctuation factor
-The fluctuation operator on the orbit is a matrix Hill operator, $-M,d^{2/d\tau}2 + \nabla\nabla V(x(\tau))$, with period =β=. Its determinant is evaluated as a Hill determinant: the ratio to the free-particle operator, whose Matsubara product is known in closed form and whose high-frequency tail is summed analytically. That ratio is normalised against the free ring, not against the reactant:
+In mass-weighted coordinates the periodic second variation is the matrix Hill operator
 
-\\
 \[
-\ln D = -\tfrac{1}{2}\,\ln\frac{\det{}'\Lambda}{\det \Lambda_{\text{free}}} \;-\; (d - n_{\text{removed}})\,\ln\beta, \
+\Lambda=-I\frac{d^2}{d\tau^2}+M^{-1/2}\nabla^2V(x(\tau))M^{-1/2}.
 \]
 
-with =d= the number of coordinates and $n_{\text{removed}}$ the number of modes taken out. The $\ln\beta$ belonging to the zero mode is carried here, not in the phase.
+The corresponding free operator contains the derivative term alone. Normalize both determinants on the same Fourier grid. The prime on the orbit removes $n_z$ symmetry directions. The prime on the free operator removes its $d$ constant modes. In this convention
 
-Two points of convention matter when comparing with other codes:
+\[
+\ln D = -\tfrac12\ln\left|\frac{\det{}'\Lambda}{\det{}'\Lambda_{\rm free}}\right|
+        -(d-n_z)\ln\beta.
+\]
+
+For each time-averaged curvature eigenvalue the analytic Matsubara product supplies only the part outside the retained window. The explicitly factored low frequencies must be subtracted from the full logarithmic product. Off-diagonal couplings require separate tail corrections.
 
 - *The negative mode.* The orbit is a saddle of the action with exactly one negative direction. The code takes $\ln|\det|$ and counts the negative eigenvalues separately. A rate is returned only when that count is one on the routes that count it; the =orbit.morse_index= field carries the count.
-- *Zero modes.* Time translation always gives one. A free molecule has six more from translation and rotation, so seven modes are removed for a molecule.
+- *Zero modes.* Time translation always gives one. A free nonlinear molecule has six more independent rigid motions. A linear configuration requires a rank check.
 
 * A soft doublet beyond the harmonic factor
 The Hill determinant is a Gaussian integral over every fluctuation, and it is accurate when each mode is stiff on the scale of $\hbar$. An orbit whose stabilizer is $C_{3v}$ can carry a soft pair that forms one copy of the representation $E$. An invariant Hessian is a multiple of the identity on that pair and has no block between it and the $A_1$ unstable mode, so no harmonic treatment lifts or mixes the pair. The =soft_doublet= module integrates the pair without the Gaussian assumption. Eliminating every other mode at its stationary point, with the signed inverse of the remaining Hessian because that block contains the unstable mode, leaves an action in the plane of the pair:
 
-\\
 \[
-U(r,\theta) = \tfrac12\lambda r^2 + \gamma r^3\cos 3\theta + \kappa r^4 . \
+U(r,\theta) = \tfrac12\lambda r^2 + \gamma r^3\cos 3\theta + \kappa r^4 .
 \]
 
 =C3vDoubletJet= holds $\lambda$, $\gamma$ and $\kappa$ and returns the plane integral of $e^{-U/\hbar}$ relative to its harmonic value $2\pi\hbar/\lambda$. The integral is finite at $\lambda = 0$ whenever $\kappa > 0$.
@@ -111,7 +101,7 @@ The module also carries the checks that go with a surrogate for those coefficien
 The =si-cbe-doublet= binary (feature =cbe-surface=) finds the pair on the H + CH4 ring, measures $\gamma$ and $\kappa$ by gradient differences, and integrates the eliminated action with its determinant and gauge factors over a disk by Newton continuation on the surface. Its result multiplies the Gaussian factor of that finite ring only; see [[file:limitations.org][limitations]].
 
 * Stopping
-One tolerance, =1e-7= in =ln κ=, serves every system. The orbit receives half of it. The fluctuation determinant is refined until its extrapolation step falls under its share. The =stopping_bar= fields of the output record what each part reached. The [[file:limitations.org][limitations]] page says what those numbers do and do not cover.
+The default target for the adaptive spectral calculation is =1e-7= in =ln κ=. The orbit receives half of it. The determinant has a separate convergence estimate. Neither estimate bounds model error or the semiclassical approximation. The =stopping_bar= fields of the output record what each part reached. The [[file:limitations.org][limitations]] page says what those numbers do and do not cover.
 
 * The bead-space companion
 =generic-pes-rate= computes the same factor from a discretised ring polymer: a finite number of beads at the same =β=, with the ring-polymer determinant on the instanton and on the collapsed reactant. It does not use the cosine series or the Hill determinant, and serves as an independent route.
