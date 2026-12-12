@@ -2,17 +2,16 @@
 
 The Python reference routines are distributed in [the reproducibility package](https://github.com/HaoZeke/spectral_instanton_repro/tree/v1.0.0/scripts/si/src).
 
-The dumps were made with that tree, NumPy 1.26.4, and SciPy 1.14.1.
+The stored parity inputs come from a separate reference run with NumPy 1.26.4 and SciPy 1.14.1. The workflow pins its own environment.
 CBE uses `build/libcbe.so` (built from `cbe-surface/` via `--features cbe-surface`, using the i-PI 3.3.1 analytic gradient).
 
 ```
 cd crates/spectral-instanton
-cargo test --release --test parity -- --nocapture
+cargo test --locked --release --features cbe-surface --test parity -- --nocapture
 ```
 
-v2 keeps that bar. The bordered cosine Newton is still the host path
-behind `find_instanton`. The rgmin action step, the skin list, and the
-ring list are not on this path.
+The parity test exercises the bordered cosine Newton iteration through
+`find_instanton`. Other optimizers and neighbor lists have separate tests.
 
 Orbit, action, and double-well parity use `|rel| <= 1e-10`. CBE kappa
 compares two Hessian conventions: Rust uses the forward-mode derivative of
