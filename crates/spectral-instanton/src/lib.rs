@@ -242,7 +242,7 @@ pub use acc1x::{
 pub use action::{action_solver_step, choose_action_stepper, ActionStepper};
 pub use cartesian::{cartesian_lbfgs_steps, PesObjective};
 pub use cbe::{
-    cbe_hill_grid, cbe_ln_kappa, hill_grid, set_hill_interpolation, set_uniform_two_grid,
+    cbe_hill_grid, cbe_ln_kappa, hill_grid, set_hill_hessian_reuse, set_hill_interpolation, set_uniform_two_grid,
     uniform_ln_kappa, uniform_ln_kappa_with_orbit, uniform_ln_kappa_refined, masses as cbe_masses,
     spectral_kappa, spectral_kappa_from, spectral_kappa_seeded, CbeFactor, CbeHillGrid, CbeLnKappa,
     CbePes, AMU, HESS_STEP, HILL_REMOVE, locate_cbe_library, CBE_LIBRARY_ENV,

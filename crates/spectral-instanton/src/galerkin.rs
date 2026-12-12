@@ -2004,6 +2004,50 @@ fn cosine_pair_block(
     block
 }
 
+/// Cartesian Hessians of the latest bordered orbit Jacobian on this thread.
+struct OrbitHessians {
+    coeff: Vec<f64>,
+    k_count: usize,
+    beta: f64,
+    m: usize,
+    columns: Vec<f64>,
+}
+
+thread_local! {
+    static LATEST_ORBIT_HESSIANS: std::cell::RefCell<Option<OrbitHessians>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Forget the Hessians kept by the latest bordered orbit Jacobian.
+pub(crate) fn clear_orbit_hessians() {
+    LATEST_ORBIT_HESSIANS.with(|slot| slot.borrow_mut().take());
+}
+
+/// The Hessians the latest bordered orbit Jacobian measured, when that
+/// Jacobian was taken on exactly this orbit: `m` and the unsymmetrised
+/// products at the `m + 1` half-period nodes `τ_t = β t / (2m)`, laid out
+/// as `[(t d + row) d + column]`. Any other orbit, basis, or period gives
+/// `None`; the comparison is bitwise.
+pub(crate) fn latest_orbit_hessians(
+    coeff: &[f64],
+    k_count: usize,
+    beta: f64,
+) -> Option<(usize, Vec<f64>)> {
+    LATEST_ORBIT_HESSIANS.with(|slot| {
+        let slot = slot.borrow();
+        let kept = slot.as_ref()?;
+        let same = kept.k_count == k_count
+            && kept.beta.to_bits() == beta.to_bits()
+            && kept.coeff.len() == coeff.len()
+            && kept
+                .coeff
+                .iter()
+                .zip(coeff)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+        same.then(|| (kept.m, kept.columns.clone()))
+    })
+}
+
 /// Galerkin Jacobian from one directional product per cartesian direction,
 /// bordered with the rigid generators and factored once.
 fn bordered_matrix<P: Pes>(
@@ -2037,6 +2081,15 @@ fn bordered_matrix<P: Pes>(
             }
         }
     }
+    LATEST_ORBIT_HESSIANS.with(|slot| {
+        *slot.borrow_mut() = Some(OrbitHessians {
+            coeff: coeff.to_vec(),
+            k_count,
+            beta,
+            m,
+            columns: columns.clone(),
+        });
+    });
     let mut jac = cosine_pair_block(&theta, &weights, &columns, d, k_count);
     let omega = 2.0 * PI / beta;
     for k in 1..k_count {
