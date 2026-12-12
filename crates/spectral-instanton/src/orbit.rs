@@ -660,6 +660,8 @@ struct ContinuationParams<'a, P> {
     e_ts: f64,
     tol: f64,
     require_index: bool,
+    /// Crossover period of a saddle-seeded continuation, for the predictor.
+    crossover: Option<f64>,
 }
 
 fn from_saddle<P: Pes>(
@@ -706,6 +708,7 @@ fn continue_in_beta<P: Pes>(
         e_ts,
         tol,
         require_index,
+        crossover,
     } = params;
     let d = masses.len();
     let mut beta = beta0;
@@ -725,8 +728,24 @@ fn continue_in_beta<P: Pes>(
         let kt = tangent.len() / d;
         let kk = k.min(kt).min(predicted.len() / d);
         let db = target - beta;
-        for i in 0..kk * d {
-            predicted[i] += db * tangent[i];
+        // Past the crossover the bounce amplitude grows as u = sqrt(beta -
+        // beta_c): the odd cosines are odd in u and the even ones even. An
+        // odd cosine is therefore stepped along its tangent in u, by
+        // (dc/du)(u1 - u0) = 2 u0 (u1 - u0) dc/dbeta; a step linear in beta
+        // overshoots it by (u1 + u0) / (2 u0).
+        let db_odd = match crossover {
+            Some(beta_c) if root_predictor() && beta > beta_c => {
+                let u0 = (beta - beta_c).sqrt();
+                let u1 = (target - beta_c).sqrt();
+                2.0 * u0 * (u1 - u0)
+            }
+            _ => db,
+        };
+        for mode in 0..kk {
+            let step = if mode % 2 == 1 { db_odd } else { db };
+            for i in mode * d..(mode + 1) * d {
+                predicted[i] += step * tangent[i];
+            }
         }
         eprintln!(
             "continuation: beta {beta:.5e} -> {target:.5e} with {k} cosines [calls g={} h={}]",
@@ -1280,6 +1299,7 @@ fn find_instanton_any_index<P: Pes>(
                     e_ts,
                     tol: if j == rungs { tol } else { rung_tol },
                     require_index,
+                    crossover: Some(beta_c),
                 },
             )?;
             orbit.newton.extend(continued.newton);
@@ -1710,6 +1730,18 @@ pub fn set_intermediate_rungs(count: usize, sqrt_spacing: bool) {
     RUNG_SQRT.store(sqrt_spacing, std::sync::atomic::Ordering::Relaxed);
 }
 
+static ROOT_PREDICTOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Step the odd cosines of a saddle-seeded continuation along their tangent
+/// in `sqrt(beta - beta_c)` instead of in beta. Off by default.
+pub fn set_root_predictor(enabled: bool) {
+    ROOT_PREDICTOR.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn root_predictor() -> bool {
+    ROOT_PREDICTOR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn intermediate_rung_count() -> usize {
     RUNG_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -2016,6 +2048,7 @@ pub fn find_instanton_continue<P: Pes>(
             e_ts,
             tol,
             require_index,
+            crossover: None,
         },
     )?;
     newton.extend(continued);

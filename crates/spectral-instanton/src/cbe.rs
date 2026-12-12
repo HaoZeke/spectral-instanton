@@ -1195,6 +1195,19 @@ pub fn set_hill_interpolation(enabled: bool) {
     HILL_INTERPOLATION.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Take the fluctuation Hessians the final orbit index already measured
+/// instead of measuring those nodes again. On by default.
+static HILL_HESSIAN_REUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Let [`uniform_ln_kappa_refined`] reuse, in its Hill stage, the Cartesian
+/// Hessians the bordered Jacobian of the final orbit index measured on the
+/// same orbit. Those nodes lie on the Hill grid whenever twice the Galerkin
+/// node count divides it; the rest are measured as before. Turning this off
+/// measures every Hill node, as releases through 0.12.0 did.
+pub fn set_hill_hessian_reuse(enabled: bool) {
+    HILL_HESSIAN_REUSE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Sets the orbit's curvature bound for one solve and clears it on drop.
 struct TwoGridScope;
 
@@ -1268,6 +1281,8 @@ pub fn uniform_ln_kappa_refined<P: Pes>(
         spectral::rigid_modes(motion, atoms).with_phase()
     };
     let mut counter = CallCounter::default();
+    // Only Hessians measured inside this solve may reach its Hill stage.
+    crate::galerkin::clear_orbit_hessians();
     pes.set_phase(Phase::Saddle);
     let (mode, spectrum, saddle_products) = unstable_direction(pes, x_ts, masses, motion)?;
     let mut rayleigh_calls = CallCounter::default();
@@ -1366,11 +1381,59 @@ pub fn uniform_ln_kappa_refined<P: Pes>(
     let mut measured_nodes = 0usize;
     let mut interpolation_error = 0.0f64;
     let mut chosen: Option<hill::HillRatio> = None;
+    // The bordered Jacobian of the final orbit index measured Hessians at
+    // τ_t = β t / (2m) on this orbit. Node j of an n-point Hill grid sits at
+    // β j / n, so it is one of those when 2m j is a multiple of n.
+    let kept = if HILL_HESSIAN_REUSE.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::galerkin::latest_orbit_hessians(&inst.coeff, inst.k_count, beta)
+    } else {
+        None
+    };
+    let node_hessians = |pes: &mut P,
+                         n: usize,
+                         nodes: &[usize]|
+     -> Result<(Vec<f64>, usize), SiError> {
+        let block = d * d;
+        let mut out = vec![0.0; nodes.len() * block];
+        let mut missing_at = Vec::new();
+        let mut missing = Vec::new();
+        for (place, &j) in nodes.iter().enumerate() {
+            let source = kept.as_ref().and_then(|(m, columns)| {
+                let scaled = j * 2 * m;
+                (scaled % n == 0 && scaled / n <= *m).then(|| (scaled / n, columns))
+            });
+            match source {
+                Some((t, columns)) => {
+                    for row in 0..d {
+                        for column in 0..d {
+                            out[place * block + row * d + column] = 0.5
+                                * (columns[(t * d + row) * d + column]
+                                    + columns[(t * d + column) * d + row]);
+                        }
+                    }
+                }
+                None => {
+                    missing_at.push(place);
+                    missing.push(j);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let fresh =
+                spectral::hessians_at_nodes(&inst.coeff, inst.k_count, beta, d, pes, n, &missing)?;
+            for (slot, place) in missing_at.iter().enumerate() {
+                out[place * block..(place + 1) * block]
+                    .copy_from_slice(&fresh[slot * block..(slot + 1) * block]);
+            }
+        }
+        Ok((out, missing.len()))
+    };
     if HILL_INTERPOLATION.load(std::sync::atomic::Ordering::Relaxed) && nq >= 32 {
         let accept = 0.25 * hill::ln_kappa_target();
         let mut n = nq / 4;
-        let mut fine = spectral::unique_hessians(&inst.coeff, inst.k_count, beta, d, pes, n)?;
-        measured_nodes = n / 2 + 1;
+        let distinct: Vec<usize> = (0..=n / 2).collect();
+        let (mut fine, fresh) = node_hessians(&mut *pes, n, &distinct)?;
+        measured_nodes = fresh;
         let interpolated = |samples: &[f64], m: usize| {
             spectral::mass_weighted_full(
                 &spectral::interpolate_even_samples(samples, m, nq, d * d),
@@ -1398,9 +1461,8 @@ pub fn uniform_ln_kappa_refined<P: Pes>(
             // Measure only the midpoints of the finer grid and interleave
             // them with the Hessians already taken.
             let odd: Vec<usize> = (1..n).step_by(2).collect();
-            let mids =
-                spectral::hessians_at_nodes(&inst.coeff, inst.k_count, beta, d, pes, 2 * n, &odd)?;
-            measured_nodes += odd.len();
+            let (mids, fresh) = node_hessians(&mut *pes, 2 * n, &odd)?;
+            measured_nodes += fresh;
             let block = d * d;
             let mut merged = Vec::with_capacity((n + 1) * block);
             for j in 0..=n {
@@ -1421,17 +1483,10 @@ pub fn uniform_ln_kappa_refined<P: Pes>(
     let ratio = match chosen {
         Some(ratio) => ratio,
         None => {
-            let (w, _) = spectral::fluctuation_samples(
-                &inst.coeff,
-                inst.k_count,
-                beta,
-                masses,
-                pes,
-                &mut counter,
-                nq,
-            )?;
-            measured_nodes = nq / 2 + 1;
-            bordered(&w)?
+            let distinct: Vec<usize> = (0..=nq / 2).collect();
+            let (h_u, fresh) = node_hessians(&mut *pes, nq, &distinct)?;
+            measured_nodes = fresh;
+            bordered(&spectral::mass_weighted_full(&h_u, nq, masses))?
         }
     };
     if std::env::var("SI_PROFILE_HILL").is_ok() {
@@ -2156,6 +2211,85 @@ mod tests {
             derivatives,
             [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 5.0, 7.0, 0.0, 0.0, 2.0, 30.0]
         );
+    }
+
+    /// Restores the beta-linear continuation predictor on drop.
+    struct RootPredictorScope;
+
+    impl Drop for RootPredictorScope {
+        fn drop(&mut self) {
+            crate::orbit::set_root_predictor(false);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_root_predictor_shortens_the_150_kelvin_continuation() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let _restore = RootPredictorScope;
+        let (mut pes, saddle, energy) = physical_cbe();
+        let temperature = spectral::pre_codata_kelvin(150.0);
+        let linear = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("linear");
+        crate::orbit::set_root_predictor(true);
+        let rooted = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("rooted");
+        let cost = |row: &CbeLnKappa| row.forces + 2 * row.hvps;
+        eprintln!(
+            "150 K gradient equivalents: beta-linear {} root {}; ln kappa {:.12} {:.12}",
+            cost(&linear),
+            cost(&rooted),
+            linear.log_kappa,
+            rooted.log_kappa
+        );
+        // The first rung leaves the seed where the amplitude still grows as
+        // the root of beta - beta_c; the beta-linear step overshoots it.
+        assert!(4 * cost(&rooted) < 3 * cost(&linear));
+        assert_eq!(rooted.k_count, linear.k_count);
+        let shift = (rooted.log_kappa - linear.log_kappa).abs();
+        assert!(
+            shift <= rooted.bar + linear.bar,
+            "ln kappa moved by {shift:e}"
+        );
+    }
+
+    /// Restores the Hill Hessian reuse on drop.
+    struct HillReuseScope;
+
+    impl Drop for HillReuseScope {
+        fn drop(&mut self) {
+            set_hill_hessian_reuse(true);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_hill_stage_reuses_the_final_index_hessians_at_150_kelvin() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let _restore = HillReuseScope;
+        let (mut pes, saddle, energy) = physical_cbe();
+        let temperature = spectral::pre_codata_kelvin(150.0);
+        set_hill_hessian_reuse(false);
+        let measured = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("measured");
+        set_hill_hessian_reuse(true);
+        let reused = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("reused");
+        // The final index takes its Jacobian at 2k + 1 half-period nodes,
+        // every other distinct node of the Hill grid.
+        let d = saddle.len() as u64;
+        let kept_nodes = 2 * reused.k_count as u64 + 1;
+        assert_eq!(reused.nodes, 8 * reused.k_count);
+        assert_eq!(measured.products, (reused.nodes as u64 / 2 + 1) * d);
+        assert_eq!(measured.products - reused.products, kept_nodes * d);
+        assert_eq!(measured.hvps - reused.hvps, kept_nodes * d);
+        assert_eq!(measured.forces, reused.forces);
+        // The two node sets are synthesised by different transforms, so the
+        // shared geometries agree to rounding, not bitwise.
+        let shift = (measured.log_kappa - reused.log_kappa).abs();
+        assert!(shift < 1e-10, "ln kappa moved by {shift:e}");
     }
 
     #[test]
@@ -2985,6 +3119,12 @@ mod tests {
         let (mut pes, saddle, energy) = physical_cbe();
         if std::env::var("SI_PROFILE_SECANT_JACOBIAN").is_ok() {
             crate::galerkin::set_orbit_secant_jacobian(true);
+        }
+        if let Ok(target) = std::env::var("SI_PROFILE_TARGET") {
+            hill::set_ln_kappa_target(Some(target.parse().expect("target"))).expect("target");
+        }
+        if std::env::var("SI_PROFILE_ROOT_PREDICTOR").is_ok() {
+            crate::orbit::set_root_predictor(true);
         }
         if std::env::var("SI_PROFILE_SECANT").is_ok() {
             crate::orbit::set_amplitude_root(crate::orbit::AmplitudeRoot::Secant);

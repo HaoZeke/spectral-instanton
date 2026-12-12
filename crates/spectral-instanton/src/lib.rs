@@ -242,7 +242,7 @@ pub use acc1x::{
 pub use action::{action_solver_step, choose_action_stepper, ActionStepper};
 pub use cartesian::{cartesian_lbfgs_steps, PesObjective};
 pub use cbe::{
-    cbe_hill_grid, cbe_ln_kappa, hill_grid, set_hill_interpolation, set_uniform_two_grid,
+    cbe_hill_grid, cbe_ln_kappa, hill_grid, set_hill_hessian_reuse, set_hill_interpolation, set_uniform_two_grid,
     uniform_ln_kappa, uniform_ln_kappa_with_orbit, uniform_ln_kappa_refined, masses as cbe_masses,
     spectral_kappa, spectral_kappa_from, spectral_kappa_seeded, CbeFactor, CbeHillGrid, CbeLnKappa,
     CbePes, AMU, HESS_STEP, HILL_REMOVE, locate_cbe_library, CBE_LIBRARY_ENV,
@@ -329,7 +329,7 @@ pub use odd_wkb::{
 pub use orbit::{
     amplitude_root, bracket_amplitude, find_instanton, find_instanton_continue,
     find_instanton_from, fluctuation_nq, intermediate_rung_factor, set_amplitude_bracket,
-    set_amplitude_root, set_intermediate_rung_factor, set_intermediate_rungs,
+    set_amplitude_root, set_intermediate_rung_factor, set_intermediate_rungs, set_root_predictor,
     set_surrogate_stall_ratio, solve_orbit, surrogate_orbit, surrogate_stall_ratio, AmplitudeRoot,
     Instanton, OrbitFrame, OrbitSeed, COSINE_LIMIT, INTERMEDIATE_RUNG_FACTOR,
 };
