@@ -177,6 +177,11 @@ pub fn active_thread_policy(n_ranks: usize, n_threads: usize) -> String {
 /// Holds the OpenBLAS thread count at a chosen value and restores the earlier
 /// one on drop. A process whose BLAS is not OpenBLAS has neither symbol and
 /// the guard does nothing.
+///
+/// The count belongs to the process, not to the calling thread. OpenBLAS
+/// reads it while a threaded routine is running, so a scope must not be
+/// entered or left while another thread is inside BLAS or LAPACK: that
+/// thread's result is then wrong, not merely slower.
 pub struct BlasThreadScope {
     restore: Option<(unsafe extern "C" fn(c_int), c_int)>,
 }
@@ -2110,8 +2115,17 @@ mod tests {
         }
     }
 
+    /// A [`BlasThreadScope`] changes the thread count of the whole process,
+    /// and a factorization running on another thread while it changes returns
+    /// a wrong result. The tests that reach one hold the lock of the tests
+    /// that read a determinant to a pinned value.
+    fn blas_thread_count_guard() -> std::sync::MutexGuard<'static, ()> {
+        crate::cbe::cbe_test_guard()
+    }
+
     #[test]
     fn the_factored_determinant_matches_the_spectral_one() {
+        let _blas = blas_thread_count_guard();
         let half_period = 12.0_f64;
         let omega_ref = 2.0_f64;
         let sched = ChirpSchedule::goswami(half_period, omega_ref, 0.25, 0.05).unwrap();
@@ -2193,6 +2207,7 @@ mod tests {
 
     #[test]
     fn multi_rank_mpi_and_multithreaded_chirped_hill_matches_serial_bit_exact() {
+        let _blas = blas_thread_count_guard();
         let half_period = 12.0_f64;
         let omega_ref = 2.0_f64;
         let sched = ChirpSchedule::goswami(half_period, omega_ref, 0.25, 0.05).unwrap();
@@ -2277,6 +2292,7 @@ mod tests {
 
     #[test]
     fn weak_scaling_temperature_ladder_gathers_all_rungs_across_ranks() {
+        let _blas = blas_thread_count_guard();
         let half_periods = [8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0];
         let omega_ref = 2.0_f64;
         let n_modes = 16;
@@ -2352,6 +2368,7 @@ mod tests {
 
     #[test]
     fn multi_rank_mpi_error_propagates_to_all_ranks_without_deadlock() {
+        let _blas = blas_thread_count_guard();
         #[derive(Clone)]
         struct RankFailingPes {
             fail_this_rank: bool,
