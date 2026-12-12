@@ -410,6 +410,16 @@ impl Pes for CbePes {
         Ok(self.evaluate(xs, n_geom, n_dof, deriv))
     }
 
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &crate::pes::BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        let _ = orbit;
+        Err(SiError::uncertified(
+            crate::error::Uncertified::MissingBound(crate::error::MissingBound::CbeBernsteinHvp),
+        ))
+    }
+
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         assert_eq!(n_dof, 18, "CBE is 18 Cartesian coordinates");
         if deriv < 1 {

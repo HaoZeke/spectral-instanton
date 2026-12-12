@@ -198,6 +198,16 @@ where
         self.hvp(x, v)
     }
 
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &crate::pes::BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        let _ = orbit;
+        Err(SiError::uncertified(
+            crate::error::Uncertified::MissingBound(crate::error::MissingBound::RgpotBernsteinHvp),
+        ))
+    }
+
     fn has_directional_second_derivative(&self) -> bool {
         false
     }

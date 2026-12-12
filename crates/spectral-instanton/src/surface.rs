@@ -75,6 +75,20 @@ impl Pes for RgpotForcePes {
         self.gate.periodic()
     }
 
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &crate::pes::BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        self.gate.certified_bernstein_hessian_bound(orbit)
+    }
+
+    fn certified_real_hessian_bound(
+        &mut self,
+        orbit: &crate::pes::BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        self.gate.certified_real_hessian_bound(orbit)
+    }
+
     fn rigid_symmetry(
         &self,
         x: &[f64],

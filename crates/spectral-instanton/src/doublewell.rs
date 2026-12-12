@@ -5,7 +5,7 @@
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
 
-use crate::error::SiError;
+use crate::error::{CertifiedQuantity, SiError, Uncertified};
 use crate::hill::{self, HillRatio, LN_KAPPA_TARGET};
 use crate::pes::{Pes, PesDeriv};
 use crate::resurgence::StieltjesWitness;
@@ -321,6 +321,17 @@ impl CoupledWell {
     }
 }
 
+fn majorant_next_up(value: f64) -> f64 {
+    if value.is_nan() || value == f64::INFINITY {
+        value
+    } else if value == -0.0 {
+        f64::from_bits(1)
+    } else {
+        let bits = value.to_bits();
+        f64::from_bits(if value >= 0.0 { bits + 1 } else { bits - 1 })
+    }
+}
+
 impl Pes for CoupledWell {
     fn set_phase(&mut self, phase: crate::Phase) {
         self.phase = phase;
@@ -461,6 +472,158 @@ impl Pes for CoupledWell {
             ops,
             scale,
         })
+    }
+
+    fn coupled_well_mpfr_v0(&self) -> Result<f64, SiError> {
+        Ok(self.v0)
+    }
+
+    fn certified_real_hessian_bound(
+        &mut self,
+        orbit: &crate::pes::BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        if orbit.dim != 2
+            || orbit.coeff.len() != orbit.k_count * orbit.dim
+            || orbit.sigma.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+            || !orbit.theta_star.is_finite()
+        {
+            return Err(SiError::uncertified(Uncertified::Invalid(
+                CertifiedQuantity::CoupledRealOrbit,
+            )));
+        }
+        let next_up = majorant_next_up;
+        let next_down = |value: f64| -next_up(-value);
+        let add_up = |a: f64, b: f64| next_up(a + b);
+        let mul_up = |a: f64, b: f64| next_up(a * b);
+        let mul_down = |a: f64, b: f64| next_down(a * b);
+        let div_up = |a: f64, b: f64| next_up(a / b);
+        let mut coordinate = [0.0_f64; 2];
+        for k in 0..orbit.k_count {
+            for (axis, bound) in coordinate.iter_mut().enumerate() {
+                *bound = add_up(*bound, orbit.coeff[k * 2 + axis].abs());
+            }
+        }
+        let x = coordinate[0];
+        let y = coordinate[1];
+        let sqrt_v0 = next_down(self.v0.sqrt());
+        if sqrt_v0.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return Err(SiError::uncertified(Uncertified::Invalid(
+                CertifiedQuantity::CoupledEnergyScale,
+            )));
+        }
+        let x_squared = mul_up(x, x);
+        let v0_denominator = mul_down(125.0, self.v0);
+        let root_denominator = mul_down(125.0, sqrt_v0);
+        let diagonal = add_up(
+            add_up(
+                div_up(4.0, 25.0),
+                div_up(mul_up(12.0, x_squared), v0_denominator),
+            ),
+            div_up(mul_up(16.0, y), root_denominator),
+        );
+        let off_diagonal = div_up(mul_up(16.0, x), root_denominator);
+        let bound = add_up(diagonal, off_diagonal).max(add_up(div_up(8.0, 25.0), off_diagonal));
+        if bound.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) || !bound.is_finite() {
+            return Err(SiError::uncertified(Uncertified::Invalid(
+                CertifiedQuantity::CoupledRealHessianBound,
+            )));
+        }
+        Ok(bound)
+    }
+
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &crate::pes::BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        if orbit.dim != 2
+            || orbit.coeff.len() != orbit.k_count * orbit.dim
+            || orbit.rho.partial_cmp(&1.0) != Some(std::cmp::Ordering::Greater)
+            || orbit.sigma.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+            || !orbit.theta_star.is_finite()
+        {
+            return Err(SiError::uncertified(Uncertified::Invalid(
+                CertifiedQuantity::CoupledBernsteinOrbit,
+            )));
+        }
+        let next_up = majorant_next_up;
+        let next_down = |value: f64| -next_up(-value);
+        let add_up = |a: f64, b: f64| next_up(a + b);
+        let sub_up = |a: f64, b: f64| next_up(a - b);
+        let mul_up = |a: f64, b: f64| next_up(a * b);
+        let mul_down = |a: f64, b: f64| next_down(a * b);
+        let div_up = |a: f64, b: f64| next_up(a / b);
+        let div_down = |a: f64, b: f64| next_down(a / b);
+        let sqrt_up = |value: f64| next_up(value.sqrt());
+        // On E_rho, |Im theta| <= pi (rho - rho^-1) / 4. Continue the real
+        // asinh argument along the vertical segment. Its distance from either
+        // branch point is at least 1 - q, where q = (exp(|Im theta|) - 1) / sigma.
+        let inverse_rho_low = div_down(1.0, orbit.rho);
+        let b = mul_up(0.5, sub_up(orbit.rho, inverse_rho_low));
+        let ellipse_height = mul_up(mul_up(0.5, next_up(std::f64::consts::PI)), b);
+        let exponential = crate::hvp_cheb::exp_upper(ellipse_height)?;
+        let q = div_up(sub_up(exponential, 1.0), orbit.sigma);
+        if q.partial_cmp(&1.0) != Some(std::cmp::Ordering::Less) {
+            return Err(SiError::uncertified(Uncertified::Invalid(
+                CertifiedQuantity::ChirpBranchPoint,
+            )));
+        }
+        // For a, b >= 0 with a + b = 1, concavity of asinh gives
+        // asinh(2a/sigma) + asinh(2b/sigma) >= asinh(2/sigma).
+        // Also asinh(x) >= x/sqrt(1+x^2), so this algebraic lower bound
+        // avoids a platform transcendental.
+        let span_denominator = sqrt_up(add_up(mul_up(orbit.sigma, orbit.sigma), 4.0));
+        let span = div_down(2.0, span_denominator);
+        if span.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return Err(SiError::uncertified(Uncertified::Invalid(
+                CertifiedQuantity::ChirpSpan,
+            )));
+        }
+        let denominator = mul_down(next_down(1.0 - q), span);
+        let displacement = div_up(mul_up(2.0, q), denominator);
+        let major_axis = add_up(1.0, displacement);
+        let root = sqrt_up(sub_up(mul_up(major_axis, major_axis), 1.0));
+        let chebyshev_rho = add_up(major_axis, root);
+        let mut coordinate = [0.0_f64; 2];
+        let mut power = 1.0_f64;
+        for k in 0..orbit.k_count {
+            for (axis, bound) in coordinate.iter_mut().enumerate() {
+                *bound = add_up(*bound, mul_up(orbit.coeff[k * 2 + axis].abs(), power));
+            }
+            power = mul_up(power, chebyshev_rho);
+            if !power.is_finite() {
+                return Err(SiError::uncertified(Uncertified::Overflow(
+                    CertifiedQuantity::CoupledOrbitMajorant,
+                )));
+            }
+        }
+        let x = coordinate[0];
+        let y_coord = coordinate[1];
+        let sqrt_v0 = next_down(self.v0.sqrt());
+        if sqrt_v0.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return Err(SiError::uncertified(Uncertified::Invalid(
+                CertifiedQuantity::CoupledEnergyScale,
+            )));
+        }
+        let x_squared = mul_up(x, x);
+        let v0_denominator = mul_down(125.0, self.v0);
+        let root_denominator = mul_down(125.0, sqrt_v0);
+        let a = add_up(
+            add_up(
+                div_up(4.0, 25.0),
+                div_up(mul_up(12.0, x_squared), v0_denominator),
+            ),
+            div_up(mul_up(16.0, y_coord), root_denominator),
+        );
+        let off = div_up(mul_up(16.0, x), root_denominator);
+        let first = add_up(a, off);
+        let second = add_up(div_up(8.0, 25.0), off);
+        let bound = first.max(second);
+        if bound.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) || !bound.is_finite() {
+            return Err(SiError::uncertified(Uncertified::Invalid(
+                CertifiedQuantity::CoupledHessianMajorant,
+            )));
+        }
+        Ok(bound)
     }
 
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
