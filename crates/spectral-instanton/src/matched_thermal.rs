@@ -210,6 +210,12 @@ pub struct MatchedThermal {
 
 /// Matched thermal transform `K_U(τ)` for `0 < τ < 2c`, with the primitive
 /// integrated on `panels` Gauss–Legendre panels of order 20.
+///
+/// The poles cancel only when the primitive's endpoint data equal the block
+/// residues; this function takes the primitive as given and does not check
+/// that. [`endpoint_mismatch`] reports the four residue gaps and is the
+/// caller's accuracy certificate. A transform that is not positive is
+/// refused.
 pub fn matched_thermal(
     blocks: &[ResonantBlock],
     lambda: f64,
@@ -285,6 +291,11 @@ pub fn matched_thermal(
     let leading = primitive_lead + tau * b0;
     if !(total.is_finite() && leading.is_finite()) {
         return Err(SiError::value("matched thermal transform is not finite"));
+    }
+    if !(total > 0.0 && leading > 0.0) {
+        return Err(SiError::value(format!(
+            "matched thermal transform is not positive at τ = {tau:.6e}: total {total:.6e}, leading {leading:.6e}"
+        )));
     }
     Ok(MatchedThermal {
         primitive: primitive_total,

@@ -782,106 +782,23 @@ pub struct ChirpedHillResult {
     pub signed_det_ratio_fredholm_det3: f64,
 }
 
-/// Evaluate the infinite WKB symbol sum
-/// `Σ_{k = k_start}^∞ [ln(1 + a / (π² k² + b)) − a / (π² k² + b)]`
-/// in `O(1)` operations via a 16-mode peel followed by the analytical `O(K^{−9})`
-/// Euler–Maclaurin asymptotic expansion.
-#[must_use]
-pub fn euler_maclaurin_wkb_tail(k_start: usize, a: f64, b: f64) -> f64 {
-    if !(a.is_finite() && b.is_finite()) || a.abs() < 1e-30 {
-        return 0.0;
-    }
-    let pi2 = std::f64::consts::PI * std::f64::consts::PI;
-    let peel = 32usize;
-    let mut sum = 0.0;
-    for k in k_start..k_start + peel {
-        let denom = pi2 * (k as f64) * (k as f64) + b;
-        if denom.abs() > 1e-30 {
-            let s = a / denom;
-            if s > -0.99 {
-                sum += s.ln_1p() - s;
-            }
+/// The symbol at one node in the reference eigenbasis: `B = J² ω²_α` and
+/// `A = J² ΔW_αβ`, row-major.
+pub(crate) fn node_symbol(
+    jacobian: f64,
+    reference_values: &Array1<f64>,
+    projected: &Array2<f64>,
+) -> (Vec<f64>, Vec<f64>) {
+    let jac_sq = jacobian * jacobian;
+    let dof = reference_values.len();
+    let reference: Vec<f64> = reference_values.iter().map(|w| jac_sq * w).collect();
+    let mut perturbation = vec![0.0; dof * dof];
+    for a in 0..dof {
+        for b in 0..dof {
+            perturbation[a * dof + b] = jac_sq * projected[(a, b)];
         }
     }
-    let kf = (k_start + peel) as f64;
-    let pi4 = pi2 * pi2;
-    let pi6 = pi4 * pi2;
-    let pi8 = pi4 * pi4;
-    let k3 = kf.powi(3);
-    let k5 = kf.powi(5);
-    let k7 = kf.powi(7);
-    let integral = -(a * a) / (6.0 * pi4 * k3) + (a * a * (a + 3.0 * b)) / (15.0 * pi6 * k5)
-        - (a * a * (a * a + 4.0 * a * b + 6.0 * b * b)) / (28.0 * pi8 * k7);
-
-    let f_val = |x: f64| -> f64 {
-        let d = pi2 * x * x + b;
-        let s = a / d;
-        if s > -0.99 {
-            s.ln_1p() - s
-        } else {
-            0.0
-        }
-    };
-    let f_d1 = |x: f64| -> f64 {
-        let d = pi2 * x * x + b;
-        (2.0 * pi2 * a * a * x) / (d * d * (d + a))
-    };
-    let eps = 1e-2;
-    let f_d3 = (f_d1(kf + eps) - 2.0 * f_d1(kf) + f_d1(kf - eps)) / (eps * eps);
-
-    sum + integral + 0.5 * f_val(kf) - (1.0 / 12.0) * f_d1(kf) + (1.0 / 720.0) * f_d3
-}
-
-/// Evaluate the third-and-higher-order infinite WKB symbol sum
-/// `Σ_{k = k_start}^∞ [ln(1 + σ_k) − σ_k + ½ σ_k²]`, `σ_k = a / (π² k² + b)`,
-/// in `O(1)` operations via a 32-mode peel followed by the analytical `O(K^{−9})`
-/// Euler–Maclaurin expansion.
-#[must_use]
-pub fn euler_maclaurin_wkb_tail_order3(k_start: usize, a: f64, b: f64) -> f64 {
-    if !(a.is_finite() && b.is_finite()) || a.abs() < 1e-30 {
-        return 0.0;
-    }
-    let pi2 = std::f64::consts::PI * std::f64::consts::PI;
-    let peel = 32usize;
-    let mut sum = 0.0;
-    for k in k_start..k_start + peel {
-        let denom = pi2 * (k as f64) * (k as f64) + b;
-        if denom.abs() > 1e-30 {
-            let s = a / denom;
-            if s > -0.99 {
-                sum += s.ln_1p() - s + 0.5 * s * s;
-            }
-        }
-    }
-    let kf = (k_start + peel) as f64;
-    let pi4 = pi2 * pi2;
-    let pi6 = pi4 * pi2;
-    let pi8 = pi4 * pi4;
-    let pi10 = pi8 * pi2;
-    let k5 = kf.powi(5);
-    let k7 = kf.powi(7);
-    let k9 = kf.powi(9);
-    let integral = (a.powi(3)) / (15.0 * pi6 * k5)
-        - (a.powi(3) * (a + 4.0 * b)) / (28.0 * pi8 * k7)
-        + (a.powi(3) * (a * a + 5.0 * a * b + 10.0 * b * b)) / (60.0 * pi10 * k9);
-
-    let f_val = |x: f64| -> f64 {
-        let d = pi2 * x * x + b;
-        let s = a / d;
-        if s > -0.99 {
-            s.ln_1p() - s + 0.5 * s * s
-        } else {
-            0.0
-        }
-    };
-    let f_d1 = |x: f64| -> f64 {
-        let d = pi2 * x * x + b;
-        -(2.0 * pi2 * a.powi(3) * x) / (d.powi(3) * (d + a))
-    };
-    let eps = 1e-2;
-    let f_d3 = (f_d1(kf + eps) - 2.0 * f_d1(kf) + f_d1(kf - eps)) / (eps * eps);
-
-    sum + integral + 0.5 * f_val(kf) - (1.0 / 12.0) * f_d1(kf) + (1.0 / 720.0) * f_d3
+    (reference, perturbation)
 }
 
 /// Verify that a potential perturbation `ΔW` sampled on `2N + 1` Lobatto nodes
@@ -1410,9 +1327,11 @@ pub fn chirped_cosine_hill(
         }
     }
 
-    // Closed-form O(1) Euler–Maclaurin WKB symbol tails for modes k ≥ N:
-    //   Δ_tail^{(≥2)}(N) = Σ_{k ≥ N} ∫_0^1 Tr[ln(I_D + σ_k(u)) − σ_k(u)] du,
-    //   Δ_tail^{(≥3)}(N) = Σ_{k ≥ N} ∫_0^1 Tr[ln(I_D + σ_k(u)) − σ_k(u) + ½ σ_k(u)²] du.
+    // Exact symbol tails for modes k ≥ N with the full projected
+    // perturbation, A = J² ΔW and B = J² diag(ω²) in the reference basis:
+    //   Δ_tail^{(≥2)}(N) = Σ_{k ≥ N} ∫_0^1 [ln det(I + σ_k(u)) − tr σ_k(u)] du,
+    //   Δ_tail^{(≥3)}(N) = Σ_{k ≥ N} ∫_0^1 [… + ½ tr σ_k(u)²] du,
+    // σ_k = (π²k² + B)^{−1} A (see `crate::symbol_tail`).
     let mut wkb_tail_order2 = 0.0;
     let mut wkb_tail_order3 = 0.0;
     if config.wkb_tail_modes > 0 {
@@ -1421,15 +1340,11 @@ pub fn chirped_cosine_hill(
             HillSector::OddDirichlet => n_modes + 1,
         };
         for m in 0..m_nodes {
-            let jac_sq = jac_nodes[m] * jac_nodes[m];
-            for alpha in 0..dof {
-                let dw_aa = dw_proj[m][(alpha, alpha)];
-                let num = jac_sq * dw_aa;
-                let shift = jac_sq * ref_evals[alpha];
-                wkb_tail_order2 += weights[m] * euler_maclaurin_wkb_tail(k_start, num, shift);
-                wkb_tail_order3 +=
-                    weights[m] * euler_maclaurin_wkb_tail_order3(k_start, num, shift);
-            }
+            let (reference, perturbation) = node_symbol(jac_nodes[m], &ref_evals, &dw_proj[m]);
+            let tail = crate::symbol_tail::symbol_tail(k_start, &reference, &perturbation)
+                .map_err(|e| SaddleError::Invalid(format!("symbol tail at node {m}: {e}")))?;
+            wkb_tail_order2 += weights[m] * tail.order2;
+            wkb_tail_order3 += weights[m] * tail.order3;
         }
     }
 
@@ -2551,12 +2466,13 @@ mod tests {
                     .unwrap();
             let w_ref = Array2::from_elem((1, 1), 1.0);
             let cfg_even = ChirpedHillConfig::new(sched, HillSector::EvenNeumann, n_modes);
-            let hill_even = chirped_cosine_hill(&cfg_even, &hessians, w_ref.view()).unwrap();
+            let hill_even = chirped_cosine_hill(&cfg_even, &hessians, w_ref.view());
             (act, hill_even, hessians)
         };
 
         let (act_uni, hill_uni, _) = eval_bounce(sched_uniform);
         let (act_gw, hill_gw, hess_gw) = eval_bounce(sched_gw);
+        let hill_gw = hill_gw.unwrap();
 
         // Exact half-period bounce action S_half = 3/5 = 0.6, kinetic = potential = 0.3,
         // virial imbalance V_pot − T_kin = 0, abbreviated action W_half = B/2 = 0.6.
@@ -2574,18 +2490,26 @@ mod tests {
         assert!(act_gw.max_interior_residual_tau < 3e-3);
 
         // Even-sector Pöschl–Teller eigenvalues (λ_0 = −1.25, λ_1 = +0.75) and Fredholm det (−0.125):
-        let err_l0_uni = (hill_uni.eigenvalues[0] - (-1.25)).abs();
         let err_l0_gw = (hill_gw.eigenvalues[0] - (-1.25)).abs();
-        assert!(
-            err_l0_gw < 5e-7 && err_l0_uni > 0.2,
-            "err_l0_gw = {err_l0_gw:.3e}, err_l0_uni = {err_l0_uni:.3e}"
-        );
-        let err_det_uni = (hill_uni.signed_det_ratio_fredholm - (-0.125)).abs() / 0.125;
+        assert!(err_l0_gw < 5e-7, "err_l0_gw = {err_l0_gw:.3e}");
         let err_det_gw = (hill_gw.signed_det_ratio_fredholm - (-0.125)).abs() / 0.125;
-        assert!(
-            err_det_gw < 1e-5 && err_det_uni > 0.3 && err_det_uni / err_det_gw > 50_000.0,
-            "err_det_gw = {err_det_gw:.3e}, err_det_uni = {err_det_uni:.3e}"
-        );
+        assert!(err_det_gw < 1e-5, "err_det_gw = {err_det_gw:.3e}");
+        // With N = 24 uniform modes over τ ∈ [0, 80] the bounce core has a
+        // symbol π²k² + J² W(u) below zero well past k = N, so the modes
+        // left to the tail are not yet high-frequency. The exact tail
+        // refuses that node instead of returning a determinant that is
+        // wrong by tens of percent.
+        match hill_uni {
+            Err(SaddleError::Invalid(message)) => assert!(
+                message.contains("is not positive"),
+                "uniform refusal: {message}"
+            ),
+            Err(other) => panic!("uniform refusal of the wrong kind: {other:?}"),
+            Ok(result) => panic!(
+                "the uniform schedule passed with det {}",
+                result.signed_det_ratio_fredholm
+            ),
+        }
 
         // Odd Dirichlet sector with 1 deflated zero mode (the time-translation velocity mode q̇_B):
         // Exact half-period reduced Dirichlet ratio is R_o = 2/15, so the combined
@@ -2619,33 +2543,7 @@ mod tests {
     }
 
     #[test]
-    fn euler_maclaurin_wkb_tail_matches_direct_sum_and_det3_accelerates_convergence() {
-        // 1. Verify O(1) Euler–Maclaurin WKB tails against a 200_000-term direct sum.
-        let k_start = 16usize;
-        let a = -18.5_f64;
-        let b = 12.0_f64;
-        let pi2 = std::f64::consts::PI * std::f64::consts::PI;
-        let mut sum_o2 = 0.0;
-        let mut sum_o3 = 0.0;
-        for k in k_start..k_start + 200_000 {
-            let d = pi2 * (k as f64) * (k as f64) + b;
-            let s = a / d;
-            sum_o2 += s.ln_1p() - s;
-            sum_o3 += s.ln_1p() - s + 0.5 * s * s;
-        }
-        let em_o2 = euler_maclaurin_wkb_tail(k_start, a, b);
-        let em_o3 = euler_maclaurin_wkb_tail_order3(k_start, a, b);
-        assert!(
-            (em_o2 - sum_o2).abs() < 1e-13,
-            "em_o2 {em_o2} vs sum_o2 {sum_o2} (diff {:.3e})",
-            (em_o2 - sum_o2).abs()
-        );
-        assert!(
-            (em_o3 - sum_o3).abs() < 1e-14,
-            "em_o3 {em_o3} vs sum_o3 {sum_o3} (diff {:.3e})",
-            (em_o3 - sum_o3).abs()
-        );
-
+    fn goswami_schedule_and_det3_accelerates_convergence() {
         // 2. Verify 3-harmonic Goswami schedule properties.
         let sched3 = ChirpSchedule::goswami_harmonic3(40.0, 1.0, 0.28, 0.12, -0.04).unwrap();
         let tau_core = std::f64::consts::PI * 3.0_f64.sqrt();

@@ -7,8 +7,12 @@
 //! `H₂ = λI + Σ ω_k J_k`, `I = uv`, `J_k = a_kā_k`. A monomial
 //! `u^i v^j a^k ā^l` has homological eigenvalue `λ(i − j) − iω·(k − l)`.
 //!
-//! The cubic generator `G₃` with `{G₃, H₂} = −H₃` removes every cubic term,
-//! none of which can be resonant. At weighted degree four, `ħ` counting
+//! The cubic generator `G₃` with `{G₃, H₂} = −H₃` removes every cubic term.
+//! A cubic monomial is resonant only on a transverse resonance such as
+//! `2ω₁ = ω₂` (`a₁² ā₂`); such a surface is refused rather than divided by
+//! a small eigenvalue, because the correction inside an exactly resonant
+//! cubic block scales as `√ħ` and is not of the quartic form below. At
+//! weighted degree four, `ħ` counting
 //! twice, the transformed Weyl symbol is `H₄ + ½{G₃, H₃}_M`, whose Moyal
 //! bracket carries `−(ħ²/24) G₃Λ³H₃`. Its resonant part is
 //!
@@ -77,7 +81,83 @@ pub struct NormalForm {
     pub block_coupling: f64,
 }
 
+/// Thermal moments of the transverse channel sum, every occupation
+/// included.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThermalTrace {
+    /// `ln Z(τ)`, `Z = ∏ e^{−x_k/2}/(1 − e^{−x_k})`, `x_k = τω_k`.
+    pub log_partition: f64,
+    /// `⟨Σ_k B_k j_k⟩ = Σ_k B_k μ_k`, `μ_k = ½ + r_k/(1 − r_k)`.
+    pub b: f64,
+    /// `⟨D + Σ_{k≤l} C_kl j_k j_l⟩` with `⟨j_k j_l⟩ = μ_k μ_l + δ_kl v_k`,
+    /// `v_k = r_k/(1 − r_k)²`.
+    pub d: f64,
+}
+
 impl NormalForm {
+    /// Boltzmann-weighted channel moments at `τ`, summed over every
+    /// transverse occupation in closed form. A resonant monomial that moves
+    /// quanta has no diagonal element in the number basis, so the first-order
+    /// trace is the same with or without the 1:1 couplings, and no cap on
+    /// the quanta enters. The work is `O(m²)` in the number of modes.
+    pub fn thermal_trace(&self, tau: f64) -> Result<ThermalTrace, crate::SiError> {
+        let m = self.omegas.len();
+        if !(tau > 0.0 && tau.is_finite()) {
+            return Err(crate::SiError::value("the thermal trace needs τ > 0"));
+        }
+        let mut log_partition = 0.0;
+        let mut mean = vec![0.0; m];
+        let mut var = vec![0.0; m];
+        for k in 0..m {
+            let x = tau * self.omegas[k];
+            let gap = -(-x).exp_m1();
+            let r = (-x).exp();
+            log_partition += -0.5 * x - gap.ln();
+            mean[k] = 0.5 + r / gap;
+            var[k] = r / (gap * gap);
+        }
+        let b = (0..m).map(|k| self.b[k] * mean[k]).sum();
+        let mut d = self.d;
+        for k in 0..m {
+            for l in k..m {
+                let second = mean[k] * mean[l] + if k == l { var[k] } else { 0.0 };
+                d += self.c[k * m + l] * second;
+            }
+        }
+        if !(log_partition.is_finite() && f64::is_finite(b) && d.is_finite()) {
+            return Err(crate::SiError::value("the thermal trace was not finite"));
+        }
+        Ok(ThermalTrace {
+            log_partition,
+            b,
+            d,
+        })
+    }
+
+    /// `(ln K₀, K₁/K₀)` of the block transform for `0 < τ < c`, with every
+    /// transverse occupation included: `K₀ = τ M Z` and
+    /// `K₁/K₀ = −[A(τM'' + 2M')/λ² − ⟨B⟩(τM' + M)/λ + ⟨D⟩τM]/M`.
+    pub fn thermal_ratio(&self, tau: f64) -> Result<(f64, f64), crate::SiError> {
+        let lambda = self.lambda;
+        let c = 2.0 * std::f64::consts::PI / lambda;
+        if !(tau > 0.0 && tau < c) {
+            return Err(crate::SiError::value(
+                "the block thermal transform needs 0 < τ < 2π/λ",
+            ));
+        }
+        let trace = self.thermal_trace(tau)?;
+        let k = std::f64::consts::PI / c;
+        let (sin, cos) = (k * tau).sin_cos();
+        let m0 = k / sin;
+        let m1 = -k * k * cos / (sin * sin);
+        let m2 = k * k * k * (1.0 + cos * cos) / (sin * sin * sin);
+        let ratio = -(self.a / (lambda * lambda) * (tau * m2 + 2.0 * m1)
+            - trace.b / lambda * (tau * m1 + m0)
+            + trace.d * tau * m0)
+            / m0;
+        Ok(((tau * m0).ln() + trace.log_partition, ratio))
+    }
+
     /// The scalar block of the transverse channel with quanta `n`.
     pub fn channel(&self, quanta: &[u32]) -> ResonantBlock {
         let m = self.omegas.len();
@@ -240,6 +320,152 @@ pub fn saddle_normal_form(
     cubic: &[f64],
     quartic: &[f64],
 ) -> Result<NormalForm, QnfRefusal> {
+    build(lambda, omegas, cubic, quartic, false)
+}
+
+/// The normal form for thermal use at any transverse detuning.
+///
+/// Only the cubic monomials that contain the reaction coordinate are
+/// removed; their homological eigenvalues have real part `±λ` and are never
+/// small. The purely transverse cubic `V₃ᵀ = Σ c_klm y_k y_l y_m / 6` stays in
+/// the Hamiltonian, and its second-order effect on the transverse partition
+/// function is the imaginary-time Duhamel integral
+///
+/// ```text
+/// Z₃₃/Z₀ = ½ ∫₀^τ∫₀^τ ⟨V₃ᵀ(t) V₃ᵀ(s)⟩ dt ds
+///        = (τ/2) [ Σ c_klm² ∫₀^τ g_k g_l g_m / 6 + Σ_m v_m² / (4ω_m²) ],
+/// g_k(t) = cosh(ω_k(τ/2 − t)) / (2ω_k sinh(ω_kτ/2)),  v_m = Σ_k c_kkm g_k(0),
+/// ```
+///
+/// where `∫ g_k g_l g_m` is a sum of `τ sinhc(Ωτ/2)` over the four
+/// combinations `Ω = ±ω_k ± ω_l ± ω_m` with at most one minus sign. At a
+/// detuning `Ω → 0` the kernel tends to `τ`, so a 2:1 resonance, exact or
+/// near, enters as a finite term instead of a division by `Ω`. Away from
+/// resonance the integral equals what eliminating `V₃ᵀ` gives, level by
+/// level: `Σ_{n≠m} |V_nm|² τ e^{−τE_n}/(E_m − E_n)`, whose partner terms
+/// near a resonance are each of size `|V|²/δ` and cancel to `O(τ|V|²)`;
+/// the eliminated form loses those digits and refuses `δ = 0`.
+pub fn saddle_thermal_form(
+    lambda: f64,
+    omegas: &[f64],
+    cubic: &[f64],
+    quartic: &[f64],
+) -> Result<ThermalForm, QnfRefusal> {
+    let form = build(lambda, omegas, cubic, quartic, true)?;
+    let m = omegas.len();
+    let n = m + 1;
+    let mut transverse_cubic = vec![0.0; m * m * m];
+    for k in 0..m {
+        for l in 0..m {
+            for q in 0..m {
+                transverse_cubic[(k * m + l) * m + q] = cubic[((k + 1) * n + l + 1) * n + q + 1];
+            }
+        }
+    }
+    Ok(ThermalForm {
+        form,
+        transverse_cubic,
+    })
+}
+
+/// A normal form whose transverse cubic is kept for the thermal trace.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThermalForm {
+    /// The normal form with only the reaction-coordinate cubic removed.
+    pub form: NormalForm,
+    /// `c_klm = ∂³V/∂y_k∂y_l∂y_m` among the transverse modes, `m³`.
+    pub transverse_cubic: Vec<f64>,
+}
+
+/// `sinh(x)/x`, with its series below `|x| = 1`.
+fn sinhc(x: f64) -> f64 {
+    if x.abs() >= 1.0 {
+        return x.sinh() / x;
+    }
+    let (mut term, mut sum, x2) = (1.0, 1.0, x * x);
+    let mut k = 1.0;
+    loop {
+        term *= x2 / ((2.0 * k) * (2.0 * k + 1.0));
+        sum += term;
+        if term <= f64::EPSILON * sum {
+            return sum;
+        }
+        k += 1.0;
+    }
+}
+
+/// `ln sinh(x)` for `x > 0`.
+fn ln_sinh(x: f64) -> f64 {
+    x + (-(-2.0 * x).exp_m1()).ln() - std::f64::consts::LN_2
+}
+
+impl ThermalForm {
+    /// `Z₃₃/Z₀`, the transverse cubic's share of the first correction.
+    pub fn transverse_cubic_ratio(&self, tau: f64) -> f64 {
+        let w = &self.form.omegas;
+        let m = w.len();
+        let c = &self.transverse_cubic;
+        let g0: Vec<f64> = w
+            .iter()
+            .map(|&o| 1.0 / (2.0 * o * (0.5 * tau * o).tanh()))
+            .collect();
+        let lns: Vec<f64> = w.iter().map(|&o| ln_sinh(0.5 * tau * o)).collect();
+        let mut sunset = 0.0;
+        for k in 0..m {
+            for l in 0..m {
+                for q in 0..m {
+                    let ckl = c[(k * m + l) * m + q];
+                    if ckl == 0.0 {
+                        continue;
+                    }
+                    // ∫₀^τ g_k g_l g_m = Σ_Ω τ sinhc(Ωτ/2) / (32 ω_k ω_l ω_m s_k s_l s_m).
+                    let (a, b, d) = (w[k], w[l], w[q]);
+                    let pre = 1.0 / (32.0 * a * b * d);
+                    let mut integral = 0.0;
+                    for omega in [a + b + d, a + b - d, a - b + d, -a + b + d] {
+                        let x = 0.5 * tau * omega;
+                        let log_den = lns[k] + lns[l] + lns[q];
+                        // τ sinh(x)/x / (s s s), formed in logarithms when large.
+                        let value = if x.abs() >= 1.0 {
+                            x.signum() * (ln_sinh(x.abs()) - log_den).exp() * tau / x
+                        } else {
+                            tau * sinhc(x) * (-log_den).exp()
+                        };
+                        integral += value;
+                    }
+                    sunset += ckl * ckl * pre * integral;
+                }
+            }
+        }
+        let mut tadpole = 0.0;
+        for q in 0..m {
+            let v: f64 = (0..m).map(|k| c[(k * m + k) * m + q] * g0[k]).sum();
+            tadpole += v * v / (w[q] * w[q]);
+        }
+        0.5 * tau * (sunset / 6.0 + tadpole / 4.0)
+    }
+
+    /// `(ln K₀, K₁/K₀)` of the block transform, the normal-form part of
+    /// [`NormalForm::thermal_ratio`] plus [`Self::transverse_cubic_ratio`].
+    pub fn thermal_ratio(&self, tau: f64) -> Result<(f64, f64), crate::SiError> {
+        let (log_k0, ratio) = self.form.thermal_ratio(tau)?;
+        let extra = self.transverse_cubic_ratio(tau);
+        if !extra.is_finite() {
+            return Err(crate::SiError::value(
+                "the transverse cubic ratio was not finite",
+            ));
+        }
+        Ok((log_k0, ratio + extra))
+    }
+}
+
+fn build(
+    lambda: f64,
+    omegas: &[f64],
+    cubic: &[f64],
+    quartic: &[f64],
+    keep_transverse: bool,
+) -> Result<NormalForm, QnfRefusal> {
     if !(lambda > 0.0 && lambda.is_finite()) || omegas.iter().any(|w| !(*w > 0.0 && w.is_finite()))
     {
         return Err(QnfRefusal::Frequency);
@@ -309,8 +535,14 @@ pub fn saddle_normal_form(
     }
     let scale = lambda.max(omegas.iter().cloned().fold(0.0, f64::max));
     let mut g3 = Poly::new();
+    // The purely transverse cubic, kept when the caller handles it.
+    let mut kept = Poly::new();
     for (e, c) in &h3 {
         if c.norm_sqr() == 0.0 {
+            continue;
+        }
+        if keep_transverse && e[0] == 0 && e[1] == 0 {
+            add_term(&mut kept, e.clone(), *c);
             continue;
         }
         let mu = eigenvalue(e, lambda, omegas);
@@ -322,8 +554,14 @@ pub fn saddle_normal_form(
         }
         add_term(&mut g3, e.clone(), Complex::ZERO - *c / mu);
     }
+    // Degree four of e^{L_G}H with {G₃, H₂} = −(H₃ − kept):
+    // H₄ + {G₃, kept} + ½{G₃, H₃ − kept} = H₄ + ½{G₃, H₃ + kept}.
+    let mut h3_eff = h3.clone();
+    for (e, c) in &kept {
+        add_term(&mut h3_eff, e.clone(), *c);
+    }
     let mut k4 = h4.clone();
-    for (e, c) in bracket(&g3, &h3, nvar) {
+    for (e, c) in bracket(&g3, &h3_eff, nvar) {
         add_term(&mut k4, e, c * Complex::new(0.5, 0.0));
     }
     let resonant = |e: &[u8]| e[0] == e[1] && (0..m).all(|k| e[2 + 2 * k] == e[3 + 2 * k]);
@@ -366,7 +604,7 @@ pub fn saddle_normal_form(
     }
     // Λ³ contraction of the two cubics: Σ J J J ∂³G₃ ∂³H₃.
     let dg = third_derivatives(&g3, nvar);
-    let dh = third_derivatives(&h3, nvar);
+    let dh = third_derivatives(&h3_eff, nvar);
     let mut lambda3 = Complex::ZERO;
     for a1 in 0..nvar {
         for a2 in 0..nvar {
@@ -544,5 +782,204 @@ mod tests {
             let ratio = pair[0] / pair[1];
             assert!(ratio > 3.3 && ratio < 4.8, "{errors:?}");
         }
+    }
+
+    #[test]
+    fn the_closed_trace_is_the_channel_sum_for_stiff_modes() {
+        let lambda = 2.0_f64.sqrt();
+        let nf = NormalForm {
+            lambda,
+            omegas: vec![0.9, 0.9],
+            a: 0.375,
+            b: vec![0.04, -0.07],
+            c: vec![0.05, 0.02, 0.0, 0.03],
+            d_weyl: 0.0,
+            d: -0.09,
+            block_coupling: 0.0,
+        };
+        let tau = 1.5;
+        let (log_k0, ratio) = nf.thermal_ratio(tau).unwrap();
+        let blocks = nf.blocks(60);
+        let (k0, k1) = crate::resonant_blocks::thermal_coefficients(&blocks, lambda, tau).unwrap();
+        assert!((log_k0 - k0.ln()).abs() < 1e-13, "{log_k0} {}", k0.ln());
+        assert!((ratio - k1 / k0).abs() < 1e-12, "{ratio} {}", k1 / k0);
+        // Independent NumPy reference of the same moments.
+        assert!((log_k0 + 0.5547619950297167).abs() < 1e-12, "{log_k0}");
+        assert!((ratio + 0.117698464496956).abs() < 1e-12, "{ratio}");
+    }
+
+    #[test]
+    fn a_soft_mode_needs_no_quantum_cap() {
+        let nf = NormalForm {
+            lambda: 2.0_f64.sqrt(),
+            omegas: vec![0.015, 0.09],
+            a: 0.375,
+            b: vec![0.04, -0.07],
+            c: vec![0.05, 0.02, 0.0, 0.03],
+            d_weyl: 0.0,
+            d: -0.09,
+            block_coupling: 0.0,
+        };
+        let (log_k0, ratio) = nf.thermal_ratio(1.5).unwrap();
+        assert!((log_k0 - 5.99102023261907).abs() < 1e-11, "{log_k0}");
+        assert!((ratio + 310.7200666347565).abs() < 1e-9, "{ratio}");
+    }
+
+    /// Mixed `x y₁²` and transverse `y₁² y₂`, `y₁³`, `y₂³` cubics with
+    /// quartic `x⁴`.
+    fn resonant_surface(g: f64, h: f64) -> (Vec<f64>, Vec<f64>) {
+        let n = 3;
+        let mut t = vec![0.0; 27];
+        let mut set = |i: usize, j: usize, k: usize, v: f64| {
+            for (a, b, c) in [
+                (i, j, k),
+                (i, k, j),
+                (j, i, k),
+                (j, k, i),
+                (k, i, j),
+                (k, j, i),
+            ] {
+                t[(a * n + b) * n + c] = v;
+            }
+        };
+        set(0, 1, 1, 0.2);
+        set(1, 1, 2, g);
+        set(1, 1, 1, h);
+        set(2, 2, 2, 0.5 * h);
+        let mut q = vec![0.0; 81];
+        q[0] = 12.0;
+        (t, q)
+    }
+
+    #[test]
+    fn the_thermal_form_is_the_eliminated_form_away_from_resonance() {
+        let (t, q) = resonant_surface(0.07, 0.05);
+        let omegas = [0.9, 1.37];
+        let full = saddle_normal_form(1.3, &omegas, &t, &q).unwrap();
+        let kept = saddle_thermal_form(1.3, &omegas, &t, &q).unwrap();
+        let c = 2.0 * std::f64::consts::PI / 1.3;
+        for frac in [0.2, 0.5, 0.8, 0.95] {
+            let (l0, r0) = full.thermal_ratio(frac * c).unwrap();
+            let (l1, r1) = kept.thermal_ratio(frac * c).unwrap();
+            assert_eq!(l0, l1);
+            assert!(
+                (r0 - r1).abs() <= 1e-11 * r0.abs().max(1.0),
+                "τ/c {frac}: {r0} vs {r1}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_two_to_one_resonance_enters_continuously() {
+        let (t, q) = resonant_surface(0.07, 0.0);
+        let w1 = 0.9;
+        let c = 2.0 * std::f64::consts::PI / 1.3;
+        let tau = 0.6 * c;
+        let at = |delta: f64| {
+            let kept = saddle_thermal_form(1.3, &[w1, 2.0 * w1 * (1.0 + delta)], &t, &q).unwrap();
+            kept.thermal_ratio(tau).unwrap().1
+        };
+        let exact = at(0.0);
+        assert!(exact.is_finite());
+        for delta in [1e-9, -1e-9, 1e-6, -1e-6] {
+            assert!(
+                (at(delta) - exact).abs() <= 1e-4 * exact.abs(),
+                "δ {delta}: {} vs {exact}",
+                at(delta)
+            );
+        }
+        // Eliminating the transverse cubic is refused at exact resonance;
+        // near it the partner levels shift by ±|V|²/δ and their Boltzmann
+        // weights cancel the 1/δ only in the sum, at a cost of digits.
+        assert!(saddle_normal_form(1.3, &[w1, 2.0 * w1], &t, &q).is_err());
+        let near = saddle_normal_form(1.3, &[w1, 2.0 * w1 * (1.0 + 1e-6)], &t, &q).unwrap();
+        assert!((near.thermal_ratio(tau).unwrap().1 - exact).abs() <= 1e-4 * exact.abs());
+    }
+
+    #[test]
+    fn the_duhamel_term_is_the_second_order_partition_function() {
+        // Two oscillators at exact 2:1 with V = ε (g y₁²y₂/2 + h y₁³/6):
+        // (Z(ε) − Z(0)) / (ε² Z(0)) from a diagonalised number basis.
+        let (w1, w2, g, h, tau) = (0.8, 1.6, 0.3, 0.2, 1.7);
+        let (n1, n2) = (34usize, 20usize);
+        let dim = n1 * n2;
+        let ymat = |nmax: usize, w: f64| -> Vec<f64> {
+            let mut y = vec![0.0; nmax * nmax];
+            for k in 0..nmax - 1 {
+                let v = ((k + 1) as f64 / (2.0 * w)).sqrt();
+                y[k * nmax + k + 1] = v;
+                y[(k + 1) * nmax + k] = v;
+            }
+            y
+        };
+        let mm = |a: &[f64], b: &[f64], n: usize| -> Vec<f64> {
+            let mut c = vec![0.0; n * n];
+            for i in 0..n {
+                for k in 0..n {
+                    let x = a[i * n + k];
+                    if x != 0.0 {
+                        for j in 0..n {
+                            c[i * n + j] += x * b[k * n + j];
+                        }
+                    }
+                }
+            }
+            c
+        };
+        let y1 = ymat(n1, w1);
+        let y2 = ymat(n2, w2);
+        let y1s = mm(&y1, &y1, n1);
+        let y1c = mm(&y1s, &y1, n1);
+        let partition = |eps: f64| -> f64 {
+            let mut hm = vec![0.0; dim * dim];
+            for a1 in 0..n1 {
+                for a2 in 0..n2 {
+                    let i = a1 * n2 + a2;
+                    hm[i * dim + i] = w1 * (a1 as f64 + 0.5) + w2 * (a2 as f64 + 0.5);
+                    for b1 in 0..n1 {
+                        for b2 in 0..n2 {
+                            let j = b1 * n2 + b2;
+                            let mut v = 0.5 * g * y1s[a1 * n1 + b1] * y2[a2 * n2 + b2];
+                            if a2 == b2 {
+                                v += h / 6.0 * y1c[a1 * n1 + b1];
+                            }
+                            hm[i * dim + j] += eps * v;
+                        }
+                    }
+                }
+            }
+            crate::linalg::eigvalsh(&hm, dim)
+                .unwrap()
+                .iter()
+                .map(|e| (-tau * e).exp())
+                .sum()
+        };
+        let z0 = partition(0.0);
+        let coeff = |eps: f64| (partition(eps) - z0) / (eps * eps * z0);
+        let numeric = (4.0 * coeff(0.01) - coeff(0.02)) / 3.0;
+        let mut c = vec![0.0; 8];
+        let mut set = |i: usize, j: usize, k: usize, v: f64| {
+            for (a, b, d) in [
+                (i, j, k),
+                (i, k, j),
+                (j, i, k),
+                (j, k, i),
+                (k, i, j),
+                (k, j, i),
+            ] {
+                c[(a * 2 + b) * 2 + d] = v;
+            }
+        };
+        set(0, 0, 1, g);
+        set(0, 0, 0, h);
+        let form = ThermalForm {
+            form: saddle_normal_form(1.0, &[w1, w2], &vec![0.0; 27], &vec![0.0; 81]).unwrap(),
+            transverse_cubic: c,
+        };
+        let closed = form.transverse_cubic_ratio(tau);
+        assert!(
+            (closed - numeric).abs() <= 1e-6 * closed.abs(),
+            "Duhamel {closed} vs basis {numeric}"
+        );
     }
 }
