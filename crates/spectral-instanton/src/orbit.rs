@@ -3973,6 +3973,70 @@ mod crossover_tests {
     }
 
     #[test]
+    fn terminal_continuation_satisfies_the_dealiased_determinant_residual() {
+        let (rayleigh, beta_c) = well();
+        let beta = 2.7 * beta_c;
+        let tol = action_tolerance();
+        let motion = crate::spectral::ExternalMotion::None;
+        let mut pes = crate::doublewell::DoubleWell::new(1.0);
+        let mut counter = crate::counter::CallCounter::default();
+        let top = pes.evaluate(&[0.0], 1, 1, 0).energy[0];
+        let saved = super::two_grid_curvature();
+        super::set_two_grid_curvature(Some(2.0 * rayleigh.abs()));
+        let result = super::find_instanton(
+            &[0.0],
+            top,
+            rayleigh,
+            &[1.0],
+            &[1.0],
+            motion,
+            beta,
+            &mut pes,
+            &mut counter,
+            tol,
+        );
+        super::set_two_grid_curvature(saved);
+        let orbit = result.expect("continued quartic orbit");
+        assert!(!orbit.from_saddle);
+        let k = orbit.k_count;
+        let evaluated = crate::galerkin::galerkin_cc(
+            &orbit.coeff,
+            k,
+            beta,
+            &[1.0],
+            &mut pes,
+            &mut counter,
+            false,
+            2 * k,
+        )
+        .expect("full quadrature");
+        let residual = evaluated
+            .residual
+            .iter()
+            .map(|r| r.abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            residual < super::DETERMINANT_RESIDUAL_FRACTION * tol,
+            "residual {residual:e}"
+        );
+        let (index, tangent) = super::index_and_tangent(
+            &orbit.coeff,
+            k,
+            beta,
+            &[1.0],
+            motion,
+            &mut pes,
+            &mut counter,
+        )
+        .expect("recompute at the returned orbit");
+        assert_eq!(orbit.index, index);
+        assert_eq!(orbit.tangent.len(), tangent.len());
+        for (a, b) in orbit.tangent.iter().zip(tangent) {
+            assert!((a - b).abs() <= 64.0 * f64::EPSILON * (1.0 + b.abs()));
+        }
+    }
+
+    #[test]
     fn stored_orbit_paths_accept_an_index_one_seed() {
         let coeff = [0.0, 0.0];
         let masses = [1.0];
