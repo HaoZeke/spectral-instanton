@@ -10,7 +10,7 @@
 //! tolerance, or remainder.
 
 use crate::error::{CertifiedQuantity, SiError, Uncertified};
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 use crate::mpfr_error::MAX_CHEBYSHEV_DEGREE;
 
 #[cfg(test)]
@@ -23,7 +23,7 @@ pub struct BernsteinEllipse {
     rho: f64,
 }
 
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CertifiedEllipse {
     pub(crate) rho: f64,
@@ -98,7 +98,7 @@ impl LobattoCurvature {
     }
 }
 
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 fn ellipse_ok(ellipse: &CertifiedEllipse) -> Result<(), SiError> {
     if !(ellipse.rho.is_finite() && ellipse.rho > 1.0)
         || !(ellipse.max_norm.is_finite() && ellipse.max_norm > 0.0)
@@ -112,7 +112,7 @@ fn ellipse_ok(ellipse: &CertifiedEllipse) -> Result<(), SiError> {
 }
 
 /// Error-free sum. `s + e` equals `a + b` when `a + b` is finite.
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let b_virtual = s - a;
@@ -123,7 +123,7 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
 
 /// Error-free product via a fused multiply-add. `p + e` equals `a * b`
 /// when that product is finite and normalised.
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 fn two_prod(a: f64, b: f64) -> (f64, f64) {
     let p = a * b;
     let e = a.mul_add(b, -p);
@@ -135,7 +135,7 @@ fn two_prod(a: f64, b: f64) -> (f64, f64) {
 /// Each cross product takes one `next_down`.
 /// Each sum of those products takes one `next_down`.
 /// `lo` takes one `next_down` from the residual, or is `0.0` when that residual is `0.0`.
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 fn dd_mul_lower(a: (f64, f64), b: (f64, f64)) -> Option<(f64, f64)> {
     let (p, e) = two_prod(a.0, b.0);
     let cross = f64::next_down(
@@ -156,7 +156,7 @@ fn dd_mul_lower(a: (f64, f64), b: (f64, f64)) -> Option<(f64, f64)> {
 }
 
 /// Lower bound of `rho^n` as `hi + lo`.
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 fn rho_pow_lower(rho: f64, n: usize) -> Option<(f64, f64)> {
     if n == 0 {
         return Some((1.0, 0.0));
@@ -177,7 +177,7 @@ fn rho_pow_lower(rho: f64, n: usize) -> Option<(f64, f64)> {
 }
 
 /// Lower bound of `ρ − 1`. Subtraction is exact on `(1, 2]` by Sterbenz.
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 fn rho_gap_lower(rho: f64) -> f64 {
     if rho <= 2.0 {
         rho - 1.0
@@ -187,7 +187,7 @@ fn rho_gap_lower(rho: f64) -> f64 {
 }
 
 /// Upper bound of `a + b`. A zero low word leaves the high word unchanged.
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 fn sum_upper(high: f64, low: f64) -> Option<f64> {
     if low == 0.0 {
         return high.is_finite().then_some(high);
@@ -201,7 +201,7 @@ fn sum_upper(high: f64, low: f64) -> Option<f64> {
 }
 
 /// Lower bound of `a + b`. A zero low word leaves the high word unchanged.
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 fn sum_lower(high: f64, low: f64) -> Option<f64> {
     if low == 0.0 {
         return high.is_finite().then_some(high);
@@ -220,7 +220,7 @@ fn sum_lower(high: f64, low: f64) -> Option<f64> {
 /// is rounded up. Forming `q0 * dl` keeps only the error of `q0 * dh`.
 /// That drops the low-word product error once the product is subnormal.
 /// One `next_up` of the short residual then sits below the quotient.
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 fn quotient_up(num: (f64, f64), den: (f64, f64)) -> Option<f64> {
     let numerator = sum_upper(num.0, num.1)?;
     let denominator = sum_lower(den.0, den.1)?;
@@ -236,7 +236,7 @@ fn quotient_up(num: (f64, f64), den: (f64, f64)) -> Option<f64> {
 }
 
 /// `4 M ρ^{−n} / (ρ − 1)`, rounded outward.
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 fn chebyshev_remainder(ellipse: &CertifiedEllipse, n: usize) -> Result<f64, SiError> {
     ellipse_ok(ellipse)?;
     let overflow =
@@ -371,13 +371,13 @@ pub(crate) fn exp_upper(x: f64) -> Result<f64, SiError> {
     Ok(result)
 }
 
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 pub(crate) struct Comparison {
     pub(crate) m_min: f64,
     pub(crate) curvature_bound: f64,
 }
 
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 pub(crate) fn comparison(
     masses: &[f64],
     half_period: f64,
@@ -427,7 +427,7 @@ pub(crate) fn comparison(
 ///
 /// `next_down` of the binary64 product stays at or below the exact product.
 /// Multiplication by one is exact, so that case keeps the tolerance itself.
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 fn scaled_tolerance_limit(tolerance: f64, m_min: f64) -> Option<f64> {
     if !(tolerance.is_finite() && tolerance > 0.0 && m_min.is_finite() && m_min > 0.0) {
         return None;
@@ -443,7 +443,7 @@ fn scaled_tolerance_limit(tolerance: f64, m_min: f64) -> Option<f64> {
     }
 }
 
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 fn outward_remainder_meets(remainder: f64, tolerance: f64, m_min: f64) -> bool {
     match scaled_tolerance_limit(tolerance, m_min) {
         Some(limit) => remainder.is_finite() && remainder <= limit,
@@ -451,7 +451,7 @@ fn outward_remainder_meets(remainder: f64, tolerance: f64, m_min: f64) -> bool {
     }
 }
 
-#[cfg(any(feature = "certify-mpfr", test))]
+#[cfg(any(feature = "certify_mpfr", test))]
 pub(crate) fn chebyshev_degree(
     ellipse: &CertifiedEllipse,
     tolerance: f64,

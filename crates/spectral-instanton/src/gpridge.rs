@@ -2174,6 +2174,9 @@ impl<O: Pes> Drop for GpCurvaturePes<O> {
 }
 
 impl<O: Pes> Pes for GpCurvaturePes<O> {
+    /// Posterior curvature replaces the inner Hessian in the phases that read
+    /// the fit. Certificate majorants stay on the trait default: they bound
+    /// the inner analytic Hessian, and the posterior is a different operator.
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         self.try_evaluate(xs, n_geom, n_dof, deriv)
             .unwrap_or_else(|error| panic!("gpridge evaluate: {error}"))

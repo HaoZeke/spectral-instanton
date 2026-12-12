@@ -314,6 +314,10 @@ impl<P: Pes> HessianStepPair for FdJetPes<P> {
 }
 
 impl<P: Pes> Pes for FdJetPes<P> {
+    /// Hessian products are central differences. Certificate majorants stay on
+    /// the trait default: they bound the inner analytic Hessian, and this
+    /// product is a different operator.
+    ///
     /// Values and gradients come from the inner surface. A Hessian request
     /// that cannot be answered is recorded for [`FdJetPes::take_refusal`] and
     /// answered with NaN blocks of the requested shape, not `None`: callers

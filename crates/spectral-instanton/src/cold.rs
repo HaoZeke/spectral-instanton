@@ -43,10 +43,11 @@ use crate::error::{
     CoupledRefusal, DtnRefusal, DtnStage, FdJetRefusal, Gamma2Refusal, GoldenRefusal, InertiaStage,
     KrylovRefusal, MorseIndexRefusal, NextOrderRefusal, NodalRefusal, NumericRefusal,
     PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal, SectorRefusal, ShapeContext,
-    ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal, TwoLoopRefusal, Uncertified,
+    ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal, TwoLoopRefusal, Uncertified, MissingBound,
     CertifiedQuantity,
 };
-use crate::mpfr_error::MpfrChebError;
+use crate::hvp_cheb::HillHessian;
+use crate::mpfr_error::{MpfrChebError, MpfrSectorError, SectorKind};
 use crate::fdjet::HessianStepPair;
 use crate::galerkin::{self, dealias_m, KrylovTrace, MinresOutcome, HALVING};
 use crate::linalg;
@@ -5210,6 +5211,60 @@ fn cold_budget_half() -> f64 {
     0.5 * crate::hill::LN_KAPPA_CERTIFICATION_BAR
 }
 
+/// Historical cold rate, plus a finite-determinant interval when one was proved.
+///
+/// [`ColdRate`] stays the historical sector-product rate. The interval, when
+/// the `certify_mpfr` feature is on and the proof succeeds, is
+/// [`ColdHill::determinant_certificate`].
+#[derive(Debug)]
+pub struct ColdHill {
+    /// Historical sector-product rate.
+    pub rate: ColdRate,
+    /// Retained finite Neville determinant. Absent for sector products.
+    #[cfg(feature = "certify_mpfr")]
+    pub determinant_certificate: Option<crate::lobatto_cert::DeterminantCertificate>,
+}
+
+/// [`cold_ln_kappa_with_options`] with an explicit Hessian path.
+///
+/// [`HillHessian::SectorProducts`] is [`cold_ln_kappa_with_options`].
+/// [`HillHessian::Lobatto`] keeps that rate and, with `certify_mpfr`, attaches
+/// the finite-determinant interval or returns [`Uncertified`].
+pub fn cold_ln_kappa_hill<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    mut options: ColdOptions<'_>,
+    hill: HillHessian,
+) -> Result<ColdHill, SiError> {
+    let (rate, slot) = observed_rate(
+        pes,
+        system,
+        beta,
+        &mut options,
+        RateControls {
+            sector_options: sector_det::SectorOptions::default(),
+            symmetry: QuarterSymmetry::HalfPeriod,
+            preconditioner: ColdPreconditioner::Saddle,
+            solver: BorderedSolver::default(),
+        },
+        hill,
+        |_, _, _| Ok(()),
+    )?;
+    #[cfg(feature = "certify_mpfr")]
+    {
+        Ok(ColdHill {
+            rate,
+            determinant_certificate: slot,
+        })
+    }
+    #[cfg(not(feature = "certify_mpfr"))]
+    {
+        let _ = slot;
+        Ok(ColdHill { rate })
+    }
+}
+
 /// `ln κ` at `beta` for `system` on `pes`, using the production continuation
 /// schedule and checked against the certification bar.
 pub fn cold_ln_kappa<P: Pes>(
@@ -5264,8 +5319,10 @@ pub fn cold_ln_kappa_with_orbit<P: Pes>(
             preconditioner: ColdPreconditioner::Saddle,
             solver: BorderedSolver::default(),
         },
+        HillHessian::SectorProducts,
         observe,
     )
+    .map(|(rate, _)| rate)
 }
 
 /// Forwards every call to `inner` and counts gradients and Hessian-vector
@@ -5333,6 +5390,24 @@ impl<P: Pes> Pes for CountedPes<'_, P> {
     ) -> Result<crate::rigid::RigidSymmetry, crate::error::SiError> {
         self.inner.rigid_symmetry(x, masses)
     }
+
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &crate::pes::BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        self.inner.certified_bernstein_hessian_bound(orbit)
+    }
+
+    fn certified_real_hessian_bound(
+        &mut self,
+        orbit: &crate::pes::BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        self.inner.certified_real_hessian_bound(orbit)
+    }
+
+    fn coupled_well_mpfr_v0(&self) -> Result<f64, SiError> {
+        self.inner.coupled_well_mpfr_v0()
+    }
 }
 
 /// [`cold_ln_kappa_with_options`] with explicit determinant propagation controls.
@@ -5358,8 +5433,10 @@ pub fn cold_ln_kappa_with_sector_options<P: Pes>(
             preconditioner: ColdPreconditioner::Saddle,
             solver: BorderedSolver::default(),
         },
+        HillHessian::SectorProducts,
         |_, _, _| Ok(()),
     )
+    .map(|(rate, _)| rate)
 }
 
 /// [`cold_ln_kappa_with_options`] with the preconditioner of the orbit's
@@ -5383,8 +5460,10 @@ pub fn cold_ln_kappa_with_preconditioner<P: Pes>(
             preconditioner,
             solver: BorderedSolver::default(),
         },
+        HillHessian::SectorProducts,
         |_, _, _| Ok(()),
     )
+    .map(|(rate, _)| rate)
 }
 
 /// The controls of a rate that are not part of [`ColdOptions`].
@@ -5401,8 +5480,9 @@ fn observed_rate<P: Pes>(
     beta: f64,
     options: &mut ColdOptions<'_>,
     controls: RateControls<'_>,
+    hill: HillHessian,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
-) -> Result<ColdRate, SiError> {
+) -> Result<(ColdRate, crate::lobatto_cert::CertificateSlot), SiError> {
     let RateControls {
         sector_options,
         symmetry,
@@ -5488,7 +5568,7 @@ fn observed_rate<P: Pes>(
                 Ok(orbit) => orbit,
                 Err(refused) => {
                     options.curvature = ColdCurvature::Surface;
-                    let mut rate = observed_rate(
+                    let (mut rate, certificate) = observed_rate(
                         pes,
                         system,
                         beta,
@@ -5499,6 +5579,7 @@ fn observed_rate<P: Pes>(
                             preconditioner,
                             solver: refused.linear.solver,
                         },
+                        hill,
                         observe,
                     )?;
                     rate.carried_fallback = Some(CarriedFallback {
@@ -5506,7 +5587,7 @@ fn observed_rate<P: Pes>(
                         forces: abandoned.gradient,
                         hvps: abandoned.hessian,
                     });
-                    return Ok(rate);
+                    return Ok((rate, certificate));
                 }
             }
         }
@@ -5521,7 +5602,7 @@ fn observed_rate<P: Pes>(
     if options.estimate.fairgrieve_jepson {
         sector_options.fairgrieve_jepson = true;
     }
-    finish(
+    finish_with_hill(
         pes,
         FinishParams {
             system,
@@ -5537,6 +5618,7 @@ fn observed_rate<P: Pes>(
             curvature: options.curvature,
             flow_gate: options.certify.jacobi_flow,
         },
+        hill,
     )
 }
 
@@ -5567,8 +5649,10 @@ pub fn cold_ln_kappa_with_solver<P: Pes>(
             preconditioner: ColdPreconditioner::Saddle,
             solver,
         },
+        HillHessian::SectorProducts,
         |_, _, _| Ok(()),
     )
+    .map(|(rate, _)| rate)
 }
 
 /// [`cold_ln_kappa_with_options`] with a streaming Newton observer.
@@ -10038,6 +10122,14 @@ struct FinishParams<'a, 's> {
 }
 
 fn finish<P: Pes>(pes: &mut P, params: FinishParams<'_, '_>) -> Result<ColdRate, SiError> {
+    Ok(finish_with_hill(pes, params, HillHessian::SectorProducts)?.0)
+}
+
+fn finish_with_hill<P: Pes>(
+    pes: &mut P,
+    params: FinishParams<'_, '_>,
+    hill: HillHessian,
+) -> Result<(ColdRate, crate::lobatto_cert::CertificateSlot), SiError> {
     if params.determinant == ColdDeterminant::ChirpLogDomain
         && params.sector_options.fairgrieve_jepson
     {
@@ -10720,7 +10812,7 @@ fn finish<P: Pes>(pes: &mut P, params: FinishParams<'_, '_>) -> Result<ColdRate,
             .ok_or_else(|| SiError::runtime("the symmetry verification force count overflowed"))?,
         None => orbit_forces,
     };
-    Ok(ColdRate {
+    let rate = ColdRate {
         log_kappa,
         bar,
         det_bar,
@@ -10767,7 +10859,43 @@ fn finish<P: Pes>(pes: &mut P, params: FinishParams<'_, '_>) -> Result<ColdRate,
         sector_dirichlet_cond,
         sector_neumann_cond,
         sector_kink_schur_abs,
-    })
+    };
+    let certificate = match hill {
+        HillHessian::SectorProducts => None,
+        HillHessian::Lobatto(curvature) => {
+            #[cfg(not(feature = "certify_mpfr"))]
+            {
+                let _ = curvature;
+                return Err(SiError::uncertified(Uncertified::FeatureDisabled));
+            }
+            #[cfg(feature = "certify_mpfr")]
+            {
+                Some(crate::lobatto_cert::finite_determinant(
+                    pes,
+                    crate::lobatto_cert::LobattoInput {
+                        beta,
+                        masses: problem.masses,
+                        basis: problem.basis,
+                        dim: problem.dim,
+                        tau_star: problem.tau_star,
+                        dirichlet: &problem.dirichlet,
+                        neumann: &problem.neumann,
+                        removed: problem.removed,
+                        coeff,
+                        k_count,
+                        theta_star: map.theta_star,
+                        sigma: map.sigma,
+                        levels: det_levels,
+                        coarse: det_panels,
+                        quarter,
+                        continuum_estimate: det_bar,
+                        curvature,
+                    },
+                )?)
+            }
+        }
+    };
+    Ok((rate, certificate))
 }
 
 /// `Σ_k coeff_k · dᵒʳᵈᵉʳ/dφᵒʳᵈᵉʳ cos(kφ)`, every order above 1 read as 2.
@@ -13639,6 +13767,23 @@ fn quantity_tag(quantity: CertifiedQuantity) -> u8 {
         CertifiedQuantity::OutwardProduct => 8,
         CertifiedQuantity::LobattoMass => 9,
         CertifiedQuantity::HalfPeriod => 10,
+        CertifiedQuantity::SizingBudget => 11,
+        CertifiedQuantity::PanelSchedule => 12,
+        CertifiedQuantity::PanelCount => 13,
+        CertifiedQuantity::PairedPanelCount => 14,
+        CertifiedQuantity::OperationCount => 15,
+        CertifiedQuantity::BarycentricPrecision => 16,
+        CertifiedQuantity::PrecisionCount => 17,
+        CertifiedQuantity::CoupledRealOrbit => 18,
+        CertifiedQuantity::CoupledEnergyScale => 19,
+        CertifiedQuantity::CoupledRealHessianBound => 20,
+        CertifiedQuantity::CoupledBernsteinOrbit => 21,
+        CertifiedQuantity::ChirpBranchPoint => 22,
+        CertifiedQuantity::ChirpSpan => 23,
+        CertifiedQuantity::CoupledOrbitMajorant => 24,
+        CertifiedQuantity::CoupledHessianMajorant => 25,
+        CertifiedQuantity::MatchingPoint => 26,
+        CertifiedQuantity::CoupledWellFrame => 27,
     }
 }
 
@@ -13654,6 +13799,23 @@ fn quantity_from_tag(tag: u8) -> Result<CertifiedQuantity, SiError> {
         8 => Ok(CertifiedQuantity::OutwardProduct),
         9 => Ok(CertifiedQuantity::LobattoMass),
         10 => Ok(CertifiedQuantity::HalfPeriod),
+        11 => Ok(CertifiedQuantity::SizingBudget),
+        12 => Ok(CertifiedQuantity::PanelSchedule),
+        13 => Ok(CertifiedQuantity::PanelCount),
+        14 => Ok(CertifiedQuantity::PairedPanelCount),
+        15 => Ok(CertifiedQuantity::OperationCount),
+        16 => Ok(CertifiedQuantity::BarycentricPrecision),
+        17 => Ok(CertifiedQuantity::PrecisionCount),
+        18 => Ok(CertifiedQuantity::CoupledRealOrbit),
+        19 => Ok(CertifiedQuantity::CoupledEnergyScale),
+        20 => Ok(CertifiedQuantity::CoupledRealHessianBound),
+        21 => Ok(CertifiedQuantity::CoupledBernsteinOrbit),
+        22 => Ok(CertifiedQuantity::ChirpBranchPoint),
+        23 => Ok(CertifiedQuantity::ChirpSpan),
+        24 => Ok(CertifiedQuantity::CoupledOrbitMajorant),
+        25 => Ok(CertifiedQuantity::CoupledHessianMajorant),
+        26 => Ok(CertifiedQuantity::MatchingPoint),
+        27 => Ok(CertifiedQuantity::CoupledWellFrame),
         _ => Err(SiError::runtime(
             "cold checkpoint certificate quantity is unknown",
         )),
@@ -13727,15 +13889,150 @@ fn read_mpfr(inp: &mut Get<'_>) -> Result<MpfrChebError, SiError> {
     match inp.u8()? {
         1 => {
             let bits = u32::try_from(inp.u64()?)
-                .map_err(|_| SiError::runtime("a cold checkpoint MPFR precision does not fit"))?;
+                .map_err(|_| SiError::runtime("a cold checkpoint MPFR precision overflows u32"))?;
             let required = u32::try_from(inp.u64()?)
-                .map_err(|_| SiError::runtime("a cold checkpoint MPFR precision does not fit"))?;
+                .map_err(|_| SiError::runtime("a cold checkpoint MPFR precision overflows u32"))?;
             Ok(MpfrChebError::Precision { bits, required })
         }
         2 => Ok(MpfrChebError::Dimension(mpfr_text(inp)?)),
         3 => Ok(MpfrChebError::Domain(mpfr_text(inp)?)),
         4 => Ok(MpfrChebError::Indeterminate(mpfr_text(inp)?)),
         _ => Err(SiError::runtime("cold checkpoint MPFR tag is unknown")),
+    }
+}
+
+const SECTOR_TEXTS: &[&str] = &[
+    "HVP count overflow",
+    "Neville extrapolation needs at least one finite-grid level",
+    "an interval QR column has no provably positive norm",
+    "determinant matrix has the wrong shape",
+    "each matching leg needs at least one panel",
+    "every retained level needs one interior matching panel",
+    "panel levels must be strictly increasing and at least two",
+    "the sector precision check requires one shared MPFR precision and returns indeterminate",
+    "the complete beta interval must be positive",
+    "the frozen Neumann lattice correction has the wrong shape",
+    "the midpoint QR Gram check requires strictly positive eigenvalues and returns indeterminate",
+    "the midpoint QR has a nonpositive column norm",
+    "the midpoint QR orthogonality defect is not contractive",
+    "the midpoint QR orthogonality defect is not finite",
+    "the midpoint QR residual is not finite",
+    "the verified midpoint QR has no positive Gram determinant",
+    "zero-mode Gram shape overflow",
+    "the zero-mode shape check requires CoupledWell lengths and returns a shape error",
+    "zero-mode shape overflow",
+];
+
+fn sector_text(inp: &mut Get<'_>) -> Result<&'static str, SiError> {
+    let text = get_text(inp)?;
+    SECTOR_TEXTS
+        .iter()
+        .copied()
+        .find(|name| *name == text)
+        .ok_or_else(|| SiError::runtime(format!("cold checkpoint sector text is unknown ({text})")))
+}
+
+fn sector_kind_tag(kind: SectorKind) -> u8 {
+    match kind {
+        SectorKind::Dirichlet => 1,
+        SectorKind::Neumann => 2,
+    }
+}
+
+fn sector_kind_from_tag(tag: u8) -> Result<SectorKind, SiError> {
+    match tag {
+        1 => Ok(SectorKind::Dirichlet),
+        2 => Ok(SectorKind::Neumann),
+        _ => Err(SiError::runtime("cold checkpoint sector kind is unknown")),
+    }
+}
+
+fn missing_bound_tag(bound: MissingBound) -> u8 {
+    match bound {
+        MissingBound::CoupledWellMpfrHvp => 1,
+        MissingBound::OrbitEllipseHvpOrHessian => 2,
+        MissingBound::RealSegmentHessian => 3,
+        MissingBound::RgpotBernsteinHvp => 4,
+        MissingBound::CbeBernsteinHvp => 5,
+    }
+}
+
+fn missing_bound_from_tag(tag: u8) -> Result<MissingBound, SiError> {
+    match tag {
+        1 => Ok(MissingBound::CoupledWellMpfrHvp),
+        2 => Ok(MissingBound::OrbitEllipseHvpOrHessian),
+        3 => Ok(MissingBound::RealSegmentHessian),
+        4 => Ok(MissingBound::RgpotBernsteinHvp),
+        5 => Ok(MissingBound::CbeBernsteinHvp),
+        _ => Err(SiError::runtime(
+            "cold checkpoint missing-bound tag is unknown",
+        )),
+    }
+}
+
+fn write_sector(out: &mut Put, fault: &MpfrSectorError) -> Result<(), SiError> {
+    match fault {
+        MpfrSectorError::Interval(inner) => {
+            out.u8(1);
+            write_mpfr(out, inner)?;
+        }
+        MpfrSectorError::Shape(message) => {
+            out.u8(2);
+            put_text(out, message)?;
+        }
+        MpfrSectorError::Indeterminate(message) => {
+            out.u8(3);
+            put_text(out, message)?;
+        }
+        MpfrSectorError::MidpointQrResidual {
+            residual_upper,
+            singular_lower,
+        } => {
+            out.u8(4);
+            out.f64(*residual_upper);
+            out.f64(*singular_lower);
+        }
+        MpfrSectorError::DeterminantContainsZero {
+            sector,
+            panels,
+            lower,
+            upper,
+        } => {
+            out.u8(5);
+            out.u8(sector_kind_tag(*sector));
+            put_usize(out, *panels)?;
+            out.f64(*lower);
+            out.f64(*upper);
+        }
+        MpfrSectorError::ConjugatePoint { sector, panels } => {
+            out.u8(6);
+            out.u8(sector_kind_tag(*sector));
+            put_usize(out, *panels)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_sector(inp: &mut Get<'_>) -> Result<MpfrSectorError, SiError> {
+    match inp.u8()? {
+        1 => Ok(MpfrSectorError::Interval(read_mpfr(inp)?)),
+        2 => Ok(MpfrSectorError::Shape(sector_text(inp)?)),
+        3 => Ok(MpfrSectorError::Indeterminate(sector_text(inp)?)),
+        4 => Ok(MpfrSectorError::MidpointQrResidual {
+            residual_upper: inp.f64()?,
+            singular_lower: inp.f64()?,
+        }),
+        5 => Ok(MpfrSectorError::DeterminantContainsZero {
+            sector: sector_kind_from_tag(inp.u8()?)?,
+            panels: get_usize(inp)?,
+            lower: inp.f64()?,
+            upper: inp.f64()?,
+        }),
+        6 => Ok(MpfrSectorError::ConjugatePoint {
+            sector: sector_kind_from_tag(inp.u8()?)?,
+            panels: get_usize(inp)?,
+        }),
+        _ => Err(SiError::runtime("cold checkpoint sector tag is unknown")),
     }
 }
 
@@ -13771,6 +14068,39 @@ fn write_uncertified(out: &mut Put, refusal: &Uncertified) -> Result<(), SiError
             out.u8(6);
             write_mpfr(out, fault)?;
         }
+        Uncertified::FeatureDisabled => {
+            out.u8(7);
+        }
+        Uncertified::MissingBound(bound) => {
+            out.u8(8);
+            out.u8(missing_bound_tag(*bound));
+        }
+        Uncertified::SampledRadius {
+            radius,
+            required_eta,
+            degree,
+            precision,
+        } => {
+            out.u8(9);
+            out.f64(*radius);
+            out.f64(*required_eta);
+            put_usize(out, *degree)?;
+            out.u64(u64::from(*precision));
+        }
+        Uncertified::Sector {
+            fault,
+            degree,
+            precision,
+            sampled_radius,
+            required_eta,
+        } => {
+            out.u8(10);
+            write_sector(out, fault)?;
+            put_usize(out, *degree)?;
+            out.u64(u64::from(*precision));
+            out.f64(*sampled_radius);
+            out.f64(*required_eta);
+        }
     }
     Ok(())
 }
@@ -13791,6 +14121,25 @@ fn read_uncertified(inp: &mut Get<'_>) -> Result<Uncertified, SiError> {
             argument: inp.f64()?,
         }),
         6 => Ok(Uncertified::Interval(read_mpfr(inp)?)),
+        7 => Ok(Uncertified::FeatureDisabled),
+        8 => Ok(Uncertified::MissingBound(missing_bound_from_tag(
+            inp.u8()?,
+        )?)),
+        9 => Ok(Uncertified::SampledRadius {
+            radius: inp.f64()?,
+            required_eta: inp.f64()?,
+            degree: get_usize(inp)?,
+            precision: u32::try_from(inp.u64()?)
+                .map_err(|_| SiError::runtime("a cold checkpoint MPFR precision overflows u32"))?,
+        }),
+        10 => Ok(Uncertified::Sector {
+            fault: read_sector(inp)?,
+            degree: get_usize(inp)?,
+            precision: u32::try_from(inp.u64()?)
+                .map_err(|_| SiError::runtime("a cold checkpoint MPFR precision overflows u32"))?,
+            sampled_radius: inp.f64()?,
+            required_eta: inp.f64()?,
+        }),
         _ => Err(SiError::runtime(
             "cold checkpoint certificate tag is unknown",
         )),
@@ -15520,7 +15869,6 @@ pub(crate) mod tests {
         Acc1xRefusal, ContinuationFailure, CoupledRefusal, Gamma2Refusal, KrylovRefusal,
         PreconditionerRefusal, PrefactorRefusal, ShapeRefusal, SpdRefusal,
     };
-
     fn same_rows(left: &[Result<ColdRate, SiError>], right: &[Result<ColdRate, SiError>]) -> bool {
         left.len() == right.len()
             && left
@@ -16768,6 +17116,23 @@ pub(crate) mod tests {
             SiError::uncertified(Uncertified::Interval(MpfrChebError::Domain(
                 "an MPFR input is not finite",
             ))),
+            SiError::uncertified(Uncertified::FeatureDisabled),
+            SiError::uncertified(Uncertified::MissingBound(MissingBound::CbeBernsteinHvp)),
+            SiError::uncertified(Uncertified::SampledRadius {
+                radius: 1.0e-8,
+                required_eta: 1.0e-12,
+                degree: 16,
+                precision: 96,
+            }),
+            SiError::uncertified(Uncertified::Sector {
+                fault: MpfrSectorError::Shape(
+                    "the zero-mode shape check requires CoupledWell lengths and returns a shape error",
+                ),
+                degree: 8,
+                precision: 96,
+                sampled_radius: 1.0e-9,
+                required_eta: 1.0e-12,
+            }),
         ]
     }
 

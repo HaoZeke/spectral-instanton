@@ -1,7 +1,7 @@
 //! Typed refusals of the MPFR certificate arithmetic.
 //!
 //! These types carry no MPFR values.
-//! They are compiled whether or not the optional `certify-mpfr` feature is on.
+//! They are compiled whether or not the optional `certify_mpfr` feature is on.
 //! [`crate::error::Uncertified`] embeds them and callers match on their variants.
 
 use std::error::Error;
@@ -46,7 +46,7 @@ impl fmt::Display for MpfrChebError {
 
 impl Error for MpfrChebError {}
 
-/// Sector refusal reserved for a later unit. This change stops at the Chebyshev sample and the Bernstein degree.
+/// Refusal from the interval Störmer sector determinant.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MpfrSectorError {
     Interval(MpfrChebError),

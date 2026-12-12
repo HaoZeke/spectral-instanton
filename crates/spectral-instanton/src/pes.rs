@@ -2,7 +2,27 @@ use std::fmt;
 
 use maryada::IntervalOps;
 
-use crate::error::{ShapeContext, ShapeRefusal, SiError};
+use crate::error::{MissingBound, ShapeContext, ShapeRefusal, SiError, Uncertified};
+
+/// Chirped cosine orbit on a Bernstein ellipse, as binary64 coefficients.
+///
+/// Public because the `Pes` certificate methods name this type.
+/// Re-exported next to [`crate::Pes`].
+#[derive(Clone, Copy, Debug)]
+pub struct BernsteinOrbit<'a> {
+    /// Sum of the semi-axes. Must exceed 1.
+    pub rho: f64,
+    /// Coordinate-major cosine coefficients.
+    pub coeff: &'a [f64],
+    /// Number of finite cosine modes, including mode zero.
+    pub k_count: usize,
+    /// Coordinate count.
+    pub dim: usize,
+    /// Kink centre `θ*` in `(0, π)`.
+    pub theta_star: f64,
+    /// Positive chirp width in `cos θ`.
+    pub sigma: f64,
+}
 
 /// Why a surface returns no Taylor jet.
 #[derive(Debug, Clone)]
@@ -344,6 +364,38 @@ pub trait Pes {
             }
         }
     }
+
+    /// Operator-norm majorant of the Hessian on the Bernstein ellipse.
+    ///
+    /// The default refuses. A surface with a proved bound overrides this.
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        let _ = orbit;
+        Err(SiError::uncertified(Uncertified::MissingBound(
+            MissingBound::OrbitEllipseHvpOrHessian,
+        )))
+    }
+
+    /// Operator-norm bound of the Hessian on the real orbit segment.
+    ///
+    /// The default refuses. A surface with a proved bound overrides this.
+    fn certified_real_hessian_bound(&mut self, orbit: &BernsteinOrbit<'_>) -> Result<f64, SiError> {
+        let _ = orbit;
+        Err(SiError::uncertified(Uncertified::MissingBound(
+            MissingBound::RealSegmentHessian,
+        )))
+    }
+
+    /// Closed-form CoupledWell energy scale used by the MPFR HVP.
+    ///
+    /// The default refuses. [`crate::doublewell::CoupledWell`] returns its scale.
+    fn coupled_well_mpfr_v0(&self) -> Result<f64, SiError> {
+        Err(SiError::uncertified(Uncertified::MissingBound(
+            MissingBound::CoupledWellMpfrHvp,
+        )))
+    }
 }
 
 pub use crate::rigid::{cartesian_rigid_symmetry, RigidSymmetry};
@@ -430,6 +482,21 @@ impl<P: Pes> Pes for FreeCartesian<P> {
             return crate::rigid::periodic_rigid_symmetry(x, masses, self.spatial_dimension);
         }
         crate::rigid::cartesian_rigid_symmetry(x, masses, self.spatial_dimension)
+    }
+
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        self.surface.certified_bernstein_hessian_bound(orbit)
+    }
+
+    fn certified_real_hessian_bound(&mut self, orbit: &BernsteinOrbit<'_>) -> Result<f64, SiError> {
+        self.surface.certified_real_hessian_bound(orbit)
+    }
+
+    fn coupled_well_mpfr_v0(&self) -> Result<f64, SiError> {
+        self.surface.coupled_well_mpfr_v0()
     }
 }
 
@@ -685,6 +752,16 @@ where
 
     fn spatial_dimension(&self) -> Option<usize> {
         self.spatial_dimension
+    }
+
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        let _ = orbit;
+        Err(SiError::uncertified(Uncertified::MissingBound(
+            MissingBound::RgpotBernsteinHvp,
+        )))
     }
 }
 

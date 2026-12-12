@@ -1,29 +1,18 @@
-# Remaining Chebyshev certificate units
+# Remaining Chebyshev certificate work
 
-This branch carries the uncertified-quantity error together with the MPFR Chebyshev sample in `mpfr_cheb.rs`. Degree and remainder sizing lives in `hvp_cheb.rs`. Together they sample a closed-form CoupledWell Hessian-vector product and size a polynomial degree. The determinant stays in a later unit.
+This branch carries the interval Störmer sector determinant in `mpfr_sector.rs`, the Lobatto path in `cold.rs`, and the CoupledWell ellipse majorants in `doublewell.rs`. The returned interval is the finite Neville extrapolant. The continuum remainder stays outside that interval.
 
-`pr27-rnext` and `cheb-hessian-cert` are this same certificate. Ship them as one kit.
+## Still outside this branch
 
-## Sector determinant
-
-Rebuild onto current `develop`. The source tip is `b9762f993b96e78673a2d2471d7f28b2ab77b1b4` on `feat/rnext-r9`, merge-base `000cf88f2bb00a1cf155438eb11beaf07df23e1b`. Apply the edits by hand. `cold.rs` has diverged from that source, and the error enum has moved with it. The surface types have moved as well.
-
-- `crates/spectral-instanton/src/mpfr_sector.rs`
-- The Lobatto path in `cold.rs`, including `cold_ln_kappa_hill`, plus the source edits in `cold/fixed_orbit_tests.rs`, `cold/jacobi.rs`, `cbe.rs`, `doublewell.rs`, `forcegate.rs`, `pes.rs`, `spectral.rs`, `surface.rs`, `test_json.rs`, `lib.rs`, and `examples/chirp_tau_cold_row.rs`
-- The test `cbe_lobatto_refuses_an_unproved_ellipse`. It calls `cold_ln_kappa_hill` and expects `MissingBound::CbeBernsteinHvp`.
-- `MpfrSectorError` and `SectorKind` are already in `mpfr_error.rs`.
-
-Extend `CertifiedQuantity` and `Uncertified`, and add `MissingBound`, with the source variants still missing from this branch. Both enums are `#[non_exhaustive]`. A match outside this crate names the variants it knows and keeps a wildcard arm.
-
-- `Uncertified`: `FeatureDisabled`, `MissingBound`, `SampledRadius`, `RemainderAboveEta`, `DeterminantRadius`, `CertificationBar`, `Sector`
-- `MissingBound`: `CoupledWellMpfrHvp`, `OrbitEllipseHvpOrHessian`, `RealSegmentHessian`, `RgpotBernsteinHvp`, `CbeBernsteinHvp`
-- `CertifiedQuantity`: `SizingBudget`, `SampledHvpRadius`, `SampledHvpRadiusSet`, `LobattoSystem`, `MatchingPoint`, `PanelSchedule`, `PanelCount`, `PairedPanelCount`, `OperationCount`, `BarycentricPrecision`, `PrecisionCount`, `CoupledRealOrbit`, `CoupledEnergyScale`, `CoupledRealHessianBound`, `CoupledBernsteinOrbit`, `ChirpBranchPoint`, `ChirpSpan`, `CoupledOrbitMajorant`, `CoupledHessianMajorant`
+The Python certifiers and the measurement notes below remain to be applied by hand.
 
 `BernsteinEllipse` keeps `rho` private. `LobattoCurvature` keeps its ellipse and tolerance private. Call `BernsteinEllipse::new` or `HillHessian::lobatto`. Read `rho` with `BernsteinEllipse::rho`, and read the Lobatto fields with `LobattoCurvature::ellipse` and `LobattoCurvature::tolerance`.
 
 Keep the same rules: every new public function refuses a non-finite input or output with a specific `SiError`; no `.max(1.0)` floor; no `#[allow]`; no `Instant` and no timing claim; bars are summed; nothing is certified past `1e-4` in `ln kappa`. Tests match specific variants and exact values.
 
-## CoupledWell majorants and the Python certifiers
+## Python certifiers
+
+The CoupledWell majorants live in `doublewell.rs`. These certifier files remain outside this branch.
 
 - `crates/spectral-instanton/src/doublewell/majorant_tests.rs`
 - `certify/certify_hessian_majorants.py`, `certify/data/hessian-majorant-cases.json`, `certify/data/hessian-majorants.out`
