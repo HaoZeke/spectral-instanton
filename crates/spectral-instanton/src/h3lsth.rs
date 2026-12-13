@@ -239,15 +239,22 @@ mod tests {
         }
     }
 
+    // Cartesian masses for the Hessian and the cold rate. The guard runs on
+    // this argument, before either consumer is built.
+    fn cold_rate_masses(atom_mass: [f64; 3]) -> Vec<f64> {
+        let masses: Vec<f64> = atom_mass
+            .into_iter()
+            .flat_map(|mass| [mass, mass, mass])
+            .collect();
+        assert_protium_masses(&masses);
+        masses
+    }
+
     #[test]
     #[should_panic(expected = "misses protium")]
     fn deuterium_on_atom_zero_fails_the_protium_mass_check() {
-        let mut masses = vec![H_MASS; N_DOF];
         let deuterium = 2.01410177811 * AMU;
-        masses[0] = deuterium;
-        masses[1] = deuterium;
-        masses[2] = deuterium;
-        assert_protium_masses(&masses);
+        let _masses = cold_rate_masses([deuterium, H_MASS, H_MASS]);
     }
 
     #[test]
@@ -276,9 +283,8 @@ mod tests {
             .fold(0.0_f64, |peak, component| peak.max(component.abs()));
         assert!(slope < 1.0e-6, "saddle gradient {slope}");
 
+        let masses = cold_rate_masses([H_MASS, H_MASS, H_MASS]);
         let hessian = pes.hessian(&x_ts).expect("saddle hessian");
-        let masses = vec![H_MASS; N_DOF];
-        assert_protium_masses(&masses);
         let mut weighted = hessian;
         for row in 0..N_DOF {
             for column in 0..N_DOF {
