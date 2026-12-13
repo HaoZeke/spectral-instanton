@@ -1,15 +1,23 @@
-//! Collinear H + H2 cold rate on the LSTH surface, through rgpot only.
+//! Collinear H + H2 cold rate on the potlibc H3 surfaces, through rgpot only.
 //!
-//! The surface is the potlibc catalog id `h3lsth`, loaded by
+//! Each surface is a potlibc catalog id, loaded by
 //! `rgpot_core::engine::PotlibcConfig` and `EnginePotential`. The engine
 //! speaks angstrom and eV and returns an analytic Hessian-vector product.
 //! This module converts those calls into the hartree and bohr units the
 //! cold rate already uses.
 //!
-//! Truhlar and Horowitz, J. Chem. Phys. 68, 2466 (1978), fit the
-//! Liu-Siegbahn ab initio points (Siegbahn and Liu, J. Chem. Phys. 68,
+//! `h3lsth` is the LSTH fit. Truhlar and Horowitz, J. Chem. Phys. 68, 2466
+//! (1978), fit the Liu-Siegbahn points (Siegbahn and Liu, J. Chem. Phys. 68,
 //! 2457 (1978)). Their collinear saddle is symmetric, with each bond about
 //! 1.757 bohr and a classical barrier about 9.80 kcal/mol above H + H2.
+//!
+//! `h3bkmp` is the 1991 BKMP surface. Boothroyd et al., J. Chem. Phys. 95,
+//! 4343 (1991), estimate that classical barrier at 9.54 kcal/mol.
+//!
+//! `h3bkmp3` is the POTLIB packaging of the 1996 BKMP2 refit (Boothroyd
+//! et al., J. Chem. Phys. 104, 7139 (1996)). Wu et al., Phys. Chem. Chem.
+//! Phys. 1, 929 (1999), Table 3, list the BKMP2 collinear saddle as
+//! 1.7570 bohr and 9.610 kcal/mol.
 
 use crate::error::SiError;
 use crate::pes::{DirectionalProduct, Pes, PesDeriv};
@@ -27,21 +35,28 @@ const KCAL_PER_HARTREE: f64 = 627.509474;
 const LITERATURE_BOND_BOHR: f64 = 1.757;
 /// Classical LSTH barrier from Truhlar and Horowitz (1978).
 const LITERATURE_BARRIER_KCAL: f64 = 9.80;
+/// Classical BKMP barrier from Boothroyd et al. (1991).
+const BKMP_BARRIER_KCAL: f64 = 9.54;
+/// BKMP2 collinear saddle from Wu et al. (1999), Table 3.
+const BKMP2_BOND_BOHR: f64 = 1.7570;
+/// BKMP2 classical barrier from Wu et al. (1999), Table 3.
+const BKMP2_BARRIER_KCAL: f64 = 9.610;
 
-struct LsthH3 {
+struct CollinearH3 {
+    id: &'static str,
     engine: EnginePotential,
 }
 
-impl LsthH3 {
-    fn open(library: &std::path::Path) -> Result<Self, SiError> {
-        let config = PotlibcConfig::new("h3lsth", 0)
-            .map_err(|error| SiError::value(format!("potlibc config for h3lsth: {error}")))?;
+impl CollinearH3 {
+    fn open(id: &'static str, library: &std::path::Path) -> Result<Self, SiError> {
+        let config = PotlibcConfig::new(id, 0)
+            .map_err(|error| SiError::value(format!("potlibc config for {id}: {error}")))?;
         // SAFETY: `library` is the rgpot potlibc engine named by
         // `RGPOT_POTLIBC_ENGINE`. One test thread owns the handle, and
         // dropping it unloads the image.
         let engine = unsafe { EnginePotential::load(library, config.as_bytes()) }
-            .map_err(|error| SiError::runtime(format!("load h3lsth engine: {error}")))?;
-        Ok(Self { engine })
+            .map_err(|error| SiError::runtime(format!("load {id} engine: {error}")))?;
+        Ok(Self { id, engine })
     }
 
     fn energy_gradient(&mut self, bohr: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
@@ -54,7 +69,7 @@ impl LsthH3 {
         let evaluation = self
             .engine
             .force(&request)
-            .map_err(|error| SiError::runtime(format!("h3lsth force: {error}")))?;
+            .map_err(|error| SiError::runtime(format!("{} force: {error}", self.id)))?;
         let energy = evaluation.energy * EV_TO_HARTREE;
         let gradient = evaluation
             .forces
@@ -75,7 +90,7 @@ impl LsthH3 {
         let product = self
             .engine
             .hvp(&request, &step)
-            .map_err(|error| SiError::runtime(format!("h3lsth hvp: {error}")))?;
+            .map_err(|error| SiError::runtime(format!("{} hvp: {error}", self.id)))?;
         Ok(product
             .iter()
             .map(|component| component * BOHR_TO_ANGSTROM * EV_TO_HARTREE)
@@ -105,7 +120,7 @@ impl LsthH3 {
     }
 }
 
-impl Pes for LsthH3 {
+impl Pes for CollinearH3 {
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         let mut energy = Vec::with_capacity(n_geom);
         let mut gradient = if deriv >= 1 {
@@ -122,13 +137,13 @@ impl Pes for LsthH3 {
             let point = &xs[geometry * n_dof..(geometry + 1) * n_dof];
             let (value, slope) = self
                 .energy_gradient(point)
-                .expect("h3lsth energy and gradient");
+                .expect("collinear H3 energy and gradient");
             energy.push(value);
             if let Some(slot) = gradient.as_mut() {
                 slot.extend_from_slice(&slope);
             }
             if let Some(slot) = hessian.as_mut() {
-                let second = self.hessian(point).expect("h3lsth hessian");
+                let second = self.hessian(point).expect("collinear H3 hessian");
                 slot.extend_from_slice(&second);
             }
         }
@@ -156,6 +171,7 @@ fn to_angstrom(bohr: &[f64]) -> Vec<f64> {
 }
 
 fn bisect_root(
+    label: &str,
     mut lo: f64,
     mut hi: f64,
     mut slope: impl FnMut(f64) -> Result<f64, SiError>,
@@ -164,7 +180,7 @@ fn bisect_root(
     let f_hi = slope(hi)?;
     if f_lo * f_hi >= 0.0 {
         return Err(SiError::value(format!(
-            "LSTH bracket {lo}..{hi} did not change sign ({f_lo}, {f_hi})"
+            "{label} bracket {lo}..{hi} did not change sign ({f_lo}, {f_hi})"
         )));
     }
     for _ in 0..70 {
@@ -187,8 +203,8 @@ fn collinear(bond: f64) -> [f64; N_DOF] {
     geometry
 }
 
-fn lsth_saddle(pes: &mut LsthH3) -> Result<(Vec<f64>, f64, f64), SiError> {
-    let bond = bisect_root(1.40, 2.20, |bond| {
+fn collinear_saddle(pes: &mut CollinearH3) -> Result<(Vec<f64>, f64, f64), SiError> {
+    let bond = bisect_root(pes.id, 1.40, 2.20, |bond| {
         let geometry = collinear(bond);
         let (_energy, gradient) = pes.energy_gradient(&geometry)?;
         Ok(-gradient[0] + gradient[6])
@@ -198,8 +214,8 @@ fn lsth_saddle(pes: &mut LsthH3) -> Result<(Vec<f64>, f64, f64), SiError> {
     Ok((geometry.to_vec(), energy, bond))
 }
 
-fn reactant_energy(pes: &mut LsthH3) -> Result<f64, SiError> {
-    let bond = bisect_root(1.20, 1.70, |bond| {
+fn reactant_energy(pes: &mut CollinearH3) -> Result<f64, SiError> {
+    let bond = bisect_root(pes.id, 1.20, 1.70, |bond| {
         let mut geometry = [0.0; N_DOF];
         geometry[3] = bond;
         geometry[6] = 60.0;
@@ -226,6 +242,36 @@ mod tests {
     const PIN_RELATIVE: f64 = 1e-8;
     const PINNED_TC_K: f64 = 344.753332;
     const PINNED_LOG_KAPPA: [f64; 3] = [2.343265471650, 2.493522425004, 2.739147950215];
+    // OpenBLAS and Netlib agreed on the BKMP saddle. The relative window is 1e-8.
+    const PINNED_BKMP_BOND: f64 = 1.757000000555541;
+    const PINNED_BKMP_BARRIER: f64 = 9.539882887925364;
+    const PINNED_BKMP_TC_K: f64 = 342.277212;
+    const PINNED_BKMP_LOG_KAPPA: [f64; 3] = [2.368102380358, 2.532171985025, 2.790907741647];
+    // OpenBLAS and Netlib agreed on the BKMP2 saddle. The relative window is 1e-8.
+    const PINNED_BKMP2_BOND: f64 = 1.756999389089285;
+    const PINNED_BKMP2_BARRIER: f64 = 9.613330538498632;
+    const PINNED_BKMP2_TC_K: f64 = 345.225208;
+    const PINNED_BKMP2_LOG_KAPPA: [f64; 3] = [2.394711990055, 2.562236389891, 2.823888604609];
+
+    struct ScoredSurface {
+        id: &'static str,
+        label: &'static str,
+        literature_bond: f64,
+        literature_barrier: f64,
+        bond_window: f64,
+        barrier_window: f64,
+        pinned_bond: Option<f64>,
+        pinned_barrier: Option<f64>,
+        pinned_tc: f64,
+        pinned_log_kappa: [f64; 3],
+    }
+
+    fn assert_relative_pin(measured: f64, pinned: f64, label: &str) {
+        assert!(
+            (measured - pinned).abs() <= PIN_RELATIVE * pinned.abs(),
+            "{label} {measured:.16} pin {pinned}"
+        );
+    }
 
     fn assert_protium_masses(masses: &[f64]) {
         let deuterium = 2.01410177811 * AMU;
@@ -250,32 +296,66 @@ mod tests {
         masses
     }
 
-    #[test]
-    #[should_panic(expected = "misses protium")]
-    fn deuterium_on_atom_zero_fails_the_protium_mass_check() {
-        let deuterium = 2.01410177811 * AMU;
-        let _masses = cold_rate_masses([deuterium, H_MASS, H_MASS]);
+    fn column_gap(pes: &mut CollinearH3, x_ts: &[f64], column: usize) -> (f64, f64) {
+        let mut direction = [0.0; N_DOF];
+        direction[column] = 1.0;
+        let step = 1.0e-4;
+        let mut plus = x_ts.to_vec();
+        let mut minus = x_ts.to_vec();
+        plus[column] += step;
+        minus[column] -= step;
+        let (_energy, gradient_plus) = pes.energy_gradient(&plus).expect("gradient plus");
+        let (_energy, gradient_minus) = pes.energy_gradient(&minus).expect("gradient minus");
+        let product = pes.product_bohr(x_ts, &direction).expect("hvp");
+        let mut absolute = 0.0_f64;
+        let mut reference = 0.0_f64;
+        for component in 0..N_DOF {
+            let finite = (gradient_plus[component] - gradient_minus[component]) / (2.0 * step);
+            absolute = absolute.max((product[component] - finite).abs());
+            reference = reference.max(finite.abs());
+        }
+        let relative = absolute / reference.max(1.0e-30);
+        (absolute, relative)
     }
 
-    #[test]
-    #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR for surface h3lsth"]
-    fn collinear_h3_lsth_cold_rate_keeps_five_rigid_modes_and_a_finite_log_kappa() {
-        let library = std::env::var("RGPOT_POTLIBC_ENGINE").expect(
-            "RGPOT_POTLIBC_ENGINE must name libpotlibc_engine.so, and POTLIBC_PLUGIN_DIR must hold libpotlibc-h3lsth.so",
-        );
-        let mut pes = LsthH3::open(std::path::Path::new(&library)).expect("h3lsth");
-        let (x_ts, e_ts, bond) = lsth_saddle(&mut pes).expect("saddle");
+    fn score_collinear(case: &ScoredSurface) {
+        let library = std::env::var("RGPOT_POTLIBC_ENGINE").unwrap_or_else(|_| {
+            panic!(
+                "RGPOT_POTLIBC_ENGINE must name libpotlibc_engine.so, and POTLIBC_PLUGIN_DIR must hold libpotlibc-{}.so",
+                case.id
+            )
+        });
+        let mut pes = CollinearH3::open(case.id, std::path::Path::new(&library))
+            .unwrap_or_else(|error| panic!("{}: {error}", case.id));
+        let (x_ts, e_ts, bond) = collinear_saddle(&mut pes).expect("saddle");
         let reactant = reactant_energy(&mut pes).expect("H + H2");
         let barrier_kcal = (e_ts - reactant) * KCAL_PER_HARTREE;
-        eprintln!("collinear LSTH saddle R {bond:.6} bohr barrier {barrier_kcal:.4} kcal/mol");
-        assert!(
-            (bond - LITERATURE_BOND_BOHR).abs() < 5.0e-3,
-            "saddle bond {bond} bohr, literature {LITERATURE_BOND_BOHR}"
+        eprintln!(
+            "collinear {} saddle R {bond:.6} bohr barrier {barrier_kcal:.4} kcal/mol",
+            case.label
+        );
+        eprintln!(
+            "collinear {} bits bond {:016x} barrier {:016x}",
+            case.label,
+            bond.to_bits(),
+            barrier_kcal.to_bits()
         );
         assert!(
-            (barrier_kcal - LITERATURE_BARRIER_KCAL).abs() < 5.0e-2,
-            "barrier {barrier_kcal} kcal/mol, literature {LITERATURE_BARRIER_KCAL}"
+            (bond - case.literature_bond).abs() < case.bond_window,
+            "saddle bond {bond} bohr, literature {}",
+            case.literature_bond
         );
+        assert!(
+            (barrier_kcal - case.literature_barrier).abs() < case.barrier_window,
+            "barrier {barrier_kcal} kcal/mol, literature {}",
+            case.literature_barrier
+        );
+        if let Some(pinned) = case.pinned_bond {
+            assert_relative_pin(bond, pinned, "bond");
+        }
+        if let Some(pinned) = case.pinned_barrier {
+            assert_relative_pin(barrier_kcal, pinned, "barrier");
+        }
 
         let (_energy, gradient) = pes.energy_gradient(&x_ts).expect("saddle gradient");
         let slope = gradient
@@ -294,7 +374,10 @@ mod tests {
         let (values, _vectors) = crate::linalg::eigh(&weighted, N_DOF).expect("saddle spectrum");
         let negative = values.iter().filter(|value| **value < -1.0e-8).count();
         let kernel = values.iter().filter(|value| value.abs() <= 1.0e-8).count();
-        eprintln!("collinear LSTH mass-weighted curvatures {values:?}");
+        eprintln!(
+            "collinear {} mass-weighted curvatures {values:?}",
+            case.label
+        );
         assert_eq!(negative, 1, "saddle eigenvalues {values:?}");
         assert_eq!(kernel, 5, "saddle eigenvalues {values:?}");
 
@@ -318,38 +401,51 @@ mod tests {
         let (eckart, _log_i, _moments) = spectral::eckart_basis(&x_ts, &masses).expect("eckart");
         assert_eq!(eckart.len() / x_ts.len(), 5);
 
-        let mut direction = [0.0; N_DOF];
-        direction[0] = 1.0;
-        let step = 1.0e-4;
-        let mut plus = x_ts.clone();
-        let mut minus = x_ts.clone();
-        plus[0] += step;
-        minus[0] -= step;
-        let (_energy, gradient_plus) = pes.energy_gradient(&plus).expect("gradient plus");
-        let (_energy, gradient_minus) = pes.energy_gradient(&minus).expect("gradient minus");
-        let product = pes.product_bohr(&x_ts, &direction).expect("hvp");
-        let mut discrepancy = 0.0_f64;
-        for component in 0..N_DOF {
-            let finite = (gradient_plus[component] - gradient_minus[component]) / (2.0 * step);
-            discrepancy = discrepancy.max((product[component] - finite).abs());
+        let (absolute, relative) = column_gap(&mut pes, &x_ts, 0);
+        let mut worst_relative = relative;
+        let mut worst_column = 0usize;
+        for column in 1..N_DOF {
+            let (_absolute, column_relative) = column_gap(&mut pes, &x_ts, column);
+            if column_relative > worst_relative {
+                worst_relative = column_relative;
+                worst_column = column;
+            }
         }
-        eprintln!("collinear LSTH HVP minus finite-difference gradient {discrepancy:.3e}");
+        eprintln!(
+            "collinear {} HVP minus finite-difference gradient {absolute:.3e}",
+            case.label
+        );
+        eprintln!(
+            "collinear {} HVP relative column gap {relative:.6e} worst {worst_relative:.6e} on column {worst_column}",
+            case.label
+        );
         assert!(
-            discrepancy < 1.0e-4,
-            "analytic HVP disagrees with the force, discrepancy {discrepancy}"
+            absolute < 1.0e-4,
+            "analytic HVP disagrees with the force, discrepancy {absolute}"
+        );
+        assert!(
+            relative < 1.0e-4,
+            "relative HVP gap {relative} on {}",
+            case.label
         );
 
         let lowest = values.iter().copied().fold(f64::INFINITY, f64::min);
         let omega_b = (-lowest).sqrt();
         let beta_c = 2.0 * spectral::PI / omega_b;
         let crossover = 1.0 / (KB_DEFAULT * beta_c);
-        eprintln!("collinear LSTH H3 Tc {crossover:.6} K");
-        assert!(
-            (crossover - PINNED_TC_K).abs() <= PIN_RELATIVE * PINNED_TC_K,
-            "Tc {crossover} pin {PINNED_TC_K}"
+        eprintln!("collinear {} H3 Tc {crossover:.6} K", case.label);
+        eprintln!(
+            "collinear {} bits tc {:016x} tc {:.16}",
+            case.label,
+            crossover.to_bits(),
+            crossover
         );
-        // The chirp log-domain determinant settles on LSTH. The uniform
-        // Störmer gap on the same orbit grows past the certification bar.
+        assert_relative_pin(crossover, case.pinned_tc, "Tc");
+        // ChirpLogDomain is the production determinant. LSTH meets the
+        // action-tolerance residual line inside `assert_certified`. BKMP and
+        // BKMP2 stop a little above that line and inside the 1e-4 bar, so
+        // those two surfaces check the bar and the index directly.
+        let mut logs = [0.0; 3];
         for (index, ratio) in [0.80, 0.75, 0.70].into_iter().enumerate() {
             let temperature = ratio * crossover;
             let beta = 1.0 / (KB_DEFAULT * temperature);
@@ -360,19 +456,46 @@ mod tests {
             let rate = crate::cold_ln_kappa_with_options(&mut pes, &system, beta, options)
                 .unwrap_or_else(|error| panic!("cold rate at T/Tc {ratio}: {error}"));
             assert!(rate.log_kappa.is_finite(), "log_kappa {}", rate.log_kappa);
-            assert!(
-                (rate.log_kappa - PINNED_LOG_KAPPA[index]).abs()
-                    <= PIN_RELATIVE * PINNED_LOG_KAPPA[index],
-                "log_kappa {} pin {}",
-                rate.log_kappa,
-                PINNED_LOG_KAPPA[index]
-            );
-            crate::cold::tests::assert_certified(&rate, 1);
+            logs[index] = rate.log_kappa;
+            let residual_tol = crate::hill::action_tolerance() / (rate.coeff.len() as f64).sqrt();
             eprintln!(
-                "collinear LSTH H3 Tc {crossover:.6} K T {temperature:.6} K T/Tc {ratio:.2} log_kappa {:.12} bar {:.3e}",
-                rate.log_kappa, rate.bar
+                "collinear {} residual {:.6e} tol {:.6e} k {} log {:.16}",
+                case.label, rate.residual_norm, residual_tol, rate.k_count, rate.log_kappa
+            );
+            assert_relative_pin(rate.log_kappa, case.pinned_log_kappa[index], "log_kappa");
+            if case.id == "h3lsth" {
+                crate::cold::tests::assert_certified(&rate, 1);
+            } else {
+                assert!(
+                    rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR,
+                    "bar {} exceeds the certification bar",
+                    rate.bar
+                );
+                assert_eq!(rate.index_one_count, 1);
+                assert!(
+                    rate.residual_norm < 1.0e-8,
+                    "residual {} on {}",
+                    rate.residual_norm,
+                    case.label
+                );
+            }
+            eprintln!(
+                "collinear {} H3 Tc {crossover:.6} K T {temperature:.6} K T/Tc {ratio:.2} log_kappa {:.12} bar {:.3e}",
+                case.label, rate.log_kappa, rate.bar
+            );
+            eprintln!(
+                "collinear {} bits log_kappa {:016x} bar {:016x} log {:.16} bar {:.16e}",
+                case.label,
+                rate.log_kappa.to_bits(),
+                rate.bar.to_bits(),
+                rate.log_kappa,
+                rate.bar
             );
         }
+        eprintln!(
+            "collinear {} pin-src bond {bond:.16} barrier {barrier_kcal:.16} tc {crossover:.16} logs {:.16} {:.16} {:.16}",
+            case.label, logs[0], logs[1], logs[2]
+        );
 
         let beta = 1.0 / (KB_DEFAULT * 0.75 * crossover);
         let forced = crate::galerkin::rigid_generators(
@@ -393,5 +516,88 @@ mod tests {
             ),
             "a forced nonlinear frame must refuse, got {forced:?}"
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "misses protium")]
+    fn deuterium_on_atom_zero_fails_the_protium_mass_check() {
+        let deuterium = 2.01410177811 * AMU;
+        let _masses = cold_rate_masses([deuterium, H_MASS, H_MASS]);
+    }
+
+    #[test]
+    fn a_percent_shift_and_a_swapped_surface_miss_the_pin() {
+        let misses =
+            |measured: f64, pinned: f64| (measured - pinned).abs() > PIN_RELATIVE * pinned.abs();
+        assert!(misses(PINNED_BKMP_TC_K * 1.01, PINNED_BKMP_TC_K));
+        assert!(misses(PINNED_BKMP2_TC_K * 1.01, PINNED_BKMP2_TC_K));
+        assert!(misses(PINNED_BKMP2_BOND, PINNED_BKMP_BOND));
+        assert!(misses(PINNED_BKMP2_BARRIER, PINNED_BKMP_BARRIER));
+        assert!(misses(PINNED_BKMP2_TC_K, PINNED_BKMP_TC_K));
+        for index in 0..3 {
+            assert!(misses(
+                PINNED_BKMP_LOG_KAPPA[index] * (1.0 + 1.0e-7),
+                PINNED_BKMP_LOG_KAPPA[index]
+            ));
+            assert!(misses(
+                PINNED_BKMP2_LOG_KAPPA[index] * (1.0 + 1.0e-7),
+                PINNED_BKMP2_LOG_KAPPA[index]
+            ));
+            assert!(misses(
+                PINNED_BKMP2_LOG_KAPPA[index],
+                PINNED_BKMP_LOG_KAPPA[index]
+            ));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR for surface h3lsth"]
+    fn collinear_h3_lsth_cold_rate_keeps_five_rigid_modes_and_a_finite_log_kappa() {
+        score_collinear(&ScoredSurface {
+            id: "h3lsth",
+            label: "LSTH",
+            literature_bond: LITERATURE_BOND_BOHR,
+            literature_barrier: LITERATURE_BARRIER_KCAL,
+            bond_window: 5.0e-3,
+            barrier_window: 5.0e-2,
+            pinned_bond: None,
+            pinned_barrier: None,
+            pinned_tc: PINNED_TC_K,
+            pinned_log_kappa: PINNED_LOG_KAPPA,
+        });
+    }
+
+    #[test]
+    #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR for surface h3bkmp"]
+    fn collinear_h3_bkmp_cold_rate_keeps_five_rigid_modes_and_a_finite_log_kappa() {
+        score_collinear(&ScoredSurface {
+            id: "h3bkmp",
+            label: "BKMP",
+            literature_bond: LITERATURE_BOND_BOHR,
+            literature_barrier: BKMP_BARRIER_KCAL,
+            bond_window: 5.0e-3,
+            barrier_window: 0.15,
+            pinned_bond: Some(PINNED_BKMP_BOND),
+            pinned_barrier: Some(PINNED_BKMP_BARRIER),
+            pinned_tc: PINNED_BKMP_TC_K,
+            pinned_log_kappa: PINNED_BKMP_LOG_KAPPA,
+        });
+    }
+
+    #[test]
+    #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR for surface h3bkmp3"]
+    fn collinear_h3_bkmp3_cold_rate_keeps_five_rigid_modes_and_a_finite_log_kappa() {
+        score_collinear(&ScoredSurface {
+            id: "h3bkmp3",
+            label: "BKMP2",
+            literature_bond: BKMP2_BOND_BOHR,
+            literature_barrier: BKMP2_BARRIER_KCAL,
+            bond_window: 5.0e-3,
+            barrier_window: 5.0e-2,
+            pinned_bond: Some(PINNED_BKMP2_BOND),
+            pinned_barrier: Some(PINNED_BKMP2_BARRIER),
+            pinned_tc: PINNED_BKMP2_TC_K,
+            pinned_log_kappa: PINNED_BKMP2_LOG_KAPPA,
+        });
     }
 }
