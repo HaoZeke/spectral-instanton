@@ -408,6 +408,8 @@ pub use galerkin::{
 
 #[cfg(test)]
 mod failopen_probe;
+#[cfg(test)]
+mod h3lsth;
 
 /// Distance in units in the last place between two finite doubles of the
 /// same sign, for test pins that must hold across BLAS and libm builds.
