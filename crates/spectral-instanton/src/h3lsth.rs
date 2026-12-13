@@ -219,6 +219,36 @@ mod tests {
     use crate::cbe::AMU;
 
     const H_MASS: f64 = 1.00794 * AMU;
+    // OpenBLAS and Netlib printed the same Tc and the same log kappa values.
+    // The certification bars sit near 5.2e-5. A relative window of 1e-8 is
+    // wider than that printed-digit gap and tighter than those bars.
+    // Deuterium (2.01410177811 u) on atom 0 moves Tc by about 18 K.
+    const PIN_RELATIVE: f64 = 1e-8;
+    const PINNED_TC_K: f64 = 344.753332;
+    const PINNED_LOG_KAPPA: [f64; 3] = [2.343265471650, 2.493522425004, 2.739147950215];
+
+    fn assert_protium_masses(masses: &[f64]) {
+        let deuterium = 2.01410177811 * AMU;
+        assert_eq!(masses.len(), N_DOF);
+        for (index, mass) in masses.iter().copied().enumerate() {
+            let atom = index / 3;
+            assert!(
+                (mass - H_MASS).abs() <= 1e-12 * H_MASS,
+                "atom {atom} mass {mass} misses protium {H_MASS}; deuterium is {deuterium}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "misses protium")]
+    fn deuterium_on_atom_zero_fails_the_protium_mass_check() {
+        let mut masses = vec![H_MASS; N_DOF];
+        let deuterium = 2.01410177811 * AMU;
+        masses[0] = deuterium;
+        masses[1] = deuterium;
+        masses[2] = deuterium;
+        assert_protium_masses(&masses);
+    }
 
     #[test]
     #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR for surface h3lsth"]
@@ -247,11 +277,12 @@ mod tests {
         assert!(slope < 1.0e-6, "saddle gradient {slope}");
 
         let hessian = pes.hessian(&x_ts).expect("saddle hessian");
+        let masses = vec![H_MASS; N_DOF];
+        assert_protium_masses(&masses);
         let mut weighted = hessian;
-        let root = H_MASS.sqrt();
         for row in 0..N_DOF {
             for column in 0..N_DOF {
-                weighted[row * N_DOF + column] /= root * root;
+                weighted[row * N_DOF + column] /= masses[row].sqrt() * masses[column].sqrt();
             }
         }
         let (values, _vectors) = crate::linalg::eigh(&weighted, N_DOF).expect("saddle spectrum");
@@ -261,7 +292,6 @@ mod tests {
         assert_eq!(negative, 1, "saddle eigenvalues {values:?}");
         assert_eq!(kernel, 5, "saddle eigenvalues {values:?}");
 
-        let masses = vec![H_MASS; N_DOF];
         let system = crate::ColdSystem {
             masses: &masses,
             x_ts: &x_ts,
@@ -308,16 +338,29 @@ mod tests {
         let beta_c = 2.0 * spectral::PI / omega_b;
         let crossover = 1.0 / (KB_DEFAULT * beta_c);
         eprintln!("collinear LSTH H3 Tc {crossover:.6} K");
+        assert!(
+            (crossover - PINNED_TC_K).abs() <= PIN_RELATIVE * PINNED_TC_K,
+            "Tc {crossover} pin {PINNED_TC_K}"
+        );
         // The chirp log-domain determinant settles on LSTH. The uniform
         // Störmer gap on the same orbit grows past the certification bar.
-        for ratio in [0.80, 0.75, 0.70] {
+        for (index, ratio) in [0.80, 0.75, 0.70].into_iter().enumerate() {
             let temperature = ratio * crossover;
             let beta = 1.0 / (KB_DEFAULT * temperature);
-            let mut options = crate::ColdOptions::default();
-            options.determinant = crate::ColdDeterminant::ChirpLogDomain;
+            let options = crate::ColdOptions {
+                determinant: crate::ColdDeterminant::ChirpLogDomain,
+                ..crate::ColdOptions::default()
+            };
             let rate = crate::cold_ln_kappa_with_options(&mut pes, &system, beta, options)
                 .unwrap_or_else(|error| panic!("cold rate at T/Tc {ratio}: {error}"));
             assert!(rate.log_kappa.is_finite(), "log_kappa {}", rate.log_kappa);
+            assert!(
+                (rate.log_kappa - PINNED_LOG_KAPPA[index]).abs()
+                    <= PIN_RELATIVE * PINNED_LOG_KAPPA[index],
+                "log_kappa {} pin {}",
+                rate.log_kappa,
+                PINNED_LOG_KAPPA[index]
+            );
             crate::cold::tests::assert_certified(&rate, 1);
             eprintln!(
                 "collinear LSTH H3 Tc {crossover:.6} K T {temperature:.6} K T/Tc {ratio:.2} log_kappa {:.12} bar {:.3e}",
