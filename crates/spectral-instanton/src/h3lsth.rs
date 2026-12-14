@@ -246,12 +246,20 @@ mod tests {
     const PINNED_BKMP_BOND: f64 = 1.757000000555541;
     const PINNED_BKMP_BARRIER: f64 = 9.539882887925364;
     const PINNED_BKMP_TC_K: f64 = 342.277212;
-    const PINNED_BKMP_LOG_KAPPA: [f64; 3] = [2.368102380358, 2.532171985025, 2.790907741647];
+    const PINNED_BKMP_LOG_KAPPA: [f64; 3] = [2.368102381965, 2.532171985025, 2.790907741647];
     // OpenBLAS and Netlib agreed on the BKMP2 saddle. The relative window is 1e-8.
     const PINNED_BKMP2_BOND: f64 = 1.756999389089285;
     const PINNED_BKMP2_BARRIER: f64 = 9.613330538498632;
     const PINNED_BKMP2_TC_K: f64 = 345.225208;
-    const PINNED_BKMP2_LOG_KAPPA: [f64; 3] = [2.394711990055, 2.562236389891, 2.823888604609];
+    const PINNED_BKMP2_LOG_KAPPA: [f64; 3] = [2.394711991171, 2.562236389891, 2.823888604609];
+    // At T/Tc 0.80 the default march accepts on the projected residual.
+    // With 432 coefficients the strict line is 2.405626e-9. BKMP's
+    // unprojected residual there is 3.996692e-9. BKMP2's is 3.033707e-9.
+    // `slope_rung` proposes the next native rung after that test has
+    // passed. Both orbits stay at 48 cosines, and Newton on the raised
+    // rung leaves BKMP at 5.618028e-11 and BKMP2 at 6.497552e-11.
+    // Colder ratios already meet `assert_certified` on the default
+    // options, as does LSTH at every pinned temperature.
 
     struct ScoredSurface {
         id: &'static str,
@@ -296,6 +304,43 @@ mod tests {
         masses
     }
 
+    fn protium_masses() -> Vec<f64> {
+        cold_rate_masses([H_MASS, H_MASS, H_MASS])
+    }
+
+    fn pin_misses(measured: f64, pinned: f64) -> bool {
+        (measured - pinned).abs() > PIN_RELATIVE * pinned.abs()
+    }
+
+    fn open_surface(id: &'static str) -> CollinearH3 {
+        let library = std::env::var("RGPOT_POTLIBC_ENGINE").unwrap_or_else(|_| {
+            panic!(
+                "RGPOT_POTLIBC_ENGINE must name libpotlibc_engine.so, and POTLIBC_PLUGIN_DIR must hold libpotlibc-{id}.so"
+            )
+        });
+        CollinearH3::open(id, std::path::Path::new(&library))
+            .unwrap_or_else(|error| panic!("{id}: {error}"))
+    }
+
+    fn saddle_certificate(case: &ScoredSurface, masses: &[f64]) -> (f64, f64, f64) {
+        let mut pes = open_surface(case.id);
+        let (x_ts, e_ts, bond) = collinear_saddle(&mut pes).expect("saddle");
+        let reactant = reactant_energy(&mut pes).expect("H + H2");
+        let barrier_kcal = (e_ts - reactant) * KCAL_PER_HARTREE;
+        let hessian = pes.hessian(&x_ts).expect("saddle hessian");
+        let mut weighted = hessian;
+        for row in 0..N_DOF {
+            for column in 0..N_DOF {
+                weighted[row * N_DOF + column] /= masses[row].sqrt() * masses[column].sqrt();
+            }
+        }
+        let (values, _vectors) = crate::linalg::eigh(&weighted, N_DOF).expect("saddle spectrum");
+        let lowest = values.iter().copied().fold(f64::INFINITY, f64::min);
+        let omega_b = (-lowest).sqrt();
+        let crossover = 1.0 / (KB_DEFAULT * 2.0 * spectral::PI / omega_b);
+        (bond, barrier_kcal, crossover)
+    }
+
     fn column_gap(pes: &mut CollinearH3, x_ts: &[f64], column: usize) -> (f64, f64) {
         let mut direction = [0.0; N_DOF];
         direction[column] = 1.0;
@@ -319,14 +364,7 @@ mod tests {
     }
 
     fn score_collinear(case: &ScoredSurface) {
-        let library = std::env::var("RGPOT_POTLIBC_ENGINE").unwrap_or_else(|_| {
-            panic!(
-                "RGPOT_POTLIBC_ENGINE must name libpotlibc_engine.so, and POTLIBC_PLUGIN_DIR must hold libpotlibc-{}.so",
-                case.id
-            )
-        });
-        let mut pes = CollinearH3::open(case.id, std::path::Path::new(&library))
-            .unwrap_or_else(|error| panic!("{}: {error}", case.id));
+        let mut pes = open_surface(case.id);
         let (x_ts, e_ts, bond) = collinear_saddle(&mut pes).expect("saddle");
         let reactant = reactant_energy(&mut pes).expect("H + H2");
         let barrier_kcal = (e_ts - reactant) * KCAL_PER_HARTREE;
@@ -334,12 +372,14 @@ mod tests {
             "collinear {} saddle R {bond:.6} bohr barrier {barrier_kcal:.4} kcal/mol",
             case.label
         );
-        eprintln!(
-            "collinear {} bits bond {:016x} barrier {:016x}",
-            case.label,
-            bond.to_bits(),
-            barrier_kcal.to_bits()
-        );
+        if std::env::var_os("SI_PIN_DUMP").is_some() {
+            eprintln!(
+                "collinear {} bits bond {:016x} barrier {:016x}",
+                case.label,
+                bond.to_bits(),
+                barrier_kcal.to_bits()
+            );
+        }
         assert!(
             (bond - case.literature_bond).abs() < case.bond_window,
             "saddle bond {bond} bohr, literature {}",
@@ -363,7 +403,7 @@ mod tests {
             .fold(0.0_f64, |peak, component| peak.max(component.abs()));
         assert!(slope < 1.0e-6, "saddle gradient {slope}");
 
-        let masses = cold_rate_masses([H_MASS, H_MASS, H_MASS]);
+        let masses = protium_masses();
         let hessian = pes.hessian(&x_ts).expect("saddle hessian");
         let mut weighted = hessian;
         for row in 0..N_DOF {
@@ -434,68 +474,66 @@ mod tests {
         let beta_c = 2.0 * spectral::PI / omega_b;
         let crossover = 1.0 / (KB_DEFAULT * beta_c);
         eprintln!("collinear {} H3 Tc {crossover:.6} K", case.label);
-        eprintln!(
-            "collinear {} bits tc {:016x} tc {:.16}",
-            case.label,
-            crossover.to_bits(),
-            crossover
-        );
+        if std::env::var_os("SI_PIN_DUMP").is_some() {
+            eprintln!(
+                "collinear {} bits tc {:016x} tc {:.16}",
+                case.label,
+                crossover.to_bits(),
+                crossover
+            );
+        }
         assert_relative_pin(crossover, case.pinned_tc, "Tc");
-        // ChirpLogDomain is the production determinant. LSTH meets the
-        // action-tolerance residual line inside `assert_certified`. BKMP and
-        // BKMP2 stop a little above that line and inside the 1e-4 bar, so
-        // those two surfaces check the bar and the index directly.
+        // ChirpLogDomain is the production determinant. Every surface
+        // calls `assert_certified` unchanged. BKMP and BKMP2 set
+        // `slope_rung` at T/Tc 0.80 so the unprojected residual meets
+        // that line. See the note above the log-kappa pins.
         let mut logs = [0.0; 3];
         for (index, ratio) in [0.80, 0.75, 0.70].into_iter().enumerate() {
             let temperature = ratio * crossover;
             let beta = 1.0 / (KB_DEFAULT * temperature);
             let options = crate::ColdOptions {
                 determinant: crate::ColdDeterminant::ChirpLogDomain,
+                slope_rung: case.id != "h3lsth" && index == 0,
                 ..crate::ColdOptions::default()
             };
             let rate = crate::cold_ln_kappa_with_options(&mut pes, &system, beta, options)
                 .unwrap_or_else(|error| panic!("cold rate at T/Tc {ratio}: {error}"));
             assert!(rate.log_kappa.is_finite(), "log_kappa {}", rate.log_kappa);
             logs[index] = rate.log_kappa;
-            let residual_tol = crate::hill::action_tolerance() / (rate.coeff.len() as f64).sqrt();
+            let line = crate::hill::action_tolerance() / (rate.coeff.len() as f64).sqrt();
             eprintln!(
-                "collinear {} residual {:.6e} tol {:.6e} k {} log {:.16}",
-                case.label, rate.residual_norm, residual_tol, rate.k_count, rate.log_kappa
+                "collinear {} residual {:.6e} contraction {:.6e} line {:.6e} k {} n {} log {:.16}",
+                case.label,
+                rate.residual_norm,
+                rate.contraction_diagnostic,
+                line,
+                rate.k_count,
+                rate.coeff.len(),
+                rate.log_kappa
             );
             assert_relative_pin(rate.log_kappa, case.pinned_log_kappa[index], "log_kappa");
-            if case.id == "h3lsth" {
-                crate::cold::tests::assert_certified(&rate, 1);
-            } else {
-                assert!(
-                    rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR,
-                    "bar {} exceeds the certification bar",
-                    rate.bar
-                );
-                assert_eq!(rate.index_one_count, 1);
-                assert!(
-                    rate.residual_norm < 1.0e-8,
-                    "residual {} on {}",
-                    rate.residual_norm,
-                    case.label
-                );
-            }
+            crate::cold::tests::assert_certified(&rate, 1);
             eprintln!(
                 "collinear {} H3 Tc {crossover:.6} K T {temperature:.6} K T/Tc {ratio:.2} log_kappa {:.12} bar {:.3e}",
                 case.label, rate.log_kappa, rate.bar
             );
+            if std::env::var_os("SI_PIN_DUMP").is_some() {
+                eprintln!(
+                    "collinear {} bits log_kappa {:016x} bar {:016x} log {:.16} bar {:.16e}",
+                    case.label,
+                    rate.log_kappa.to_bits(),
+                    rate.bar.to_bits(),
+                    rate.log_kappa,
+                    rate.bar
+                );
+            }
+        }
+        if std::env::var_os("SI_PIN_DUMP").is_some() {
             eprintln!(
-                "collinear {} bits log_kappa {:016x} bar {:016x} log {:.16} bar {:.16e}",
-                case.label,
-                rate.log_kappa.to_bits(),
-                rate.bar.to_bits(),
-                rate.log_kappa,
-                rate.bar
+                "collinear {} pin-src bond {bond:.16} barrier {barrier_kcal:.16} tc {crossover:.16} logs {:.16} {:.16} {:.16}",
+                case.label, logs[0], logs[1], logs[2]
             );
         }
-        eprintln!(
-            "collinear {} pin-src bond {bond:.16} barrier {barrier_kcal:.16} tc {crossover:.16} logs {:.16} {:.16} {:.16}",
-            case.label, logs[0], logs[1], logs[2]
-        );
 
         let beta = 1.0 / (KB_DEFAULT * 0.75 * crossover);
         let forced = crate::galerkin::rigid_generators(
@@ -525,35 +563,8 @@ mod tests {
         let _masses = cold_rate_masses([deuterium, H_MASS, H_MASS]);
     }
 
-    #[test]
-    fn a_percent_shift_and_a_swapped_surface_miss_the_pin() {
-        let misses =
-            |measured: f64, pinned: f64| (measured - pinned).abs() > PIN_RELATIVE * pinned.abs();
-        assert!(misses(PINNED_BKMP_TC_K * 1.01, PINNED_BKMP_TC_K));
-        assert!(misses(PINNED_BKMP2_TC_K * 1.01, PINNED_BKMP2_TC_K));
-        assert!(misses(PINNED_BKMP2_BOND, PINNED_BKMP_BOND));
-        assert!(misses(PINNED_BKMP2_BARRIER, PINNED_BKMP_BARRIER));
-        assert!(misses(PINNED_BKMP2_TC_K, PINNED_BKMP_TC_K));
-        for index in 0..3 {
-            assert!(misses(
-                PINNED_BKMP_LOG_KAPPA[index] * (1.0 + 1.0e-7),
-                PINNED_BKMP_LOG_KAPPA[index]
-            ));
-            assert!(misses(
-                PINNED_BKMP2_LOG_KAPPA[index] * (1.0 + 1.0e-7),
-                PINNED_BKMP2_LOG_KAPPA[index]
-            ));
-            assert!(misses(
-                PINNED_BKMP2_LOG_KAPPA[index],
-                PINNED_BKMP_LOG_KAPPA[index]
-            ));
-        }
-    }
-
-    #[test]
-    #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR for surface h3lsth"]
-    fn collinear_h3_lsth_cold_rate_keeps_five_rigid_modes_and_a_finite_log_kappa() {
-        score_collinear(&ScoredSurface {
+    fn lsth_case() -> ScoredSurface {
+        ScoredSurface {
             id: "h3lsth",
             label: "LSTH",
             literature_bond: LITERATURE_BOND_BOHR,
@@ -564,13 +575,11 @@ mod tests {
             pinned_barrier: None,
             pinned_tc: PINNED_TC_K,
             pinned_log_kappa: PINNED_LOG_KAPPA,
-        });
+        }
     }
 
-    #[test]
-    #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR for surface h3bkmp"]
-    fn collinear_h3_bkmp_cold_rate_keeps_five_rigid_modes_and_a_finite_log_kappa() {
-        score_collinear(&ScoredSurface {
+    fn bkmp_case() -> ScoredSurface {
+        ScoredSurface {
             id: "h3bkmp",
             label: "BKMP",
             literature_bond: LITERATURE_BOND_BOHR,
@@ -581,13 +590,11 @@ mod tests {
             pinned_barrier: Some(PINNED_BKMP_BARRIER),
             pinned_tc: PINNED_BKMP_TC_K,
             pinned_log_kappa: PINNED_BKMP_LOG_KAPPA,
-        });
+        }
     }
 
-    #[test]
-    #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR for surface h3bkmp3"]
-    fn collinear_h3_bkmp3_cold_rate_keeps_five_rigid_modes_and_a_finite_log_kappa() {
-        score_collinear(&ScoredSurface {
+    fn bkmp2_case() -> ScoredSurface {
+        ScoredSurface {
             id: "h3bkmp3",
             label: "BKMP2",
             literature_bond: BKMP2_BOND_BOHR,
@@ -598,6 +605,77 @@ mod tests {
             pinned_barrier: Some(PINNED_BKMP2_BARRIER),
             pinned_tc: PINNED_BKMP2_TC_K,
             pinned_log_kappa: PINNED_BKMP2_LOG_KAPPA,
-        });
+        }
+    }
+
+    #[test]
+    fn a_percent_shift_and_a_swapped_surface_miss_the_pin() {
+        let masses = protium_masses();
+        assert_eq!(masses, vec![H_MASS; N_DOF]);
+        assert!(pin_misses(PINNED_BKMP_TC_K * 1.01, PINNED_BKMP_TC_K));
+        assert!(pin_misses(PINNED_BKMP2_TC_K * 1.01, PINNED_BKMP2_TC_K));
+        assert!(pin_misses(PINNED_BKMP2_BOND, PINNED_BKMP_BOND));
+        assert!(pin_misses(PINNED_BKMP2_BARRIER, PINNED_BKMP_BARRIER));
+        assert!(pin_misses(PINNED_BKMP2_TC_K, PINNED_BKMP_TC_K));
+        for index in 0..3 {
+            assert!(pin_misses(
+                PINNED_BKMP_LOG_KAPPA[index] * (1.0 + 1.0e-7),
+                PINNED_BKMP_LOG_KAPPA[index]
+            ));
+            assert!(pin_misses(
+                PINNED_BKMP2_LOG_KAPPA[index] * (1.0 + 1.0e-7),
+                PINNED_BKMP2_LOG_KAPPA[index]
+            ));
+            assert!(pin_misses(
+                PINNED_BKMP2_LOG_KAPPA[index],
+                PINNED_BKMP_LOG_KAPPA[index]
+            ));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR"]
+    fn a_swapped_plugin_and_a_shifted_mass_miss_the_pin() {
+        let bkmp = bkmp_case();
+        let masses = protium_masses();
+        let (bond, barrier, tc) = saddle_certificate(&bkmp, &masses);
+        assert_relative_pin(bond, PINNED_BKMP_BOND, "bond");
+        assert_relative_pin(barrier, PINNED_BKMP_BARRIER, "barrier");
+        assert_relative_pin(tc, PINNED_BKMP_TC_K, "Tc");
+
+        let mut swapped = bkmp_case();
+        swapped.id = "h3bkmp3";
+        let (bond, barrier, tc) = saddle_certificate(&swapped, &masses);
+        assert!(
+            pin_misses(bond, PINNED_BKMP_BOND),
+            "swapped plugin bond {bond}"
+        );
+        assert!(
+            pin_misses(barrier, PINNED_BKMP_BARRIER),
+            "swapped plugin barrier {barrier}"
+        );
+        assert!(pin_misses(tc, PINNED_BKMP_TC_K), "swapped plugin Tc {tc}");
+
+        let heavy = vec![H_MASS * 1.01; N_DOF];
+        let (_bond, _barrier, tc) = saddle_certificate(&bkmp, &heavy);
+        assert!(pin_misses(tc, PINNED_BKMP_TC_K), "shifted mass Tc {tc}");
+    }
+
+    #[test]
+    #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR for surface h3lsth"]
+    fn collinear_h3_lsth_cold_rate_keeps_five_rigid_modes_and_a_finite_log_kappa() {
+        score_collinear(&lsth_case());
+    }
+
+    #[test]
+    #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR for surface h3bkmp"]
+    fn collinear_h3_bkmp_cold_rate_keeps_five_rigid_modes_and_a_finite_log_kappa() {
+        score_collinear(&bkmp_case());
+    }
+
+    #[test]
+    #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR for surface h3bkmp3"]
+    fn collinear_h3_bkmp3_cold_rate_keeps_five_rigid_modes_and_a_finite_log_kappa() {
+        score_collinear(&bkmp2_case());
     }
 }
