@@ -661,6 +661,98 @@ mod tests {
         assert!(pin_misses(tc, PINNED_BKMP_TC_K), "shifted mass Tc {tc}");
     }
 
+    fn try_cold_rate(
+        id: &'static str,
+        options: crate::ColdOptions<'_>,
+    ) -> Result<crate::ColdRate, SiError> {
+        let mut pes = open_surface(id);
+        let (x_ts, e_ts, _bond) = collinear_saddle(&mut pes).expect("saddle");
+        let masses = protium_masses();
+        let hessian = pes.hessian(&x_ts).expect("saddle hessian");
+        let mut weighted = hessian;
+        for row in 0..N_DOF {
+            for column in 0..N_DOF {
+                weighted[row * N_DOF + column] /= masses[row].sqrt() * masses[column].sqrt();
+            }
+        }
+        let (values, _vectors) = crate::linalg::eigh(&weighted, N_DOF).expect("saddle spectrum");
+        let lowest = values.iter().copied().fold(f64::INFINITY, f64::min);
+        let omega_b = (-lowest).sqrt();
+        let crossover = 1.0 / (KB_DEFAULT * 2.0 * spectral::PI / omega_b);
+        let beta = 1.0 / (KB_DEFAULT * 0.80 * crossover);
+        let system = crate::ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: true,
+            periodic: false,
+        };
+        crate::cold_ln_kappa_with_options(&mut pes, &system, beta, options)
+    }
+
+    fn default_cold_rate(id: &'static str) -> crate::ColdRate {
+        // ChirpLogDomain is the production determinant of the pinned rates.
+        // `slope_rung` and `strict` stay false.
+        let options = crate::ColdOptions {
+            determinant: crate::ColdDeterminant::ChirpLogDomain,
+            ..crate::ColdOptions::default()
+        };
+        assert!(!options.certify.strict);
+        assert!(!options.slope_rung);
+        try_cold_rate(id, options).unwrap_or_else(|error| panic!("{id} default rate: {error}"))
+    }
+
+    #[test]
+    #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR"]
+    fn default_options_return_an_ok_rate_outside_assert_certified() {
+        for id in ["h3bkmp", "h3bkmp3"] {
+            let rate = default_cold_rate(id);
+            assert!(
+                rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR,
+                "{id} bar {}",
+                rate.bar
+            );
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::cold::tests::assert_certified(&rate, 1);
+            }));
+            let payload = failed.expect_err("assert_certified accepts the default rate");
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            assert!(
+                message.contains("residual"),
+                "{id} certification panic: {message}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR"]
+    fn uniform_stormer_on_bkmp_at_0_80_returns_the_sector_refusal() {
+        // `ColdOptions::default()` keeps UniformStormer.
+        // On BKMP at T/Tc 0.80 the sector extrapolation returns Err.
+        let options = crate::ColdOptions::default();
+        assert!(!options.certify.strict);
+        assert!(!options.slope_rung);
+        assert!(matches!(
+            options.determinant,
+            crate::ColdDeterminant::UniformStormer
+        ));
+        let error = try_cold_rate("h3bkmp", options).expect_err("uniform stormer returns a rate");
+        match error {
+            SiError::Runtime(message) => {
+                assert!(
+                    message.contains("the sector extrapolation stopped converging"),
+                    "{message}"
+                );
+                assert!(message.contains("tolerance 5.000e-5"), "{message}");
+            }
+            other => panic!("uniform stormer refusal {other}"),
+        }
+    }
+
     #[test]
     #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR for surface h3lsth"]
     fn collinear_h3_lsth_cold_rate_keeps_five_rigid_modes_and_a_finite_log_kappa() {

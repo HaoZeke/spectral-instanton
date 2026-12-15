@@ -313,6 +313,10 @@ pub struct ColdOptions<'trace> {
     /// only in the direction of a larger rung. An unstable slope holds the
     /// rung the residual test accepted. The default leaves that test in
     /// charge of every rung.
+    /// That march accepts the projected residual against `5e-5 / sqrt(n)`, one
+    /// thousand times the strict line `5e-8 / sqrt(n)`.
+    /// A certified rate sets this flag or [`CertifyOptions::strict`] and calls
+    /// `assert_certified`.
     pub slope_rung: bool,
     /// Fluctuation-sector propagator. The production default remains the
     /// uniform Störmer/Neville path.
@@ -425,6 +429,10 @@ pub struct CertifyOptions {
     /// Use `action_tolerance()`, contraction certification, and the precise
     /// sector determinant. The default preserves the production frame
     /// schedule and counters.
+    /// The default value is false.
+    /// The march then accepts the projected residual against `5e-5 / sqrt(n)`,
+    /// one thousand times the strict line `5e-8 / sqrt(n)`.
+    /// `finish` refuses any bar above `1e-4`.
     pub strict: bool,
     /// Count the half-period Jacobi spectral flow beside the projected index.
     ///
@@ -5213,6 +5221,17 @@ pub fn cold_ln_kappa<P: Pes>(
 
 /// [`cold_ln_kappa`] with controls for the cold orbit basis and strict
 /// certification opt-in.
+///
+/// [`CertifyOptions::strict`] and [`ColdOptions::slope_rung`] both default
+/// to false.
+/// The march then accepts the projected residual against `5e-5 / sqrt(n)`,
+/// one thousand times the strict line `5e-8 / sqrt(n)`.
+/// The returned rate is that loose march.
+/// `validate_cold_bar` refuses a sum above `1e-4`.
+/// `finish` adds the saddle spectrum bar and refuses that total above
+/// `1e-4`.
+/// Callers that need a certified rate set
+/// [`ColdOptions::slope_rung`] or [`CertifyOptions::strict`] and call `assert_certified`.
 pub fn cold_ln_kappa_with_options<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -10676,18 +10695,7 @@ fn finish<P: Pes>(pes: &mut P, params: FinishParams<'_, '_>) -> Result<ColdRate,
         .as_ref()
         .map_or(0.0, |verified| verified.tolerance);
     let bar = validate_cold_bar(det_bar, orbit_bar, roundoff_bar, symmetry_bar, strict)?;
-    if !(spectrum_bar.is_finite() && spectrum_bar >= 0.0) {
-        return Err(SiError::runtime(
-            "the saddle spectrum bar is not a finite non-negative number",
-        ));
-    }
-    let bar = bar + spectrum_bar;
-    if bar > crate::hill::LN_KAPPA_CERTIFICATION_BAR {
-        return Err(SiError::runtime(format!(
-            "cold ln kappa bar {bar:.6e} exceeds certification bar {:.6e}",
-            crate::hill::LN_KAPPA_CERTIFICATION_BAR
-        )));
-    }
+    let bar = summed_certification_bar(bar, spectrum_bar)?;
     let hvps = saddle
         .products
         .checked_add(orbit_hvps)
@@ -10871,6 +10879,24 @@ fn molecular_log_rot(
         }
     };
     rotational_piece(&avg, average_bar, transition, nonlinear_transition_log)
+}
+
+/// Add the saddle spectrum bar and refuse a total above the certification
+/// line.
+fn summed_certification_bar(validated: f64, spectrum_bar: f64) -> Result<f64, SiError> {
+    if !(spectrum_bar.is_finite() && spectrum_bar >= 0.0) {
+        return Err(SiError::runtime(
+            "the saddle spectrum bar is not a finite non-negative number",
+        ));
+    }
+    let bar = validated + spectrum_bar;
+    if bar > crate::hill::LN_KAPPA_CERTIFICATION_BAR {
+        return Err(SiError::runtime(format!(
+            "cold ln kappa bar {bar:.6e} exceeds certification bar {:.6e}",
+            crate::hill::LN_KAPPA_CERTIFICATION_BAR
+        )));
+    }
+    Ok(bar)
 }
 
 fn validate_cold_bar(
@@ -24926,6 +24952,49 @@ pub(crate) mod tests {
             rate.contraction_diagnostic
         );
         assert_eq!(rate.index_one_count, index);
+    }
+
+    #[test]
+    fn a_bar_above_1e_4_is_refused_at_both_gates() {
+        let line = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+        assert_eq!(line, 1.0e-4);
+        let just_above = 1.0e-4 + 1.0e-10;
+        let just_below = 1.0e-4 - 1.0e-10;
+
+        let over_sum = validate_cold_bar(just_above, 0.0, 0.0, 0.0, false);
+        assert!(
+            matches!(
+                &over_sum,
+                Err(SiError::Runtime(message)) if message.contains("exceeds certification bar")
+            ),
+            "validate_cold_bar {over_sum:?}"
+        );
+        let at_sum = validate_cold_bar(1.0e-4, 0.0, 0.0, 0.0, false).expect("sum at 1e-4");
+        assert_eq!(at_sum, line);
+        let under_sum =
+            validate_cold_bar(just_below, 0.0, 0.0, 0.0, false).expect("sum under 1e-4");
+        assert!(under_sum < line);
+
+        let over_total = summed_certification_bar(at_sum, 1.0e-10);
+        assert!(
+            matches!(
+                &over_total,
+                Err(SiError::Runtime(message)) if message.contains("exceeds certification bar")
+            ),
+            "summed_certification_bar {over_total:?}"
+        );
+        let at_total = summed_certification_bar(at_sum, 0.0).expect("total at 1e-4");
+        assert_eq!(at_total, line);
+        let under_total =
+            summed_certification_bar(under_sum, 0.0).expect("spectrum bar inside the line");
+        assert!(under_total < line);
+    }
+
+    #[test]
+    fn the_default_march_allowance_is_5e_5() {
+        assert_eq!(cold_budget_half(), 5.0e-5);
+        assert_eq!(march_tolerance(false), 5.0e-5);
+        assert_eq!(march_tolerance(true), 5.0e-8);
     }
 
     fn assert_referee(rate: &ColdRate, referee: f64, index: usize) {
