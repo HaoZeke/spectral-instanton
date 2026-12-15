@@ -24997,6 +24997,48 @@ pub(crate) mod tests {
         assert_eq!(march_tolerance(true), 5.0e-8);
     }
 
+    #[test]
+    fn the_loose_default_bar_scales_as_5e_5_over_sqrt_n() {
+        let allowance = march_tolerance(false);
+        assert_eq!(allowance, 5.0e-5);
+        let mut previous = f64::INFINITY;
+        for coefficients in [1usize, 432usize] {
+            let target = tightened_seed_target(allowance, coefficients);
+            let expected = 5.0e-5 / (coefficients as f64).sqrt();
+            assert_eq!(target.to_bits(), expected.to_bits(), "n {coefficients}");
+            assert!(target < previous, "n {coefficients}");
+            previous = target;
+        }
+    }
+
+    #[test]
+    fn a_marched_orbit_meets_the_loose_residual_bar() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let mut pes = CoupledWell::new(1.0);
+        let x_ts = vec![0.0, 0.0];
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let beta = 1.0 / (spectral::KB_DEFAULT * 450.0);
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let orbit = cold_orbit(
+            &mut pes,
+            &system,
+            beta,
+            ColdOptions::default(),
+            ColdPreconditioner::Saddle,
+        )?;
+        let coefficients = orbit.point.coeff.len();
+        let tol = march_tolerance(false);
+        let target = tightened_seed_target(tol, coefficients);
+        assert!(fine_residual_in_bar(inf_norm(&orbit.local.rq)?, target));
+        Ok(())
+    }
+
     fn assert_referee(rate: &ColdRate, referee: f64, index: usize) {
         let distance = (rate.log_kappa - referee).abs();
         assert!(
