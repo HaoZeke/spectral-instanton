@@ -315,8 +315,7 @@ pub struct ColdOptions<'trace> {
     /// charge of every rung.
     /// That march accepts the projected residual against `5e-5 / sqrt(n)`, one
     /// thousand times the strict line `5e-8 / sqrt(n)`.
-    /// A certified rate sets this flag or [`CertifyOptions::strict`] and calls
-    /// `assert_certified`.
+    /// A certified rate sets this flag or [`CertifyOptions::strict`].
     pub slope_rung: bool,
     /// Fluctuation-sector propagator. The production default remains the
     /// uniform Störmer/Neville path.
@@ -5230,8 +5229,8 @@ pub fn cold_ln_kappa<P: Pes>(
 /// `validate_cold_bar` refuses a sum above `1e-4`.
 /// `finish` adds the saddle spectrum bar and refuses that total above
 /// `1e-4`.
-/// Callers that need a certified rate set
-/// [`ColdOptions::slope_rung`] or [`CertifyOptions::strict`] and call `assert_certified`.
+/// Callers that need a certified rate set [`ColdOptions::slope_rung`] or
+/// [`CertifyOptions::strict`].
 pub fn cold_ln_kappa_with_options<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
