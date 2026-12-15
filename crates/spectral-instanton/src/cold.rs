@@ -25001,17 +25001,23 @@ pub(crate) mod tests {
         let allowance = march_tolerance(false);
         assert_eq!(allowance, 5.0e-5);
         let mut previous = f64::INFINITY;
-        for coefficients in [1usize, 432usize] {
+        for coefficients in [2usize, 432usize] {
             let target = tightened_seed_target(allowance, coefficients);
             let expected = 5.0e-5 / (coefficients as f64).sqrt();
             assert_eq!(target.to_bits(), expected.to_bits(), "n {coefficients}");
+            let by_count = 5.0e-5 / (coefficients as f64);
+            assert_ne!(target.to_bits(), by_count.to_bits(), "n {coefficients}");
             assert!(target < previous, "n {coefficients}");
             previous = target;
         }
     }
 
+    // Smoke check for one default march on the coupled well.
+    // The residual finishes inside `5e-5 / sqrt(n)`.
+    // On this orbit the residual sits far below that bar.
+    // A wider bar would still pass, so the width is pinned by other tests.
     #[test]
-    fn a_marched_orbit_meets_the_loose_residual_bar() -> Result<(), SiError> {
+    fn a_marched_orbit_is_a_loose_residual_smoke_check() -> Result<(), SiError> {
         let masses = coupled_masses();
         let mut pes = CoupledWell::new(1.0);
         let x_ts = vec![0.0, 0.0];
@@ -25034,7 +25040,59 @@ pub(crate) mod tests {
         let coefficients = orbit.point.coeff.len();
         let tol = march_tolerance(false);
         let target = tightened_seed_target(tol, coefficients);
-        assert!(fine_residual_in_bar(inf_norm(&orbit.local.rq)?, target));
+        let projected = inf_norm(&orbit.local.rq)?;
+        assert!(
+            fine_residual_in_bar(projected, target),
+            "projected {projected:.6e} bar {target:.6e}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_terminal_march_records_tol_over_sqrt_n() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let mut pes = CoupledWell::new(1.0);
+        let x_ts = vec![0.0, 0.0];
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let beta = 1.0 / (spectral::KB_DEFAULT * 450.0);
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let mut events = Vec::new();
+        let mut sink = |event: &SolverEvent| events.push(*event);
+        let orbit = cold_orbit(
+            &mut pes,
+            &system,
+            beta,
+            ColdOptions {
+                trace: Some(&mut sink),
+                ..ColdOptions::default()
+            },
+            ColdPreconditioner::Saddle,
+        )?;
+        let coefficients = orbit.point.coeff.len();
+        let tol = march_tolerance(false);
+        let bar = tol / (coefficients as f64).sqrt();
+        let mut recorded = None;
+        for event in &events {
+            if let SolverEvent::NonlinearResidual { tolerance, .. } = *event {
+                if tolerance.to_bits() != tol.to_bits() {
+                    recorded = Some(tolerance);
+                }
+            }
+        }
+        let recorded = recorded.expect("the terminal bar is tighter than the rung allowance");
+        assert_eq!(
+            recorded.to_bits(),
+            bar.to_bits(),
+            "n {coefficients} recorded {recorded:.6e} bar {bar:.6e}"
+        );
+        let by_count = tol / (coefficients as f64);
+        assert_ne!(recorded.to_bits(), by_count.to_bits(), "n {coefficients}");
         Ok(())
     }
 
