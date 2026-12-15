@@ -25087,22 +25087,32 @@ pub(crate) mod tests {
         let coefficients = orbit.point.coeff.len();
         let tol = march_tolerance(false);
         let bar = tol / (coefficients as f64).sqrt();
-        let mut recorded = None;
+        // Loose continuation rungs record `tol`, so every tighter tolerance
+        // belongs to the terminal rung. All of them must equal the bar at the
+        // final count: a terminal doubling would record a second bar and
+        // fail here. This orbit takes no terminal doubling, so the target
+        // `march_to` resets after one is not pinned by this test.
+        let mut tighter = Vec::new();
         for event in &events {
             if let SolverEvent::NonlinearResidual { tolerance, .. } = *event {
                 if tolerance.to_bits() != tol.to_bits() {
-                    recorded = Some(tolerance);
+                    tighter.push(tolerance);
                 }
             }
         }
-        let recorded = recorded.expect("the terminal bar is tighter than the rung allowance");
-        assert_eq!(
-            recorded.to_bits(),
-            bar.to_bits(),
-            "n {coefficients} recorded {recorded:.6e} bar {bar:.6e}"
+        assert!(
+            !tighter.is_empty(),
+            "the terminal bar is tighter than the rung allowance"
         );
+        for recorded in &tighter {
+            assert_eq!(
+                recorded.to_bits(),
+                bar.to_bits(),
+                "n {coefficients} recorded {recorded:.6e} bar {bar:.6e}"
+            );
+        }
         let by_count = tol / (coefficients as f64);
-        assert_ne!(recorded.to_bits(), by_count.to_bits(), "n {coefficients}");
+        assert_ne!(bar.to_bits(), by_count.to_bits(), "n {coefficients}");
         Ok(())
     }
 
