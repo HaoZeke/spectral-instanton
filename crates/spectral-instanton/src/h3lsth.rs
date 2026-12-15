@@ -45,6 +45,8 @@ const BKMP2_BARRIER_KCAL: f64 = 9.610;
 struct CollinearH3 {
     id: &'static str,
     engine: EnginePotential,
+    forces: u64,
+    hvps: u64,
 }
 
 impl CollinearH3 {
@@ -56,10 +58,19 @@ impl CollinearH3 {
         // dropping it unloads the image.
         let engine = unsafe { EnginePotential::load(library, config.as_bytes()) }
             .map_err(|error| SiError::runtime(format!("load {id} engine: {error}")))?;
-        Ok(Self { id, engine })
+        Ok(Self {
+            id,
+            engine,
+            forces: 0,
+            hvps: 0,
+        })
     }
 
     fn energy_gradient(&mut self, bohr: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        self.forces = self
+            .forces
+            .checked_add(1)
+            .expect("the force count overflowed");
         let positions = to_angstrom(bohr);
         let request = EngineRequest {
             positions: &positions,
@@ -80,6 +91,7 @@ impl CollinearH3 {
     }
 
     fn product_bohr(&mut self, bohr: &[f64], direction: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.hvps = self.hvps.checked_add(1).expect("the HVP count overflowed");
         let positions = to_angstrom(bohr);
         let step = to_angstrom(direction);
         let request = EngineRequest {
@@ -769,5 +781,90 @@ mod tests {
     #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR for surface h3bkmp3"]
     fn collinear_h3_bkmp3_cold_rate_keeps_five_rigid_modes_and_a_finite_log_kappa() {
         score_collinear(&bkmp2_case());
+    }
+
+    /// Fresh LSTH rates at the temperatures named by `H3IPI_TEMPS`.
+    ///
+    /// The determinant is the production `ChirpLogDomain` choice.
+    /// `slope_rung` and `strict` stay at their defaults.
+    /// Each repeat rebuilds the saddle and the H + H2 energy zero.
+    #[test]
+    #[ignore = "needs RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR for surface h3lsth"]
+    fn collinear_h3_lsth_rates_at_requested_temperatures() {
+        let temps = std::env::var("H3IPI_TEMPS")
+            .unwrap_or_else(|_| panic!("H3IPI_TEMPS must list temperatures in kelvin"));
+        let repeats: usize = std::env::var("H3IPI_REPEATS")
+            .ok()
+            .map(|text| {
+                text.parse()
+                    .unwrap_or_else(|_| panic!("H3IPI_REPEATS is not a count"))
+            })
+            .unwrap_or(6);
+        let csv_path = std::env::var("H3IPI_CSV")
+            .unwrap_or_else(|_| panic!("H3IPI_CSV must name the output file"));
+        assert!(repeats >= 6, "repeats {repeats}");
+        let temperatures: Vec<f64> = temps
+            .split(',')
+            .map(|text| {
+                text.trim()
+                    .parse::<f64>()
+                    .unwrap_or_else(|_| panic!("malformed temperature {text}"))
+            })
+            .collect();
+        assert!(!temperatures.is_empty(), "no temperatures");
+        let mut rows = String::from(
+            "repeat,temperature_K,log_kappa,bar,forces,hvps,setup_forces,setup_hvps,wall_s,reactant_Ha,saddle_Ha\n",
+        );
+        for &temperature in &temperatures {
+            assert!(
+                temperature.is_finite() && temperature > 0.0,
+                "{temperature}"
+            );
+            for repeat in 0..repeats {
+                let started = std::time::Instant::now();
+                let mut pes = open_surface("h3lsth");
+                let (x_ts, e_ts, _bond) = collinear_saddle(&mut pes).expect("saddle");
+                let reactant = reactant_energy(&mut pes).expect("H + H2");
+                let masses = protium_masses();
+                let setup_forces = pes.forces;
+                let setup_hvps = pes.hvps;
+                let beta = 1.0 / (crate::spectral::KB_DEFAULT * temperature);
+                let system = crate::ColdSystem {
+                    masses: &masses,
+                    x_ts: &x_ts,
+                    e_ts,
+                    molecule: true,
+                    periodic: false,
+                };
+                let options = crate::ColdOptions {
+                    determinant: crate::ColdDeterminant::ChirpLogDomain,
+                    ..crate::ColdOptions::default()
+                };
+                let rate = crate::cold_ln_kappa_with_options(&mut pes, &system, beta, options)
+                    .unwrap_or_else(|error| panic!("cold rate at {temperature} K: {error}"));
+                let wall = started.elapsed().as_secs_f64();
+                let solve_forces = pes.forces - setup_forces;
+                let solve_hvps = pes.hvps - setup_hvps;
+                assert_eq!(solve_forces, rate.forces, "force counter");
+                assert_eq!(solve_hvps, rate.hvps, "HVP counter");
+                rows.push_str(&format!(
+                    "{repeat},{temperature:.6},{:.16},{:.16e},{},{},{},{},{:.6},{:.16e},{:.16e}\n",
+                    rate.log_kappa,
+                    rate.bar,
+                    rate.forces,
+                    rate.hvps,
+                    setup_forces,
+                    setup_hvps,
+                    wall,
+                    reactant,
+                    e_ts,
+                ));
+                eprintln!(
+                    "h3lsth T {temperature:.6} repeat {repeat} log_kappa {:.12} bar {:.3e} forces {} hvps {} wall {wall:.3}s",
+                    rate.log_kappa, rate.bar, rate.forces, rate.hvps
+                );
+            }
+        }
+        std::fs::write(&csv_path, rows).unwrap_or_else(|error| panic!("{csv_path}: {error}"));
     }
 }
