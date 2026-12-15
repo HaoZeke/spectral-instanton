@@ -1,0 +1,123 @@
+"""Failure rows for an incomplete i-PI ladder.
+
+The tests build the comparison from CSV rows.
+i-PI stays unlaunched.
+"""
+
+import csv
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import h3lsth_ipi as harness
+
+
+def _spectral(path, temperatures):
+    header = (
+        "repeat,temperature_K,log_kappa,bar,forces,hvps,"
+        "setup_forces,setup_hvps,wall_s,reactant_Ha,saddle_Ha"
+    )
+    lines = [header]
+    for temperature in temperatures:
+        for repeat in range(harness.REPEATS):
+            lines.append(
+                f"{repeat},{temperature:.6f},1.0,1.0e-5,10,20,1,0,0.1,0.0,0.01"
+            )
+    Path(path).write_text("\n".join(lines) + "\n")
+
+
+def _ok(full_beads, ln_k):
+    return {
+        "ok": True,
+        "ln_k": str(ln_k),
+        "full_beads": full_beads,
+        "pes_calls": 10,
+        "wall_s": 0.2,
+    }
+
+
+def _fail(full_beads, reason):
+    return {
+        "ok": False,
+        "ln_k": "",
+        "full_beads": full_beads,
+        "pes_calls": "",
+        "wall_s": "",
+        "reason": reason,
+    }
+
+
+def _rows_by_temperature(path):
+    with open(path, newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+class CompareFailures(unittest.TestCase):
+    def test_timeout_at_the_top_rung_is_not_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spectral = root / "spectral.csv"
+            out = root / "comparison.csv"
+            _spectral(spectral, harness.TEMPERATURES)
+            ipi = {
+                harness.TEMPERATURES[0]: [
+                    _ok(32, -21.69),
+                    _ok(64, -21.91),
+                    _fail(128, "the driver timed out"),
+                ],
+                harness.TEMPERATURES[1]: [],
+            }
+            table = harness.compare(spectral, ipi, {}, out)
+            stored = _rows_by_temperature(out)
+            self.assertEqual(len(stored), len(harness.TEMPERATURES))
+            for row in stored:
+                self.assertEqual(row["success"], "0")
+                self.assertEqual(row["ipi_bar"], "")
+            self.assertTrue(all(record["success"] is False for record in table))
+
+    def test_a_single_rung_records_no_bar(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spectral = root / "spectral.csv"
+            out = root / "comparison.csv"
+            _spectral(spectral, harness.TEMPERATURES)
+            ipi = {
+                harness.TEMPERATURES[0]: [_ok(16, -16.1)],
+                harness.TEMPERATURES[1]: [],
+            }
+            harness.compare(spectral, ipi, {}, out)
+            stored = _rows_by_temperature(out)
+            self.assertEqual(stored[0]["success"], "0")
+            self.assertEqual(stored[0]["ipi_bar"], "")
+            self.assertEqual(stored[0]["ln_k_ipi"], "")
+
+    def test_a_missing_binary_names_itself(self):
+        with self.assertRaises(SystemExit) as caught:
+            harness._on_path("rgpot-ipi-driver-not-installed")
+        self.assertIn("rgpot-ipi-driver-not-installed", str(caught.exception))
+
+    def test_a_missing_engine_names_the_variable(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RGPOT_POTLIBC_ENGINE", None)
+            with self.assertRaises(SystemExit) as caught:
+                harness._env()
+        self.assertIn("RGPOT_POTLIBC_ENGINE", str(caught.exception))
+
+    def test_library_path_is_inherited(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "RGPOT_POTLIBC_ENGINE": "/engine.so",
+                "POTLIBC_PLUGIN_DIR": "/plugins",
+                "LD_LIBRARY_PATH": "/keep",
+            },
+        ):
+            env = harness._env()
+        self.assertEqual(env["LD_LIBRARY_PATH"], "/keep")
+        self.assertNotIn("/tmp/rgpot-build", env["LD_LIBRARY_PATH"])
+
+
+if __name__ == "__main__":
+    unittest.main()

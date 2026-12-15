@@ -1,0 +1,45 @@
+"""asv entry for the collinear LSTH comparison.
+
+The result is 1 when every required temperature meets the success rule.
+The result is 0 when any required temperature misses that rule.
+The Snakefile reruns the spectral arm and the i-PI arm.
+"""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from h3lsth_ipi import TEMPERATURES
+
+
+class LsthIpi:
+    def track_success(self):
+        bench = Path(__file__).resolve().parents[1]
+        env = os.environ.copy()
+        env.setdefault("H3IPI_REPEATS", "6")
+        env.setdefault("H3IPI_TEMPS", "310.295696,258.579747")
+        subprocess.run(
+            [
+                "snakemake",
+                "-c1",
+                "--force",
+                "--snakefile",
+                str(bench / "Snakefile"),
+                "lsth_ipi_rates",
+            ],
+            check=True,
+            cwd=bench,
+            env=env,
+        )
+        text = (bench / "results" / "comparison.csv").read_text().strip().splitlines()
+        successes = []
+        for line in text[1:]:
+            fields = line.split(",")
+            if float(fields[0]) in TEMPERATURES:
+                successes.append(fields[8] == "1")
+        if len(successes) != len(TEMPERATURES):
+            return 0.0
+        return 1.0 if all(successes) else 0.0

@@ -1,0 +1,72 @@
+# Collinear H + H2 on LSTH.
+# One core and one thread.
+# RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR must be set.
+# i-pi and rgpot-ipi-driver must be on PATH.
+# LD_LIBRARY_PATH is inherited from the caller.
+
+
+rule lsth_ipi_rates:
+    """Compare spectral and i-PI instanton rates for collinear H + H2 on LSTH.
+
+    Both arms use potlibc id h3lsth, protium mass 1.00794 u, and the
+    separated H + H2 energy as the zero of energy.
+    The shared reactant partition function is an H atom times H2, with the
+    H2 symmetry number 2.
+    i-PI temperatures are the spectral k_B T in hartree.
+    Half-polymer bead counts run through 8, 16, 32 and 64 at every
+    temperature.
+    A larger count starts from the previous path.
+    One saddle stretch, at the same delta and the same tolerances, is the
+    fallback.
+    The i-PI bar is the absolute change in ln k from 64 beads to 128 beads.
+    A ladder that misses 128 beads records an empty bar and success 0.
+    The spectral bar is the larger of the mean certified bar and the sample
+    standard deviation of at least six fresh repeats.
+    Success means the absolute gap of the two ln k values is at most the sum
+    of those bars.
+    Neither arm is adjusted after the other arm has been seen.
+    206.86 K is included only when both required temperatures finish the
+    full bead sequence.
+    At 206.86 K, 128 beads stay short of the spectral bar.
+    Success at 206.86 K uses the wide i-PI bar of 0.054.
+    Spectral cost is a gradient count and a Hessian-vector count.
+    i-PI cost is the 128-bead driver count and the ladder driver count.
+    Those counts stay in separate columns.
+    RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR must be set.
+    The i-pi binary and rgpot-ipi-driver must be on PATH.
+    LD_LIBRARY_PATH is inherited from the caller.
+    H3IPI_TEMPS selects the spectral temperatures.
+    H3IPI_REPEATS selects the repeat count.
+    H3IPI_CSV selects the spectral CSV path.
+    The rule makes that path absolute before `cargo test`.
+    H3IPI_TARGET selects the cargo target directory.
+    """
+    output:
+        spectral="results/spectral.csv",
+        comparison="results/comparison.csv",
+    shell:
+        """
+        set -euo pipefail
+        test -n "${{RGPOT_POTLIBC_ENGINE:-}}" || {{ echo "RGPOT_POTLIBC_ENGINE is required"; exit 1; }}
+        test -n "${{POTLIBC_PLUGIN_DIR:-}}" || {{ echo "POTLIBC_PLUGIN_DIR is required"; exit 1; }}
+        command -v i-pi >/dev/null || {{ echo "i-pi is not on PATH"; exit 1; }}
+        command -v rgpot-ipi-driver >/dev/null || {{ echo "rgpot-ipi-driver is not on PATH"; exit 1; }}
+        export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 GOTO_NUM_THREADS=1
+        export MKL_NUM_THREADS=1 RAYON_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+        export RUST_MIN_STACK=268435456
+        export H3IPI_TEMPS="${{H3IPI_TEMPS:-310.295696,258.579747}}"
+        export H3IPI_REPEATS="${{H3IPI_REPEATS:-6}}"
+        mkdir -p results
+        export H3IPI_CSV="$(realpath -m "${{H3IPI_CSV:-results/spectral-runs.csv}}")"
+        mkdir -p "$(dirname "${{H3IPI_CSV}}")"
+        cargo +1.89.0 test --release --locked --offline --lib \
+            --manifest-path ../crates/spectral-instanton/Cargo.toml \
+            --target-dir "${{H3IPI_TARGET:-/tmp/h3ipi3-target}}" \
+            -- --exact --ignored --test-threads=1 \
+            h3lsth::tests::collinear_h3_lsth_rates_at_requested_temperatures
+        cp "${{H3IPI_CSV}}" {output.spectral}
+        python3 h3lsth_ipi.py \
+            --work results/ipi \
+            --spectral-csv {output.spectral} \
+            --out {output.comparison}
+        """

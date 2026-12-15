@@ -1,0 +1,8 @@
+{
+    "version": 1,
+    "project": "spectral-instanton",
+    "project_url": "https://github.com/lode-org/spectral-instanton",
+    "repo": "..",
+    "environment_type": "existing",
+    "benchmark_dir": "benches"
+}
