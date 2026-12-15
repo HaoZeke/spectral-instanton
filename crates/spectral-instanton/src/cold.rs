@@ -316,10 +316,8 @@ pub struct ColdOptions<'trace> {
     /// That march accepts the projected residual against `5e-5 / sqrt(n)`, one
     /// thousand times the strict line `5e-8 / sqrt(n)`.
     /// [`CertifyOptions::strict`] tightens the march.
-    /// This flag leaves the residual bar unchanged.
-    /// A passed residual may propose one higher rung.
-    /// The proposal is observed.
-    /// The flag enforces no certification gate.
+    /// This flag keeps the `5e-5` allowance and enforces no certification
+    /// gate.
     pub slope_rung: bool,
     /// Fluctuation-sector propagator. The production default remains the
     /// uniform Störmer/Neville path.
@@ -5233,11 +5231,11 @@ pub fn cold_ln_kappa<P: Pes>(
 /// `validate_cold_bar` refuses a sum above `1e-4`.
 /// `finish` adds the saddle spectrum bar and refuses that total above
 /// `1e-4`.
-/// [`CertifyOptions::strict`] tightens that march to `5e-8 / sqrt(n)`.
-/// [`ColdOptions::slope_rung`] leaves the residual bar unchanged.
-/// A passed residual may propose one higher rung.
-/// The proposal is observed.
-/// The flag enforces no certification gate.
+/// [`CertifyOptions::strict`] tightens that march to `5e-8 / sqrt(n)` at the
+/// default ln κ target.
+/// [`ColdOptions::slope_rung`] keeps the `5e-5` allowance.
+/// Each time a residual test passes, it may raise the basis one native rung.
+/// It enforces no certification gate.
 pub fn cold_ln_kappa_with_options<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -8704,14 +8702,14 @@ fn march_to<P: Pes>(
                 },
             ));
         }
-        // `tol` is `5e-5` while `strict` is false.
-        // `tol` is `5e-8` while `strict` is true.
-        // The loose value is half of the `1e-4` certification bar.
-        // The strict value is half of the `1e-7` ln κ target.
+        // While `strict` is false, `tol` is `5e-5`, half of the `1e-4`
+        // certification bar.
+        // While `strict` is true, `tol` is half of the ln κ target in force,
+        // `5e-8` at the default `1e-7`.
         // `tol` is not derived from d(ln κ)/dz.
-        // The fixed-β target divides the allowance by sqrt(N).
-        // The coefficient count chooses that scaling.
-        // The path metric supplies no proved map into ln κ.
+        // The fixed-β target divides the allowance by sqrt(N), a chosen
+        // scaling with the coefficient count, not a proved map from the path
+        // metric into ln κ.
         let mut target = if terminal {
             tol / (pred.coeff.len() as f64).sqrt()
         } else {
