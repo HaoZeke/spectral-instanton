@@ -17,7 +17,8 @@ rule lsth_ipi_rates:
     i-PI temperatures are the spectral k_B T in hartree.
     Half-polymer bead counts run through 8, 16, 32 and 64 at every
     temperature.
-    A refused bar step can add a half count of 128 and then 256.
+    A refused 64-bead or 128-bead endpoint can add a half count of 128.
+    A passing 256-bead endpoint can add a half count of 256.
     A larger count starts from the previous path.
     One saddle stretch, at the same delta and the same tolerances, is the
     fallback.
@@ -28,10 +29,12 @@ rule lsth_ipi_rates:
     Both must pass the dropped-mode guard.
     The guard refuses a dropped mode at or above ZERO_CM in absolute value.
     An imaginary dropped mode is negative.
-    A refused step extends the ladder by one doubling.
-    That holds whichever endpoint failed.
+    A refused 64-bead endpoint extends the ladder by one doubling.
+    A refused 128-bead endpoint extends the ladder by one doubling.
     The next endpoints are 128 beads and 256 beads.
-    One further refused step extends the ladder to 512 beads.
+    A refused 256-bead endpoint stops the ladder.
+    The ladder records success 0.
+    A passing 256-bead endpoint can extend the ladder to 512 beads.
     The last endpoints are 256 beads and 512 beads.
     The compared rate is the upper endpoint.
     A temperature passes when both ladders are complete.

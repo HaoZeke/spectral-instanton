@@ -377,6 +377,51 @@ class CompareFailures(unittest.TestCase):
         chosen = harness.select_bar(rows)
         self.assertEqual((chosen["lo"], chosen["hi"]), (256, 512))
 
+    def test_a_refused_256_endpoint_adds_no_further_rung(self):
+        rows = [
+            _ok(16, -1.0),
+            _ok(32, -1.1),
+            _ok(64, -1.2, zero_cm=5.0),
+            _ok(128, -1.3, zero_cm=-40.0),
+            _ok(256, -1.4, zero_cm=-40.0),
+        ]
+        self.assertIsNone(harness.next_full_beads(rows))
+        self.assertIsNone(harness.select_bar(rows))
+        self.assertFalse(harness.sequence_converged(rows))
+        zero_cm = {16: 1.0, 32: 1.0, 64: 5.0, 128: -40.0, 256: -40.0}
+        calls = []
+
+        def fake_run_ipi(work, temperature, n_half, frames, address, info):
+            calls.append(2 * n_half)
+            row = _ok(2 * n_half, -1.0, zero_cm=zero_cm[2 * n_half])
+            row["restart"] = f"{work}/RESTART"
+            return row
+
+        def fake_load(restart):
+            return harness.np.zeros((int(restart.split("/n")[-1].split("/")[0]), 9))
+
+        info = {"saddle": harness.np.zeros(9)}
+        with mock.patch.object(harness, "run_ipi", fake_run_ipi), mock.patch.object(
+            harness, "load_half_path", fake_load
+        ):
+            walked = harness.run_temperature("/tmp/unused", 300.0, info, "a")
+        self.assertEqual(calls, [16, 32, 64, 128, 256])
+        self.assertIsNone(harness.next_full_beads(walked))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spectral = root / "spectral.csv"
+            out = root / "comparison.csv"
+            _spectral(spectral, harness.TEMPERATURES)
+            ipi = {
+                harness.TEMPERATURES[0]: rows,
+                harness.TEMPERATURES[1]: rows,
+            }
+            table = harness.compare(spectral, ipi, {}, out)
+            stored = _rows_by_temperature(out)
+            self.assertTrue(all(row["success"] == "0" for row in stored))
+            self.assertTrue(all(row["ipi_bar"] == "" for row in stored))
+            self.assertTrue(all(record["success"] is False for record in table))
+
     def test_help_states_the_success_rule(self):
         proc = subprocess.run(
             [sys.executable, str(Path(harness.__file__)), "--help"],

@@ -2,7 +2,8 @@
 """Collinear H + H2 instanton rates on LSTH, spectral arm against i-PI.
 
 Both arms call potlibc surface ``h3lsth``.
-Masses are 1.00794 u, the IUPAC hydrogen standard atomic weight before 2009.
+Masses are 1.00794 u.
+The value is the IUPAC hydrogen standard atomic weight before 2009.
 That value is not the protium mass.
 The energy zero is the separated H + H2 asymptote.
 The reactant partition function is the usual separated-reactant product.
@@ -22,10 +23,12 @@ The first endpoints are 64 beads and 128 beads.
 Both must pass the dropped-mode guard.
 The guard compares the absolute value with ``ZERO_CM``.
 An imaginary dropped mode is negative.
-A refused step extends the ladder by one doubling.
-That holds whichever endpoint failed.
+A refused 64-bead endpoint extends the ladder by one doubling.
+A refused 128-bead endpoint extends the ladder by one doubling.
 The next endpoints are 128 beads and 256 beads.
-One further refused step extends the ladder to 512 beads.
+A refused 256-bead endpoint stops the ladder.
+The ladder records success 0.
+A passing 256-bead endpoint can extend the ladder to 512 beads.
 The last endpoints are 256 beads and 512 beads.
 The compared rate is the upper endpoint.
 A ladder with no guarded step records an empty bar and success 0.
@@ -957,8 +960,10 @@ def guard_passes(row):
 def next_full_beads(rows):
     """The next full-bead count to run, or None when the ladder should stop.
 
-    A refused step asks for one more doubling, whichever endpoint failed.
-    The last count is 512 beads.
+    A refused 64-bead endpoint asks for one more doubling.
+    A refused 128-bead endpoint asks for one more doubling.
+    A refused 256-bead endpoint stops the ladder.
+    The 512-bead rung runs only when that endpoint passes the guard.
     """
     _finished, by_beads = _finished_map(rows)
     for beads in (16, 32, 64, 128):
@@ -970,6 +975,8 @@ def next_full_beads(rows):
         if lo_row is None:
             return None
         if hi_row is None:
+            if hi == 512 and not guard_passes(lo_row):
+                return None
             return hi
         if guard_passes(lo_row) and guard_passes(hi_row):
             return None
@@ -1004,7 +1011,9 @@ def ipi_bar(rows):
     """Absolute ln k change across the guarded doubling step.
 
     The first endpoints are 64 beads and 128 beads.
-    A refused step moves the bar up by one doubling.
+    A refused 64-bead endpoint moves the bar up by one doubling.
+    A refused 128-bead endpoint moves the bar up by one doubling.
+    A refused 256-bead endpoint adds no 512-bead rung.
     The last endpoints are 256 beads and 512 beads.
     """
     finished, _by_beads = _finished_map(rows)

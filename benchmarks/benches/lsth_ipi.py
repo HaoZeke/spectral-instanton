@@ -5,6 +5,7 @@ The result is 0 when any required temperature misses that rule.
 A temperature passes when both ladders are complete.
 The absolute ln k gap is at most the sum of the two bars.
 The i-PI bar uses two guarded endpoints, first 64 beads and 128 beads.
+A refused 256-bead endpoint stops the ladder with success 0.
 The Snakefile reruns the spectral arm and the i-PI arm.
 The benchmark allows 600 seconds.
 Opt-in temperatures stay out of this result.
