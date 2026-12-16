@@ -188,6 +188,11 @@ class CompareFailures(unittest.TestCase):
         self.assertIn("zero_cm", message)
         self.assertIn("ZERO_CM", message)
 
+    def test_a_nan_dropped_mode_is_refused(self):
+        with self.assertRaises(harness.DroppedModeError):
+            harness.require_rigid_zeros(float("nan"))
+        self.assertFalse(harness.guard_passes(_ok(128, -1.0, zero_cm="nan")))
+
     def test_an_imaginary_lower_endpoint_extends_the_ladder(self):
         rows = [
             _ok(16, -16.1),

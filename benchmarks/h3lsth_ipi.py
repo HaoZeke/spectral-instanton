@@ -369,8 +369,9 @@ def require_rigid_zeros(zero_cm):
     ``zero_cm`` is signed.
     An imaginary mode is negative.
     The refusal uses the absolute value.
+    A NaN frequency is refused.
     """
-    if abs(zero_cm) >= ZERO_CM:
+    if not abs(zero_cm) < ZERO_CM:
         raise DroppedModeError(
             f"zero_cm {zero_cm:.6f} cm^-1 is not below ZERO_CM {ZERO_CM:g}"
         )
