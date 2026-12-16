@@ -16,7 +16,19 @@ A temperature passes when both ladders are complete.
 The absolute ln k gap is at most the sum of the two bars.
 The spectral bar is the maximum of the mean certified bar and the sample
 standard deviation of at least six repeats.
-The i-PI bar is the last bead-doubling step.
+The i-PI bar is a bead-doubling step with two guarded endpoints.
+The first endpoints are 64 beads and 128 beads.
+Both must pass the dropped-mode guard.
+The guard compares the absolute value with ``ZERO_CM``.
+An imaginary dropped mode is negative.
+A failed lower endpoint extends the ladder by one doubling.
+The next endpoints are 128 beads and 256 beads.
+One further failed lower endpoint extends the ladder to 512 beads.
+The last endpoints are 256 beads and 512 beads.
+The compared rate is the upper endpoint.
+A ladder with no guarded step records an empty bar and success 0.
+Rungs outside the bar still drop six modes.
+Those rungs record the signed dropped frequency and skip the guard.
 ``H3IPI_EXTRA_TEMPS`` names opt-in temperatures.
 An incomplete opt-in ladder records success 0.
 The process exit follows the two required temperatures.
@@ -343,6 +355,24 @@ def _polymer_inertia(q, masses_dof):
     return moments
 
 
+class DroppedModeError(RuntimeError):
+    """A mode dropped as a rigid zero sits at or above ``ZERO_CM``."""
+
+
+def require_rigid_zeros(zero_cm):
+    """A bar endpoint refuses a dropped mode at or above ``ZERO_CM``.
+
+    ``zero_cm`` is signed.
+    An imaginary mode is negative.
+    The refusal uses the absolute value.
+    """
+    if abs(zero_cm) >= ZERO_CM:
+        raise DroppedModeError(
+            f"zero_cm {zero_cm:.6f} cm^-1 is not below ZERO_CM {ZERO_CM:g}"
+        )
+    return zero_cm
+
+
 def instanton_ln_k(restart, info):
     """Absolute ln k from a finished i-PI rate restart.
 
@@ -403,8 +433,15 @@ def instanton_ln_k(restart, info):
     rest = freq[1:]
     smallest = np.argsort(np.abs(rest))[:6]
     zero_modes = rest[smallest]
-    zero_cm = float(np.max(np.abs(zero_modes)) / _cm_to_au(1.0))
+    dropped_cm = cm[1:][smallest]
+    # Signed frequency of the dropped mode with the largest absolute value.
+    zero_cm = float(dropped_cm[int(np.argmax(np.abs(dropped_cm)))])
     drop = set(int(i) for i in smallest)
+    kept_cm_values = cm[1:][[i for i in range(cm[1:].shape[0]) if i not in drop]]
+    if kept_cm_values.size:
+        kept_cm = float(kept_cm_values[int(np.argmin(np.abs(kept_cm_values)))])
+    else:
+        kept_cm = ""
     kept = [float(w) for i, w in enumerate(rest) if i not in drop]
     kept.append(abs(float(freq[0])))
     beta = 1.0 / temperature
@@ -445,6 +482,7 @@ def instanton_ln_k(restart, info):
         "b_n": b_n,
         "nbeads": nbeads,
         "zero_cm": zero_cm,
+        "kept_cm": kept_cm,
         "cm": cm[:12].tolist(),
         "i_b": i_b,
         "ln_q_vib": ln_q_vib,
@@ -756,7 +794,12 @@ def run_ipi(workdir, temperature, n_half, frames, address, info):
         row["reason"] = "optimization did not converge"
         _write_row(workdir, row)
         return row
-    rate = instanton_ln_k(restart, info)
+    try:
+        rate = instanton_ln_k(restart, info)
+    except DroppedModeError as error:
+        row["reason"] = str(error)
+        _write_row(workdir, row)
+        return row
     row["ok"] = bool(rate["ok"])
     row["reason"] = rate.get("reason", "")
     if rate["ok"]:
@@ -764,6 +807,7 @@ def run_ipi(workdir, temperature, n_half, frames, address, info):
         row["action"] = rate["action"]
         row["b_n"] = rate["b_n"]
         row["zero_cm"] = rate.get("zero_cm", "")
+        row["kept_cm"] = rate.get("kept_cm", "")
         row["restart"] = str(restart)
     (workdir / "frequencies_cm.txt").write_text(
         "\n".join(f"{value:.8e}" for value in rate.get("cm", [])) + "\n"
@@ -846,26 +890,124 @@ def run_temperature(root, temperature, info, address_base):
         if row["ok"] and row.get("restart"):
             previous = load_half_path(row["restart"])
         else:
+            return rows
+    for extension in (0, 1):
+        nxt = next_full_beads(rows)
+        if nxt is None:
+            break
+        work = root / f"T{temperature:.6f}" / f"n{nxt // 2}"
+        address = f"{address_base}e{extension}"
+        frames = double_path(previous)
+        row = run_ipi(work, temperature, nxt // 2, frames, address, info)
+        if not row["ok"] and previous is not None:
+            retry = root / f"T{temperature:.6f}" / f"n{nxt // 2}-saddle"
+            row = run_ipi(
+                retry,
+                temperature,
+                nxt // 2,
+                info["saddle"].reshape(1, 9),
+                address + "s",
+                info,
+            )
+        rows.append(row)
+        if row["ok"] and row.get("restart"):
+            previous = load_half_path(row["restart"])
+        else:
             break
     return rows
 
 
-def ipi_bar(rows):
-    """Change in ln k across the last doubling, when 128 beads finished.
+# Full-bead counts of the doubling bar, from the first step through 512.
+BAR_STEPS = ((64, 128), (128, 256), (256, 512))
 
-    The previous count is 64 beads.
-    A ladder that misses either count has no bar.
-    """
+
+def _finished_map(rows):
     finished = [row for row in rows if row.get("ok") and str(row.get("ln_k", "")) != ""]
     finished.sort(key=lambda row: int(row["full_beads"]))
-    by_beads = {int(row["full_beads"]): row for row in finished}
-    top = 2 * HALF_BEADS[-1]
-    previous = top // 2
-    if top not in by_beads or previous not in by_beads:
+    return finished, {int(row["full_beads"]): row for row in finished}
+
+
+def guard_passes(row):
+    """True when this rung may be an endpoint of the doubling bar."""
+    try:
+        require_rigid_zeros(float(row["zero_cm"]))
+    except (DroppedModeError, KeyError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _earlier_step_rejected(by_beads, lo):
+    for left, right in BAR_STEPS:
+        if right != lo:
+            continue
+        left_row = by_beads.get(left)
+        right_row = by_beads.get(right)
+        if left_row is None or right_row is None:
+            return False
+        return not (guard_passes(left_row) and guard_passes(right_row))
+    return False
+
+
+def next_full_beads(rows):
+    """The next full-bead count to run, or None when the ladder should stop.
+
+    A failed lower endpoint asks for one more doubling.
+    The last count is 512 beads.
+    """
+    _finished, by_beads = _finished_map(rows)
+    for beads in (16, 32, 64, 128):
+        if beads not in by_beads:
+            return None
+    for lo, hi in BAR_STEPS:
+        lo_row = by_beads.get(lo)
+        hi_row = by_beads.get(hi)
+        if lo_row is None:
+            return None
+        if hi_row is None:
+            if guard_passes(lo_row) and not _earlier_step_rejected(by_beads, lo):
+                return None
+            return hi
+        if guard_passes(lo_row) and guard_passes(hi_row):
+            return None
+    return None
+
+
+def select_bar(rows):
+    """The guarded doubling step, or None when every allowed step fails.
+
+    Both endpoints must pass the dropped-mode guard.
+    The ladder uses a step only when both endpoints pass.
+    """
+    _finished, by_beads = _finished_map(rows)
+    for lo, hi in BAR_STEPS:
+        lo_row = by_beads.get(lo)
+        hi_row = by_beads.get(hi)
+        if lo_row is None or hi_row is None:
+            return None
+        if guard_passes(lo_row) and guard_passes(hi_row):
+            width = abs(float(hi_row["ln_k"]) - float(lo_row["ln_k"]))
+            return {
+                "lo": lo,
+                "hi": hi,
+                "width": width,
+                "lo_row": lo_row,
+                "hi_row": hi_row,
+            }
+    return None
+
+
+def ipi_bar(rows):
+    """Absolute ln k change across the guarded doubling step.
+
+    The first endpoints are 64 beads and 128 beads.
+    A failed lower endpoint moves the step up by one doubling.
+    The last endpoints are 256 beads and 512 beads.
+    """
+    finished, _by_beads = _finished_map(rows)
+    chosen = select_bar(rows)
+    if chosen is None:
         return None, finished
-    last = float(by_beads[top]["ln_k"])
-    prev = float(by_beads[previous]["ln_k"])
-    return abs(last - prev), finished
+    return chosen["width"], finished
 
 
 def combined_success(delta, spectral_bar, ipi_width):
@@ -910,7 +1052,8 @@ def spectral_summary(csv_path):
 COMPARISON_HEADER = (
     "temperature_K,ln_k_spectral,spectral_bar,ln_k_ipi,ipi_bar,full_beads,"
     "delta,combined_bar,success,spectral_forces,spectral_hvps,spectral_wall_s,"
-    "ipi_forces,ipi_wall_s,ladder_forces,ladder_wall_s"
+    "ipi_forces,ipi_wall_s,ladder_forces,ladder_wall_s,"
+    "bar_lo_beads,bar_lo_dropped_cm,bar_hi_dropped_cm,kept_cm"
 )
 
 
@@ -945,17 +1088,19 @@ def compare(spectral_csv, ipi_rows, info, out_csv):
             raise SystemExit(f"spectral CSV has no rows at {temperature} K")
         spec = spectral[temperature]
         rows = ipi_rows.get(temperature, [])
-        if not sequence_converged(rows):
+        chosen = select_bar(rows)
+        if not sequence_converged(rows) or chosen is None:
             record = _blank(temperature, spec, "i-PI bead sequence is incomplete")
             table.append(record)
             lines.append(_failure_line(temperature, spec))
             continue
-        width, finished = ipi_bar(rows)
-        last = next(row for row in finished if int(row["full_beads"]) == 2 * HALF_BEADS[-1])
+        _width, finished = ipi_bar(rows)
+        last = chosen["hi_row"]
         ln_s = ln_k_spectral(spec["mean_log_kappa"], temperature, info)
         ln_i = float(last["ln_k"])
         delta = ln_s - ln_i
         bar = spec["bar"]
+        width = chosen["width"]
         ok = combined_success(delta, bar, width) and sequence_converged(rows)
         ipi_forces = int(last["pes_calls"])
         ipi_wall = float(last["wall_s"])
@@ -967,7 +1112,11 @@ def compare(spectral_csv, ipi_rows, info, out_csv):
             "spectral_bar": bar,
             "ln_k_ipi": ln_i,
             "ipi_bar": width,
-            "full_beads": int(last["full_beads"]),
+            "full_beads": chosen["hi"],
+            "bar_lo_beads": chosen["lo"],
+            "bar_lo_dropped_cm": float(chosen["lo_row"]["zero_cm"]),
+            "bar_hi_dropped_cm": float(last["zero_cm"]),
+            "kept_cm": float(last["kept_cm"]),
             "delta": delta,
             "combined_bar": bar + width,
             "success": ok,
@@ -984,9 +1133,11 @@ def compare(spectral_csv, ipi_rows, info, out_csv):
         table.append(record)
         lines.append(
             f"{temperature:.6f},{ln_s:.16e},{bar:.16e},{ln_i:.16e},{width:.16e},"
-            f"{int(last['full_beads'])},{delta:.16e},{bar + width:.16e},{int(ok)},"
+            f"{chosen['hi']},{delta:.16e},{bar + width:.16e},{int(ok)},"
             f"{spec['forces']:.0f},{spec['hvps']:.0f},{spec['wall_s']:.6f},"
-            f"{ipi_forces},{ipi_wall:.6f},{ladder_forces},{ladder_wall:.6f}"
+            f"{ipi_forces},{ipi_wall:.6f},{ladder_forces},{ladder_wall:.6f},"
+            f"{chosen['lo']},{float(chosen['lo_row']['zero_cm']):.6f},"
+            f"{float(last['zero_cm']):.6f},{float(last['kept_cm']):.6f}"
         )
     Path(out_csv).write_text("\n".join(lines) + "\n")
     return table
@@ -996,6 +1147,7 @@ def _failure_line(temperature, spec):
     return (
         f"{temperature:.6f},,{spec['bar']:.16e},,,,,"
         f",0,{spec['forces']:.0f},{spec['hvps']:.0f},{spec['wall_s']:.6f},,,,"
+        ",,,,"
     )
 
 
@@ -1011,15 +1163,17 @@ def _blank(temperature, spec, reason):
 
 
 def sequence_converged(rows):
-    if len(rows) != len(HALF_BEADS):
+    """True when a guarded doubling step is present and the ladder reaches it."""
+    chosen = select_bar(rows)
+    if chosen is None:
         return False
-    if not all(row.get("ok") and str(row.get("ln_k", "")) != "" for row in rows):
-        return False
-    beads = sorted(int(row["full_beads"]) for row in rows)
-    if beads != [2 * count for count in HALF_BEADS]:
-        return False
-    width, _finished = ipi_bar(rows)
-    return width is not None
+    _finished, by_beads = _finished_map(rows)
+    needed = [16, 32, 64, 128]
+    if chosen["hi"] >= 256:
+        needed.append(256)
+    if chosen["hi"] >= 512:
+        needed.append(512)
+    return all(beads in by_beads for beads in needed)
 
 
 def unfinished(rows):

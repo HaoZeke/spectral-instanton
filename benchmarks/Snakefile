@@ -15,15 +15,27 @@ rule lsth_ipi_rates:
     i-PI temperatures are the spectral k_B T in hartree.
     Half-polymer bead counts run through 8, 16, 32 and 64 at every
     temperature.
+    A refused bar step can add a half count of 128 and then 256.
     A larger count starts from the previous path.
     One saddle stretch, at the same delta and the same tolerances, is the
     fallback.
     The spectral bar is the maximum of the mean certified bar and the sample
     standard deviation of at least six fresh repeats.
-    The i-PI bar is the last bead-doubling step, from 64 beads to 128 beads.
+    The i-PI bar is a bead-doubling step with two guarded endpoints.
+    The first endpoints are 64 beads and 128 beads.
+    Both must pass the dropped-mode guard.
+    The guard refuses a dropped mode at or above ZERO_CM in absolute value.
+    An imaginary dropped mode is negative.
+    A failed lower endpoint extends the ladder by one doubling.
+    The next endpoints are 128 beads and 256 beads.
+    One further failed lower endpoint extends the ladder to 512 beads.
+    The last endpoints are 256 beads and 512 beads.
+    The compared rate is the upper endpoint.
     A temperature passes when both ladders are complete.
     The absolute ln k gap is at most the sum of those bars.
-    A ladder that misses 128 beads records an empty bar and success 0.
+    A ladder with no guarded step records an empty bar and success 0.
+    Rungs outside the bar still drop six modes.
+    Those rungs record the signed dropped frequency and skip the guard.
     Neither arm is adjusted after the other arm has been seen.
     H3IPI_EXTRA_TEMPS names opt-in temperatures.
     This rule unsets that variable.
@@ -31,7 +43,7 @@ rule lsth_ipi_rates:
     An incomplete opt-in ladder records success 0.
     The rule lsth_ipi_rates_cold adds the 206.86 K temperature.
     Spectral cost is a gradient count and a Hessian-vector count.
-    i-PI cost is the 128-bead driver count and the ladder driver count.
+    i-PI cost is the compared-rung driver count and the ladder driver count.
     Those counts stay in separate columns.
     RGPOT_POTLIBC_ENGINE and POTLIBC_PLUGIN_DIR must be set.
     The i-pi binary and rgpot-ipi-driver must be on PATH.

@@ -30,13 +30,15 @@ def _spectral(path, temperatures):
     Path(path).write_text("\n".join(lines) + "\n")
 
 
-def _ok(full_beads, ln_k):
+def _ok(full_beads, ln_k, zero_cm=1.0, kept_cm=50.0):
     return {
         "ok": True,
         "ln_k": str(ln_k),
         "full_beads": full_beads,
         "pes_calls": 10,
         "wall_s": 0.2,
+        "zero_cm": zero_cm,
+        "kept_cm": kept_cm,
     }
 
 
@@ -163,6 +165,105 @@ class CompareFailures(unittest.TestCase):
         }
         finished[harness.OPTIONAL_TEMPERATURE] = [_fail(16, "stopped")]
         self.assertEqual(harness.unfinished(finished), [])
+
+    def test_a_quiet_dropped_mode_is_accepted(self):
+        self.assertEqual(harness.require_rigid_zeros(20.3), 20.3)
+
+    def test_a_loud_dropped_mode_is_refused(self):
+        with self.assertRaises(harness.DroppedModeError) as caught:
+            harness.require_rigid_zeros(harness.ZERO_CM)
+        message = str(caught.exception)
+        self.assertIn("zero_cm", message)
+        self.assertIn("ZERO_CM", message)
+
+    def test_an_imaginary_lower_endpoint_extends_the_ladder(self):
+        rows = [
+            _ok(16, -16.1),
+            _ok(32, -16.2),
+            _ok(64, -16.21, zero_cm=-40.0),
+            _ok(128, -16.22, zero_cm=9.7, kept_cm=80.0),
+        ]
+        self.assertEqual(harness.next_full_beads(rows), 256)
+        self.assertIsNone(harness.select_bar(rows))
+        rows.append(_ok(256, -16.23, zero_cm=-8.0, kept_cm=40.0))
+        chosen = harness.select_bar(rows)
+        self.assertEqual((chosen["lo"], chosen["hi"]), (128, 256))
+        self.assertAlmostEqual(chosen["width"], abs(-16.23 - -16.22))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spectral = root / "spectral.csv"
+            out = root / "comparison.csv"
+            _spectral(spectral, harness.TEMPERATURES)
+            quiet = [_ok(beads, -1.0) for beads in (16, 32, 64, 128)]
+            extended = [
+                _ok(16, -16.1),
+                _ok(32, -16.2),
+                _ok(64, -16.21, zero_cm=-40.0),
+                _ok(128, -16.22, zero_cm=9.7, kept_cm=80.0),
+                _ok(256, -16.23, zero_cm=-8.0, kept_cm=40.0),
+            ]
+            ipi = {
+                harness.TEMPERATURES[0]: extended,
+                harness.TEMPERATURES[1]: quiet,
+            }
+            info = {
+                "M_ts": 3.0 * harness.MASS,
+                "I_ts": 1.0,
+                "omega_ts": [0.01],
+                "E_ts": 0.01,
+                "I_h2": 1.0,
+                "omega_h2": 0.02,
+            }
+            harness.compare(spectral, ipi, info, out)
+            stored = _rows_by_temperature(out)
+            self.assertEqual(stored[0]["full_beads"], "256")
+            self.assertEqual(stored[0]["bar_lo_beads"], "128")
+            self.assertEqual(stored[0]["bar_lo_dropped_cm"], "9.700000")
+            self.assertEqual(stored[0]["bar_hi_dropped_cm"], "-8.000000")
+            self.assertEqual(stored[0]["kept_cm"], "40.000000")
+            self.assertNotEqual(stored[0]["ipi_bar"], "")
+
+    def test_every_guarded_step_can_fail(self):
+        rows = [
+            _ok(16, -1.0),
+            _ok(32, -1.1),
+            _ok(64, -1.2, zero_cm=-40.0),
+            _ok(128, -1.3, zero_cm=-40.0),
+            _ok(256, -1.4, zero_cm=-40.0),
+            _ok(512, -1.5, zero_cm=-40.0),
+        ]
+        self.assertIsNone(harness.next_full_beads(rows))
+        self.assertIsNone(harness.select_bar(rows))
+        self.assertFalse(harness.sequence_converged(rows))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spectral = root / "spectral.csv"
+            out = root / "comparison.csv"
+            _spectral(spectral, harness.TEMPERATURES)
+            ipi = {
+                harness.TEMPERATURES[0]: rows,
+                harness.TEMPERATURES[1]: rows,
+            }
+            table = harness.compare(spectral, ipi, {}, out)
+            stored = _rows_by_temperature(out)
+            self.assertTrue(all(row["success"] == "0" for row in stored))
+            self.assertTrue(all(row["ipi_bar"] == "" for row in stored))
+            self.assertTrue(all(record["success"] is False for record in table))
+
+    def test_the_128_bead_guard_is_unchanged(self):
+        self.assertEqual(harness.require_rigid_zeros(20.3), 20.3)
+        with self.assertRaises(harness.DroppedModeError):
+            harness.require_rigid_zeros(40.0)
+        with self.assertRaises(harness.DroppedModeError):
+            harness.require_rigid_zeros(-40.0)
+        rows = [
+            _ok(16, -16.1),
+            _ok(32, -16.2),
+            _ok(64, -16.21, zero_cm=5.0),
+            _ok(128, -16.22, zero_cm=40.0),
+        ]
+        self.assertIsNone(harness.select_bar(rows))
+        self.assertEqual(harness.next_full_beads(rows), 256)
 
     def test_help_states_the_success_rule(self):
         proc = subprocess.run(

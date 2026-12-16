@@ -4,7 +4,9 @@ The result is 1 when every required temperature meets the success rule.
 The result is 0 when any required temperature misses that rule.
 A temperature passes when both ladders are complete.
 The absolute ln k gap is at most the sum of the two bars.
+The i-PI bar uses two guarded endpoints, first 64 beads and 128 beads.
 The Snakefile reruns the spectral arm and the i-PI arm.
+The benchmark allows 600 seconds.
 Opt-in temperatures stay out of this result.
 """
 
@@ -19,6 +21,8 @@ from h3lsth_ipi import TEMPERATURES
 
 
 class LsthIpi:
+    timeout = 600
+
     def track_success(self):
         bench = Path(__file__).resolve().parents[1]
         env = os.environ.copy()
