@@ -815,12 +815,7 @@ def run_ipi(workdir, temperature, n_half, frames, address, info):
         row["reason"] = "optimization did not converge"
         _write_row(workdir, row)
         return row
-    try:
-        rate = instanton_ln_k(restart, info)
-    except DroppedModeError as error:
-        row["reason"] = str(error)
-        _write_row(workdir, row)
-        return row
+    rate = instanton_ln_k(restart, info)
     row["ok"] = bool(rate["ok"])
     row["reason"] = rate.get("reason", "")
     if rate["ok"]:
