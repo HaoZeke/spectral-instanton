@@ -4,7 +4,7 @@
 Both arms call potlibc surface ``h3lsth``.
 Masses are 1.00794 u.
 The value is the IUPAC hydrogen standard atomic weight before 2009.
-That value is not the protium mass.
+The protium mass is a different number.
 The energy zero is the separated H + H2 asymptote.
 The reactant partition function is the usual separated-reactant product.
 That product is an H atom times H2, divided by the H2 symmetry number 2.
@@ -37,6 +37,29 @@ Those rungs record the signed dropped frequency and skip the guard.
 ``H3IPI_EXTRA_TEMPS`` names opt-in temperatures.
 An incomplete opt-in ladder records success 0.
 The process exit follows the two required temperatures.
+``comparison.csv`` has one row per temperature.
+``temperature_K`` is the temperature in kelvin.
+``ln_k_spectral`` is the spectral ln k.
+``spectral_bar`` is the spectral bar.
+``ln_k_ipi`` is the i-PI ln k at the compared rung.
+``ipi_bar`` is the absolute ln k change across the guarded step.
+``full_beads`` is the bead count of the compared rung.
+``delta`` is the spectral ln k minus the i-PI ln k.
+``combined_bar`` is the sum of the two bars.
+``success`` is 1 for a complete ladder inside the combined bar.
+``spectral_forces`` is the spectral gradient count.
+``spectral_hvps`` is the spectral Hessian-vector count.
+``spectral_wall_s`` is the spectral wall time in seconds.
+``ipi_forces`` is the compared-rung driver count.
+``ipi_wall_s`` is the compared-rung wall time in seconds.
+``ladder_forces`` is the driver count summed over finished rungs.
+``ladder_wall_s`` is the wall time summed over finished rungs.
+``bar_lo_beads`` is the lower endpoint of the guarded step.
+``bar_lo_dropped_cm`` is the signed loudest dropped mode there.
+``bar_hi_dropped_cm`` is that mode at the compared rung.
+``kept_cm`` is the signed quietest kept mode at the compared rung.
+An incomplete ladder leaves the i-PI rate fields empty.
+An incomplete ladder sets ``success`` to 0.
 """
 
 from __future__ import annotations
