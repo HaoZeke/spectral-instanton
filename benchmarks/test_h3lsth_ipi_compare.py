@@ -422,6 +422,18 @@ class CompareFailures(unittest.TestCase):
             self.assertTrue(all(row["ipi_bar"] == "" for row in stored))
             self.assertTrue(all(record["success"] is False for record in table))
 
+    def test_a_nan_256_endpoint_adds_no_further_rung(self):
+        rows = [
+            _ok(16, -1.0),
+            _ok(32, -1.1),
+            _ok(64, -1.2, zero_cm=5.0),
+            _ok(128, -1.3, zero_cm=-40.0),
+            _ok(256, -1.4, zero_cm="nan"),
+        ]
+        self.assertIsNone(harness.next_full_beads(rows))
+        self.assertIsNone(harness.select_bar(rows))
+        self.assertFalse(harness.sequence_converged(rows))
+
     def test_help_states_the_success_rule(self):
         proc = subprocess.run(
             [sys.executable, str(Path(harness.__file__)), "--help"],
