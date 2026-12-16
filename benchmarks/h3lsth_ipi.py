@@ -2,7 +2,8 @@
 """Collinear H + H2 instanton rates on LSTH, spectral arm against i-PI.
 
 Both arms call potlibc surface ``h3lsth``.
-Masses are the hydrogen standard atomic weight 1.00794 u.
+Masses are 1.00794 u, the IUPAC hydrogen standard atomic weight before 2009.
+That value is not the protium mass.
 The energy zero is the separated H + H2 asymptote.
 The reactant partition function is the usual separated-reactant product.
 That product is an H atom times H2, divided by the H2 symmetry number 2.
@@ -55,7 +56,8 @@ HARTREE_TO_EV = 27.211386245988
 EV_TO_HARTREE = 1.0 / HARTREE_TO_EV
 KB_HARTREE = 3.1668115634556e-6
 AMU = 1822.8885
-# Hydrogen standard atomic weight 1.00794 u.
+# IUPAC hydrogen standard atomic weight before 2009, 1.00794 u.
+# The current standard is an interval with conventional value 1.008.
 # Rust H_MASS and the i-PI element table use 1.00794 u.
 MASS_U = 1.00794
 MASS = MASS_U * AMU
@@ -1212,7 +1214,9 @@ def run_ladders(work, info, prefix):
 def assert_masses_match():
     """Rust, i-PI and this script share one hydrogen mass.
 
-    The shared value is the hydrogen standard atomic weight 1.00794 u.
+    The shared value is 1.00794 u, the IUPAC hydrogen standard atomic weight
+    before 2009.
+    The amu factor is 1822.8885 in all three.
     """
     root = Path(__file__).resolve().parents[1] / "crates" / "spectral-instanton" / "src"
     h3 = (root / "h3lsth.rs").read_text()
@@ -1234,8 +1238,9 @@ def assert_masses_match():
     expected = (1.00794, 1.00794, 1.00794, 1822.8885, 1822.8885, 1822.8885)
     if found != expected:
         raise SystemExit(
-            "hydrogen standard atomic weight mismatch: "
-            f"python {found[0]} u, rust {found[1]} u, i-PI {found[2]} u"
+            "hydrogen mass mismatch: "
+            f"python {found[0]} u, rust {found[1]} u, i-PI {found[2]} u; "
+            f"amu python {found[3]}, rust {found[4]}, i-PI {found[5]}"
         )
 
 

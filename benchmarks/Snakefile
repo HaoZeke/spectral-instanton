@@ -8,8 +8,9 @@
 rule lsth_ipi_rates:
     """Compare spectral and i-PI instanton rates for collinear H + H2 on LSTH.
 
-    Both arms use potlibc id h3lsth and the hydrogen standard atomic weight
-    1.00794 u.
+    Both arms use potlibc id h3lsth and a hydrogen mass of 1.00794 u.
+    That is the IUPAC standard atomic weight before 2009, not the protium
+    mass.
     The energy zero is the separated H + H2 energy.
     The shared reactant partition function is an H atom times H2, with the
     H2 symmetry number 2.

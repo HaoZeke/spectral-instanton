@@ -202,6 +202,14 @@ class CompareFailures(unittest.TestCase):
         self.assertIn("1.00794", str(caught.exception))
         self.assertIn("1.00782503207", str(caught.exception))
 
+    def test_a_different_ipi_amu_is_named(self):
+        import ipi.utils.units as units
+
+        with mock.patch.object(units.Constants, "amu", 1822.888486209):
+            with self.assertRaises(SystemExit) as caught:
+                harness.assert_masses_match()
+        self.assertIn("1822.888486209", str(caught.exception))
+
     def test_a_quiet_dropped_mode_is_accepted(self):
         self.assertEqual(harness.require_rigid_zeros(20.3), 20.3)
 
