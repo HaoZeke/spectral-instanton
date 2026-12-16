@@ -12,7 +12,8 @@ use crate::error::{MissingBound, ShapeContext, ShapeRefusal, SiError, Uncertifie
 pub struct BernsteinOrbit<'a> {
     /// Sum of the semi-axes. Must exceed 1.
     pub rho: f64,
-    /// Coordinate-major cosine coefficients.
+    /// `dim * k_count` cosine coefficients, with the coordinate index varying
+    /// fastest: `coeff[dim * k + axis]` multiplies `cos(k φ)`.
     pub coeff: &'a [f64],
     /// Number of finite cosine modes, including mode zero.
     pub k_count: usize,
