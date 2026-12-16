@@ -1022,9 +1022,9 @@ def combined_success(delta, spectral_bar, ipi_width):
 
 
 def spectral_summary(csv_path):
-    """Sample mean of ln k and the sample standard deviation.
+    """Sample mean of log kappa and the sample standard deviation.
 
-    The bar is the mean certified bar.
+    The bar is the larger of the mean certified bar and that deviation.
     """
     groups = {}
     with open(csv_path, newline="") as handle:

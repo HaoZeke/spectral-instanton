@@ -190,6 +190,19 @@ class CompareFailures(unittest.TestCase):
             os.environ.pop("H3IPI_EXTRA_TEMPS", None)
             self.assertEqual(harness.extra_temperatures(), ())
 
+    def test_the_spectral_bar_is_the_larger_spread(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spectral = Path(tmp) / "spectral.csv"
+            _spectral(spectral, harness.TEMPERATURES)
+            quiet = harness.spectral_summary(spectral)[harness.TEMPERATURES[0]]
+            self.assertEqual(quiet["bar"], 1.0e-5)
+            first = f"0,{harness.TEMPERATURES[0]:.6f},"
+            text = spectral.read_text().replace(first + "1.0,", first + "1.1,")
+            spectral.write_text(text)
+            loud = harness.spectral_summary(spectral)[harness.TEMPERATURES[0]]
+            self.assertAlmostEqual(loud["bar"], loud["std_log_kappa"])
+            self.assertGreater(loud["bar"], loud["mean_bar"])
+
     def test_hydrogen_masses_match(self):
         harness.assert_masses_match()
 
