@@ -422,6 +422,75 @@ class CompareFailures(unittest.TestCase):
             self.assertTrue(all(row["ipi_bar"] == "" for row in stored))
             self.assertTrue(all(record["success"] is False for record in table))
 
+    def test_a_blank_kept_mode_records_an_incomplete_row(self):
+        rows = [
+            _ok(16, -16.1),
+            _ok(32, -16.2),
+            _ok(64, -16.21, zero_cm=5.0),
+            _ok(128, -16.22, zero_cm=9.7, kept_cm=""),
+        ]
+        self.assertIsNotNone(harness.select_bar(rows))
+        blank = (
+            "ln_k_spectral",
+            "ln_k_ipi",
+            "ipi_bar",
+            "full_beads",
+            "delta",
+            "combined_bar",
+            "ipi_forces",
+            "ipi_wall_s",
+            "ladder_forces",
+            "ladder_wall_s",
+            "bar_lo_beads",
+            "bar_lo_dropped_cm",
+            "bar_hi_dropped_cm",
+            "kept_cm",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spectral = root / "spectral.csv"
+            out = root / "comparison.csv"
+            _spectral(spectral, harness.TEMPERATURES)
+            ipi = {
+                harness.TEMPERATURES[0]: rows,
+                harness.TEMPERATURES[1]: rows,
+            }
+            table = harness.compare(spectral, ipi, {}, out)
+            stored = _rows_by_temperature(out)
+            self.assertEqual(len(stored), len(harness.TEMPERATURES))
+            for row in stored:
+                self.assertEqual(row["success"], "0")
+                for name in blank:
+                    self.assertEqual(row[name], "")
+                self.assertNotEqual(row["spectral_bar"], "")
+                self.assertNotEqual(row["spectral_forces"], "")
+                self.assertNotEqual(row["spectral_hvps"], "")
+                self.assertNotEqual(row["spectral_wall_s"], "")
+            self.assertTrue(all(record["success"] is False for record in table))
+            self.assertTrue(all(record["ipi_bar"] is None for record in table))
+        counted = _ok(128, -16.22, zero_cm=9.7, kept_cm=40.0)
+        counted["pes_calls"] = ""
+        quiet = [
+            _ok(16, -16.1),
+            _ok(32, -16.2),
+            _ok(64, -16.21, zero_cm=5.0),
+            counted,
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spectral = root / "spectral.csv"
+            out = root / "comparison.csv"
+            _spectral(spectral, harness.TEMPERATURES)
+            ipi = {
+                harness.TEMPERATURES[0]: quiet,
+                harness.TEMPERATURES[1]: quiet,
+            }
+            table = harness.compare(spectral, ipi, {}, out)
+            stored = _rows_by_temperature(out)
+            self.assertTrue(all(row["success"] == "0" for row in stored))
+            self.assertTrue(all(row["ipi_forces"] == "" for row in stored))
+            self.assertTrue(all(record["success"] is False for record in table))
+
     def test_a_nan_256_endpoint_adds_no_further_rung(self):
         rows = [
             _ok(16, -1.0),

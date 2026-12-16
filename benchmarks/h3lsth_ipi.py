@@ -1108,6 +1108,11 @@ def extra_temperatures():
     return tuple(found)
 
 
+def _cell_blank(value):
+    """True for a missing or empty comparison cell."""
+    return value is None or str(value).strip() == ""
+
+
 def compare(spectral_csv, ipi_rows, info, out_csv):
     spectral = spectral_summary(spectral_csv)
     lines = [COMPARISON_HEADER]
@@ -1129,6 +1134,11 @@ def compare(spectral_csv, ipi_rows, info, out_csv):
             continue
         _width, finished = ipi_bar(rows)
         last = chosen["hi_row"]
+        if _cell_blank(last.get("kept_cm")) or _cell_blank(last.get("pes_calls")):
+            record = _blank(temperature, spec, "i-PI bead sequence is incomplete")
+            table.append(record)
+            lines.append(_failure_line(temperature, spec))
+            continue
         ln_s = ln_k_spectral(spec["mean_log_kappa"], temperature, info)
         ln_i = float(last["ln_k"])
         delta = ln_s - ln_i
