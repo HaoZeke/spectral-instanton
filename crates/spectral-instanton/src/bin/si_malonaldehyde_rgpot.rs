@@ -6,19 +6,22 @@ mod cpmd;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cpmd::{atomic_number, load_f64, read_con, Con, AMU_TO_AU};
 use rgpot_core::engine::{EnginePotential, EngineRequest};
 use spectral_instanton::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use spectral_instanton::{
-    cold_ln_kappa_with_preconditioner, cold_ln_kappa_with_symmetry, ColdOptions,
-    ColdPreconditioner, ColdSystem, QuarterSymmetry, RgpotGate, SiError, KB_DEFAULT,
+    cold_ln_kappa, cold_ln_kappa_with_preconditioner, cold_ln_kappa_with_symmetry, ColdOptions,
+    ColdPreconditioner, ColdSystem, LN_KAPPA_CERTIFICATION_BAR, QuarterSymmetry, RgpotGate,
+    SiError, KB_DEFAULT,
 };
 
 const ARCHIVE_KAPPA_100K: f64 = 726.298_992_530_546;
 const ARCHIVE_LN_KAPPA_100K: f64 = 6.587_961_766_090_75;
 const ARCHIVE_TEMPERATURE_K: f64 = 100.0;
 const RICHARDSON_STEP_BOHR: f64 = 5.0e-3;
+const TEMPERATURES_K: [f64; 3] = [250.0, 200.0, 150.0];
 const GENERIC_ROTATION: [[f64; 3]; 3] = [
     [-2.0 / 3.0, 2.0 / 15.0, 11.0 / 15.0],
     [2.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0],
@@ -32,29 +35,20 @@ struct Station {
 }
 
 struct EngineHost {
-    engine: EnginePotential,
     atomic_numbers: Vec<i32>,
     cell: [f64; 9],
     force_calls: u64,
     hvps: u64,
+    hessian_calls: u64,
+    analytic: bool,
+    richardson_step: f64,
+    engine: Option<EnginePotential>,
 }
 
 impl EngineHost {
     fn one(&mut self, coordinates: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
-        require_finite_slice(coordinates, "malonaldehyde geometry")?;
         let mut positions = vec![0.0; coordinates.len()];
-        for (source, target) in coordinates
-            .chunks_exact(3)
-            .zip(positions.chunks_exact_mut(3))
-        {
-            for row in 0..3 {
-                let rotated = finite_sum(
-                    (0..3).map(|column| GENERIC_ROTATION[row][column] * source[column]),
-                    "malonaldehyde rotated geometry",
-                )?;
-                target[row] = require_finite(rotated / ANGSTROM_TO_BOHR, "malonaldehyde position")?;
-            }
-        }
+        rotate_to_engine(coordinates, &mut positions)?;
         let request = EngineRequest {
             positions: &positions,
             atomic_numbers: &self.atomic_numbers,
@@ -62,6 +56,8 @@ impl EngineHost {
         };
         let result = self
             .engine
+            .as_mut()
+            .ok_or_else(|| SiError::runtime("rgpot engine is not loaded"))?
             .force(&request)
             .map_err(|error| SiError::runtime(format!("rgpot engine force: {error}")))?;
         self.force_calls += 1;
@@ -89,12 +85,50 @@ impl EngineHost {
     }
 
     fn product(&mut self, x: &[f64], direction: &[f64]) -> Result<Vec<f64>, SiError> {
-        let Some((plus, minus, scale)) = normalized_stencil(x, direction, RICHARDSON_STEP_BOHR)?
+        if self.analytic {
+            return self.analytic_product(x, direction);
+        }
+        self.richardson_product(x, direction)
+    }
+
+    /// `H v` from `rgpot_engine_hvp`. The direction is rotated and scaled into
+    /// the engine frame, and the product is rotated back to host bohr.
+    fn analytic_product(&mut self, x: &[f64], direction: &[f64]) -> Result<Vec<f64>, SiError> {
+        if x.len() != direction.len() {
+            return Err(SiError::value("malonaldehyde HVP dimensions disagree"));
+        }
+        let length = direction_norm(direction)?;
+        if length == 0.0 {
+            return Ok(vec![0.0; x.len()]);
+        }
+        let mut positions = vec![0.0; x.len()];
+        let mut direction_engine = vec![0.0; direction.len()];
+        rotate_to_engine(x, &mut positions)?;
+        rotate_to_engine(direction, &mut direction_engine)?;
+        let request = EngineRequest {
+            positions: &positions,
+            atomic_numbers: &self.atomic_numbers,
+            box_matrix: &self.cell,
+        };
+        let product = self
+            .engine
+            .as_mut()
+            .ok_or_else(|| SiError::runtime("rgpot engine is not loaded"))?
+            .hvp(&request, &direction_engine)
+            .map_err(|error| SiError::runtime(format!("rgpot engine hvp: {error}")))?;
+        self.hvps += 1;
+        let mut host = vec![0.0; x.len()];
+        rotate_hessian_product_to_host(&product, &mut host)?;
+        Ok(host)
+    }
+
+    fn richardson_product(&mut self, x: &[f64], direction: &[f64]) -> Result<Vec<f64>, SiError> {
+        let Some((plus, minus, scale)) = normalized_stencil(x, direction, self.richardson_step)?
         else {
             return Ok(vec![0.0; x.len()]);
         };
         let Some((wide_plus, wide_minus, wide_scale)) =
-            normalized_stencil(x, direction, 2.0 * RICHARDSON_STEP_BOHR)?
+            normalized_stencil(x, direction, 2.0 * self.richardson_step)?
         else {
             return Ok(vec![0.0; x.len()]);
         };
@@ -163,13 +197,8 @@ fn normalized_stencil(
         return Err(SiError::value("malonaldehyde HVP step is not positive"));
     }
     require_finite_slice(x, "malonaldehyde HVP geometry")?;
-    require_finite_slice(direction, "malonaldehyde HVP direction")?;
-    let mut length = 0.0_f64;
-    for component in direction {
-        length = length.hypot(*component);
-        require_finite(length, "malonaldehyde HVP direction norm")?;
-    }
-    if length <= f64::EPSILON {
+    let length = direction_norm(direction)?;
+    if length == 0.0 {
         return Ok(None);
     }
     let mut plus = Vec::with_capacity(x.len());
@@ -186,6 +215,122 @@ fn normalized_stencil(
     }
     let scale = require_finite(length / (2.0 * step), "malonaldehyde HVP scale")?;
     Ok(Some((plus, minus, scale)))
+}
+
+fn direction_norm(direction: &[f64]) -> Result<f64, SiError> {
+    let mut length = 0.0_f64;
+    for component in direction {
+        length = length.hypot(*component);
+        require_finite(length, "malonaldehyde HVP direction norm")?;
+    }
+    Ok(length)
+}
+
+/// Host Cartesian bohr to the engine frame: `x_eng = R x / a`.
+fn rotate_to_engine(host: &[f64], engine: &mut [f64]) -> Result<(), SiError> {
+    require_finite_slice(host, "malonaldehyde geometry")?;
+    for (source, target) in host.chunks_exact(3).zip(engine.chunks_exact_mut(3)) {
+        for row in 0..3 {
+            let rotated = finite_sum(
+                (0..3).map(|column| GENERIC_ROTATION[row][column] * source[column]),
+                "malonaldehyde rotated geometry",
+            )?;
+            target[row] = require_finite(rotated / ANGSTROM_TO_BOHR, "malonaldehyde position")?;
+        }
+    }
+    Ok(())
+}
+
+/// Engine Hessian-vector product back to host bohr.
+///
+/// `v_eng = R v / a` already carries one factor of `1/a`, so
+/// `H v = R^T (H_eng v_eng) * e / a`.
+fn rotate_hessian_product_to_host(engine: &[f64], host: &mut [f64]) -> Result<(), SiError> {
+    require_finite_slice(engine, "rgpot Hessian product")?;
+    for (source, target) in engine.chunks_exact(3).zip(host.chunks_exact_mut(3)) {
+        for column in 0..3 {
+            let mixed = finite_sum(
+                (0..3).map(|row| GENERIC_ROTATION[row][column] * source[row]),
+                "malonaldehyde rotated Hessian product",
+            )?;
+            target[column] = require_finite(
+                mixed * EV_TO_HARTREE / ANGSTROM_TO_BOHR,
+                "malonaldehyde HVP",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Nominal solver bar, half-step solver bar, and `|ln κ(h) − ln κ(h/2)|`.
+///
+/// The sum has to be finite and at most the certification bar. A refused or
+/// non-finite half-step is an infinite half-step bar, so the sum is unbounded.
+/// An analytic product has no half-step: that bar and the sensitivity are zero.
+fn certified_bar(solver_bar: f64, half_bar: f64, sensitivity: f64) -> Result<f64, SiError> {
+    let bar = solver_bar + half_bar + sensitivity;
+    if !solver_bar.is_finite()
+        || !half_bar.is_finite()
+        || !sensitivity.is_finite()
+        || solver_bar < 0.0
+        || half_bar < 0.0
+        || sensitivity < 0.0
+        || !(bar <= LN_KAPPA_CERTIFICATION_BAR)
+    {
+        return Err(SiError::runtime(format!(
+            "ln kappa bar {bar:.6e} exceeds certification bar {LN_KAPPA_CERTIFICATION_BAR:.6e}"
+        )));
+    }
+    Ok(bar)
+}
+
+/// A batch evaluation cannot return [`SiError`]. [`RgpotGate::evaluate`] stores
+/// that error and fills the batch with finite zeros. Those zeros pass a
+/// finiteness check, so a cold `Ok` is still a refusal when the latch is set.
+/// The latched error wins over both `Ok` and a later solver error.
+fn promote_latched<F, T>(gate: &mut RgpotGate<F>, result: Result<T, SiError>) -> Result<T, SiError>
+where
+    F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError>,
+{
+    if let Some(error) = gate.take_failure() {
+        return Err(error);
+    }
+    result
+}
+
+/// Load a new engine and drop cached geometries so one solve does not inherit
+/// the previous solve's SCC history or force cache. `step` is the Richardson
+/// length for the solve that follows.
+fn reset_surface(
+    host: &Mutex<EngineHost>,
+    gate: &mut RgpotGate<impl FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError>>,
+    engine_path: &Path,
+    config: &[u8],
+    step: f64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    {
+        let mut guard = host
+            .lock()
+            .map_err(|_| SiError::runtime("rgpot count lock poisoned"))?;
+        guard.engine = None;
+    }
+    let engine = unsafe { EnginePotential::load(engine_path, config) }
+        .map_err(|error| format!("rgpot engine reload: {error}"))?;
+    let caps = engine
+        .caps()
+        .map_err(|error| format!("rgpot engine caps: {error}"))?;
+    {
+        let mut guard = host
+            .lock()
+            .map_err(|_| SiError::runtime("rgpot count lock poisoned"))?;
+        if caps.analytic_hvp != guard.analytic {
+            return Err("reloaded engine curvature does not match the first engine".into());
+        }
+        guard.engine = Some(engine);
+        guard.richardson_step = step;
+    }
+    gate.clear_geometry_cache();
+    Ok(())
 }
 
 fn station(frame: &Con) -> Station {
@@ -337,7 +482,7 @@ fn parse_arguments() -> Result<Arguments, SiError> {
 
 fn parse_arguments_from(mut args: impl Iterator<Item = String>) -> Result<Arguments, SiError> {
     const USAGE: &str = "usage: si-malonaldehyde-rgpot ENGINE CONFIG [ARCHIVE_ROOT|-] \
-         [half|auto|both] [TEMPERATURE_K] [--temperature KELVIN] \
+         [half|auto|both|transfer] [TEMPERATURE_K] [--temperature KELVIN] \
          [--preconditioner saddle|nodal]";
     let mut positional = Vec::new();
     let mut temperature = ARCHIVE_TEMPERATURE_K;
@@ -371,8 +516,13 @@ fn parse_arguments_from(mut args: impl Iterator<Item = String>) -> Result<Argume
         Some(route) => route,
         None => "both".to_owned(),
     };
-    if !matches!(route.as_str(), "half" | "auto" | "both") {
-        return Err(SiError::value("route must be half, auto, or both"));
+    if !matches!(route.as_str(), "half" | "auto" | "both" | "transfer") {
+        return Err(SiError::value(
+            "route must be half, auto, both, or transfer",
+        ));
+    }
+    if route == "transfer" && temperature_flag {
+        return Err(SiError::value("transfer uses 250 K, 200 K and 150 K"));
     }
     if preconditioner != ColdPreconditioner::Saddle && route != "half" {
         return Err(SiError::value(
@@ -380,6 +530,9 @@ fn parse_arguments_from(mut args: impl Iterator<Item = String>) -> Result<Argume
         ));
     }
     if let Some(value) = positional.next() {
+        if route == "transfer" {
+            return Err(SiError::value("transfer uses 250 K, 200 K and 150 K"));
+        }
         if temperature_flag {
             return Err(SiError::value(
                 "the temperature is given by --temperature or as the fifth argument, not both",
@@ -426,12 +579,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let config = std::fs::read(config_path)?;
     let engine = unsafe { EnginePotential::load(&engine_path, &config) }?;
+    let caps = engine
+        .caps()
+        .map_err(|error| format!("rgpot engine caps: {error}"))?;
+    let analytic = caps.analytic_hvp;
+    println!(
+        "curvature={} step_bohr={RICHARDSON_STEP_BOHR:.6e}",
+        if analytic {
+            "analytic_hvp"
+        } else {
+            "richardson"
+        }
+    );
     let host = Arc::new(Mutex::new(EngineHost {
-        engine,
         atomic_numbers: saddle.atomic_numbers.clone(),
         cell: [0.0; 9],
         force_calls: 0,
         hvps: 0,
+        hessian_calls: 0,
+        analytic,
+        richardson_step: RICHARDSON_STEP_BOHR,
+        engine: Some(engine),
     }));
     let force_host = Arc::clone(&host);
     let mut gate = RgpotGate::new(move |coordinates: &[f64]| {
@@ -447,6 +615,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|_| SiError::runtime("rgpot HVP lock poisoned"))?
             .product(coordinates, direction)
     });
+    if analytic {
+        let hessian_host = Arc::clone(&host);
+        gate.set_hessian(move |coordinates| {
+            let mut guard = hessian_host
+                .lock()
+                .map_err(|_| SiError::runtime("rgpot Hessian lock poisoned"))?;
+            let n = coordinates.len();
+            let mut hessian = vec![0.0; n * n];
+            for column in 0..n {
+                let mut direction = vec![0.0; n];
+                direction[column] = 1.0;
+                let product = guard.analytic_product(coordinates, &direction)?;
+                for row in 0..n {
+                    hessian[row * n + column] = product[row];
+                }
+            }
+            Ok(hessian)
+        });
+    }
 
     let (minimum_energy, minimum_gradient) = gate.one(&minimum.coordinates)?;
     let (saddle_energy, saddle_gradient) = gate.one(&saddle.coordinates)?;
@@ -473,8 +660,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "saddle_hessian_max_error={:.9e}",
             max_abs_difference(&saddle_hessian, &saddle_reference)?
         );
+        let mut guard = host
+            .lock()
+            .map_err(|_| SiError::runtime("rgpot count lock poisoned"))?;
+        guard.hessian_calls += 2;
     } else {
         println!("archive_hessian_comparison=skipped");
+    }
+    {
+        let guard = host
+            .lock()
+            .map_err(|_| SiError::runtime("rgpot count lock poisoned"))?;
+        println!(
+            "station_forces={} station_hvps={} station_hessian_calls={}",
+            guard.force_calls, guard.hvps, guard.hessian_calls
+        );
     }
     let system = ColdSystem {
         masses: &saddle.masses,
@@ -483,6 +683,170 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         molecule: true,
         periodic: false,
     };
+    if route == "transfer" {
+        let mut refused = Vec::new();
+        for temperature in TEMPERATURES_K {
+            reset_surface(
+                &host,
+                &mut gate,
+                &engine_path,
+                &config,
+                RICHARDSON_STEP_BOHR,
+            )?;
+            let (before_forces, before_hvps, before_hessians) = {
+                let guard = host
+                    .lock()
+                    .map_err(|_| SiError::runtime("rgpot count lock poisoned"))?;
+                (
+                    guard.force_calls,
+                    guard.hvps,
+                    guard.hessian_calls + gate.hessians(),
+                )
+            };
+            let started = Instant::now();
+            let rate = cold_ln_kappa(&mut gate, &system, 1.0 / (KB_DEFAULT * temperature));
+            let rate = promote_latched(&mut gate, rate);
+            let wall_s = started.elapsed().as_secs_f64();
+            let (forces, hvp_calls, hessian_calls, analytic) = {
+                let guard = host
+                    .lock()
+                    .map_err(|_| SiError::runtime("rgpot count lock poisoned"))?;
+                (
+                    guard.force_calls - before_forces,
+                    guard.hvps - before_hvps,
+                    guard.hessian_calls + gate.hessians() - before_hessians,
+                    guard.analytic,
+                )
+            };
+            let curvature = if analytic {
+                "analytic_hvp"
+            } else {
+                "richardson"
+            };
+            let rate = match rate {
+                Ok(rate) => rate,
+                Err(err) => {
+                    println!(
+                        "temperature_k={temperature:.0} ln_kappa=refused curvature={curvature} \
+                         step_bohr={RICHARDSON_STEP_BOHR:.6e} forces={forces} \
+                         hessian_calls={hessian_calls} hvp_calls={hvp_calls} wall_s={wall_s:.3} \
+                         refusal={err}"
+                    );
+                    refused.push(format!("{temperature:.0} K: {err}"));
+                    continue;
+                }
+            };
+            let (
+                sensitivity,
+                half_bar,
+                sensitivity_forces,
+                sensitivity_hvps,
+                sensitivity_hessians,
+                sensitivity_wall_s,
+                sensitivity_refusal,
+            ) = if analytic {
+                (0.0, 0.0, 0, 0, 0, 0.0, None)
+            } else {
+                reset_surface(
+                    &host,
+                    &mut gate,
+                    &engine_path,
+                    &config,
+                    0.5 * RICHARDSON_STEP_BOHR,
+                )?;
+                let (half_before_forces, half_before_hvps, half_before_hessians) = {
+                    let guard = host
+                        .lock()
+                        .map_err(|_| SiError::runtime("rgpot count lock poisoned"))?;
+                    (
+                        guard.force_calls,
+                        guard.hvps,
+                        guard.hessian_calls + gate.hessians(),
+                    )
+                };
+                let half_started = Instant::now();
+                let half = cold_ln_kappa(&mut gate, &system, 1.0 / (KB_DEFAULT * temperature));
+                let half = promote_latched(&mut gate, half);
+                let half_wall = half_started.elapsed().as_secs_f64();
+                let (half_forces, half_hvps, half_hessians) = {
+                    let mut guard = host
+                        .lock()
+                        .map_err(|_| SiError::runtime("rgpot count lock poisoned"))?;
+                    guard.richardson_step = RICHARDSON_STEP_BOHR;
+                    (
+                        guard.force_calls - half_before_forces,
+                        guard.hvps - half_before_hvps,
+                        guard.hessian_calls + gate.hessians() - half_before_hessians,
+                    )
+                };
+                match half {
+                    Ok(half_rate) => (
+                        (rate.log_kappa - half_rate.log_kappa).abs(),
+                        half_rate.bar,
+                        half_forces,
+                        half_hvps,
+                        half_hessians,
+                        half_wall,
+                        None,
+                    ),
+                    Err(err) => (
+                        f64::INFINITY,
+                        f64::INFINITY,
+                        half_forces,
+                        half_hvps,
+                        half_hessians,
+                        half_wall,
+                        Some(err.to_string()),
+                    ),
+                }
+            };
+            let half_step = 0.5 * RICHARDSON_STEP_BOHR;
+            match certified_bar(rate.bar, half_bar, sensitivity) {
+                Ok(bar) => println!(
+                    "temperature_k={temperature:.0} ln_kappa={:.16} solver_bar={:.6e} \
+                     half_bar={half_bar:.6e} sensitivity={sensitivity:.6e} bar={bar:.6e} \
+                     curvature={curvature} \
+                     step_bohr={RICHARDSON_STEP_BOHR:.6e} sensitivity_step_bohr={half_step:.6e} \
+                     forces={forces} hessian_calls={hessian_calls} hvp_calls={hvp_calls} \
+                     sensitivity_forces={sensitivity_forces} \
+                     sensitivity_hessian_calls={sensitivity_hessians} \
+                     sensitivity_hvp_calls={sensitivity_hvps} wall_s={wall_s:.3} \
+                     sensitivity_wall_s={sensitivity_wall_s:.3} refusal=none newton_steps={}",
+                    rate.log_kappa, rate.bar, rate.newton_steps
+                ),
+                Err(err) => {
+                    let because = match &sensitivity_refusal {
+                        Some(inner) => format!(
+                            "the Richardson step sensitivity at {half_step:.6e} bohr was refused: {inner}; {err}"
+                        ),
+                        None => err.to_string(),
+                    };
+                    let combined = rate.bar + half_bar + sensitivity;
+                    println!(
+                        "temperature_k={temperature:.0} ln_kappa={:.16} solver_bar={:.6e} \
+                         half_bar={half_bar:.6e} sensitivity={sensitivity:.6e} \
+                         bar={combined:.6e} curvature={curvature} \
+                         step_bohr={RICHARDSON_STEP_BOHR:.6e} sensitivity_step_bohr={half_step:.6e} \
+                         forces={forces} hessian_calls={hessian_calls} hvp_calls={hvp_calls} \
+                         sensitivity_forces={sensitivity_forces} \
+                         sensitivity_hessian_calls={sensitivity_hessians} \
+                         sensitivity_hvp_calls={sensitivity_hvps} wall_s={wall_s:.3} \
+                         sensitivity_wall_s={sensitivity_wall_s:.3} newton_steps={} refusal={because}",
+                        rate.log_kappa, rate.bar, rate.newton_steps
+                    );
+                    refused.push(format!("{temperature:.0} K: {because}"));
+                }
+            }
+        }
+        if !refused.is_empty() {
+            return Err(SiError::runtime(format!(
+                "a requested temperature was refused: {}",
+                refused.join("; ")
+            ))
+            .into());
+        }
+        return Ok(());
+    }
     let beta = 1.0 / (KB_DEFAULT * temperature);
     if matches!(route.as_str(), "half" | "both") {
         let before = {
@@ -498,6 +862,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ColdOptions::default(),
             preconditioner,
         );
+        let rate = promote_latched(&mut gate, rate);
         let after = host
             .lock()
             .map_err(|_| SiError::runtime("rgpot count lock poisoned"))?;
@@ -557,6 +922,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ColdOptions::default(),
             QuarterSymmetry::Auto,
         );
+        let reflected = promote_latched(&mut gate, reflected);
         let after_auto = host
             .lock()
             .map_err(|_| SiError::runtime("rgpot count lock poisoned"))?;
@@ -588,16 +954,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        at_archive_temperature, morse_index_field, newton_steps_field, normalized_stencil,
-        parse_arguments_from, parse_positional_temperature, parse_temperature, referee_fields,
-        ARCHIVE_LN_KAPPA_100K, ARCHIVE_TEMPERATURE_K, GENERIC_ROTATION,
+        at_archive_temperature, certified_bar, max_abs_difference, morse_index_field,
+        newton_steps_field, normalized_stencil, parse_arguments_from, parse_positional_temperature,
+        parse_temperature, promote_latched, referee_fields, rotate_hessian_product_to_host,
+        rotate_to_engine, ARCHIVE_LN_KAPPA_100K, ARCHIVE_TEMPERATURE_K, GENERIC_ROTATION,
     };
+    use spectral_instanton::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
     use spectral_instanton::ColdPreconditioner;
 
     fn parsed(line: &str) -> Result<super::Arguments, SiError> {
         parse_arguments_from(line.split_whitespace().map(str::to_owned))
     }
-    use spectral_instanton::SiError;
+    use spectral_instanton::{Pes, RgpotGate, SiError};
+
+    #[test]
+    fn a_latched_rgpot_failure_refuses_a_finite_placeholder_rate() {
+        let mut gate = RgpotGate::new(|_x: &[f64]| Err(SiError::runtime("typed engine failure")));
+        let got = gate.evaluate(&[1.0, 2.0], 1, 2, 1);
+        assert_eq!(got.energy, vec![0.0]);
+        assert_eq!(got.gradient, Some(vec![0.0, 0.0]));
+        assert!(got
+            .energy
+            .iter()
+            .chain(got.gradient.iter().flatten())
+            .all(|value| value.is_finite()));
+        match promote_latched(&mut gate, Ok(())) {
+            Err(SiError::Runtime(message)) => {
+                assert!(message.contains("typed engine failure"), "{message}");
+            }
+            other => panic!("a latched failure was accepted: {other:?}"),
+        }
+        assert!(gate.take_failure().is_none());
+
+        let mut quiet = RgpotGate::new(|x: &[f64]| Ok((1.0, vec![0.0; x.len()])));
+        assert!(matches!(promote_latched(&mut quiet, Ok(())), Ok(())));
+        assert!(matches!(
+            promote_latched(
+                &mut quiet,
+                Err::<(), _>(SiError::value("Hessian step is not positive"))
+            ),
+            Err(SiError::Value(message)) if message.contains("Hessian step")
+        ));
+
+        let mut latched =
+            RgpotGate::new(|_x: &[f64]| Err(SiError::runtime("typed engine failure")));
+        let _ = latched.evaluate(&[0.0], 1, 1, 0);
+        assert!(matches!(
+            promote_latched(
+                &mut latched,
+                Err::<(), _>(SiError::value("later solver error"))
+            ),
+            Err(SiError::Runtime(message)) if message.contains("typed engine failure")
+        ));
+    }
 
     #[test]
     fn a_temperature_that_is_not_finite_and_positive_is_refused() {
@@ -752,12 +1161,16 @@ mod tests {
     }
 
     #[test]
-    fn stencil_skips_twofloat_low_word_scale() {
+    fn an_exact_zero_direction_is_the_only_skipped_stencil() {
         let x = [1.0, -2.0];
-        let direction = [0.25 * f64::EPSILON, 0.0];
-        assert!(normalized_stencil(&x, &direction, 0.01)
-            .expect("valid low-word stencil")
+        let tiny = [0.25 * f64::EPSILON, 0.0];
+        assert!(normalized_stencil(&x, &tiny, 0.01)
+            .expect("tiny direction")
+            .is_some());
+        assert!(normalized_stencil(&x, &[0.0, 0.0], 0.01)
+            .expect("exact zero")
             .is_none());
+        assert!(normalized_stencil(&x, &[f64::NAN, 0.0], 0.01).is_err());
     }
 
     #[test]
@@ -804,5 +1217,60 @@ mod tests {
                     - GENERIC_ROTATION[1][1] * GENERIC_ROTATION[2][0]);
         assert!(determinant.is_finite());
         assert!((determinant - 1.0).abs() <= 8.0 * f64::EPSILON);
+    }
+
+    #[test]
+    fn curvature_bar_includes_the_half_step_bar() {
+        let accepted = certified_bar(5.0e-5, 1.0e-6, 1.0e-6).expect("sum inside the bar");
+        assert!((accepted - 5.2e-5).abs() <= 1.0e-18);
+        let revealed = certified_bar(1.0e-6, 9.0e-5, 0.0).expect("half-step bar is counted");
+        assert!((revealed - 9.1e-5).abs() <= 1.0e-18);
+        let on_the_bar = certified_bar(1.0e-4, 0.0, 0.0).expect("the bar itself is accepted");
+        assert!((on_the_bar - 1.0e-4).abs() <= 1.0e-18);
+        let refused = certified_bar(1.0e-6, 9.0e-5, 2.0e-5).expect_err("sum past the bar");
+        assert!(refused.to_string().contains("exceeds certification bar"));
+        assert!(certified_bar(5.0e-5, 0.0, 1.273e-4).is_err());
+        assert!(certified_bar(-1.0e-8, 0.0, 0.0).is_err());
+        assert!(certified_bar(f64::NAN, 0.0, 0.0).is_err());
+        assert!(certified_bar(1.0e-6, f64::NAN, 0.0).is_err());
+        assert!(certified_bar(1.0e-6, f64::INFINITY, 0.0).is_err());
+        assert!(certified_bar(0.0, 0.0, f64::INFINITY).is_err());
+    }
+
+    #[test]
+    fn a_non_finite_archive_difference_is_an_error() {
+        let err = max_abs_difference(&[1.0], &[f64::NAN]).expect_err("NaN comparison");
+        assert!(err.to_string().contains("not finite"));
+    }
+
+    #[test]
+    fn analytic_frame_maps_an_isotropic_hessian() {
+        let curvature = 2.5;
+        let direction = [0.2, -0.4, 0.1, 0.0, 0.3, -0.2];
+        let mut direction_engine = vec![0.0; direction.len()];
+        rotate_to_engine(&direction, &mut direction_engine).expect("finite direction");
+        let scale = curvature * ANGSTROM_TO_BOHR * ANGSTROM_TO_BOHR / EV_TO_HARTREE;
+        let product_engine: Vec<f64> = direction_engine.iter().map(|value| scale * value).collect();
+        let mut host = vec![0.0; direction.len()];
+        rotate_hessian_product_to_host(&product_engine, &mut host).expect("finite product");
+        for (got, component) in host.iter().zip(direction) {
+            assert!((got - curvature * component).abs() <= 1.0e-9);
+        }
+    }
+
+    #[test]
+    fn the_transfer_route_uses_the_three_fixed_temperatures() {
+        let transfer = parsed("engine config - transfer").unwrap();
+        assert_eq!(transfer.route, "transfer");
+        assert!(transfer.archive.is_none());
+        assert_eq!(transfer.temperature, ARCHIVE_TEMPERATURE_K);
+        for line in [
+            "engine config - transfer 250",
+            "engine config - transfer --temperature 250",
+            "--temperature 250 engine config - transfer",
+            "engine config archive transfer --preconditioner nodal",
+        ] {
+            assert!(matches!(parsed(line), Err(SiError::Value(_))), "{line}");
+        }
     }
 }

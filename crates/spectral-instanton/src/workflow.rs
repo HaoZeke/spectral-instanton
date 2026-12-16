@@ -1321,6 +1321,33 @@ impl Pes for WorkflowOracle {
             Self::Rgpot(pes) => pes.set_phase(phase),
         }
     }
+
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &crate::pes::BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        match self {
+            Self::Cbe(pes) => pes.certified_bernstein_hessian_bound(orbit),
+            Self::Rgpot(pes) => pes.certified_bernstein_hessian_bound(orbit),
+        }
+    }
+
+    fn certified_real_hessian_bound(
+        &mut self,
+        orbit: &crate::pes::BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        match self {
+            Self::Cbe(pes) => pes.certified_real_hessian_bound(orbit),
+            Self::Rgpot(pes) => pes.certified_real_hessian_bound(orbit),
+        }
+    }
+
+    fn coupled_well_mpfr_v0(&self) -> Result<f64, SiError> {
+        match self {
+            Self::Cbe(pes) => pes.coupled_well_mpfr_v0(),
+            Self::Rgpot(pes) => pes.coupled_well_mpfr_v0(),
+        }
+    }
 }
 
 #[cfg(feature = "gpridge")]

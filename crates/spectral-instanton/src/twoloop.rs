@@ -2034,6 +2034,24 @@ impl<P: Pes> Pes for Tilted<P> {
     ) -> Result<crate::rigid::RigidSymmetry, crate::error::SiError> {
         self.inner.rigid_symmetry(x, masses)
     }
+
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &crate::pes::BernsteinOrbit<'_>,
+    ) -> Result<f64, crate::error::SiError> {
+        self.inner.certified_bernstein_hessian_bound(orbit)
+    }
+
+    fn certified_real_hessian_bound(
+        &mut self,
+        orbit: &crate::pes::BernsteinOrbit<'_>,
+    ) -> Result<f64, crate::error::SiError> {
+        self.inner.certified_real_hessian_bound(orbit)
+    }
+
+    fn coupled_well_mpfr_v0(&self) -> Result<f64, crate::error::SiError> {
+        self.inner.coupled_well_mpfr_v0()
+    }
 }
 
 #[cfg(test)]

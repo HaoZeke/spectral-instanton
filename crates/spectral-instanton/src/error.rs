@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use crate::mpfr_error::MpfrChebError;
+use crate::mpfr_error::{MpfrChebError, MpfrSectorError};
 
 #[derive(Debug, Clone, Copy)]
 pub enum CollectiveGenerator {
@@ -781,6 +781,40 @@ pub enum CertifiedQuantity {
     OutwardProduct,
     LobattoMass,
     HalfPeriod,
+    /// The mass-weighted interpolation budget used to size a degree.
+    SizingBudget,
+    /// A retained Störmer panel schedule.
+    PanelSchedule,
+    /// A count of retained panels.
+    PanelCount,
+    /// The product of retained panel counts.
+    PairedPanelCount,
+    /// The structural operation count used to size MPFR precision.
+    OperationCount,
+    /// Guard bits on the barycentric accumulation.
+    BarycentricPrecision,
+    /// The derived MPFR precision.
+    PrecisionCount,
+    /// A real CoupledWell orbit passed to a Hessian bound.
+    CoupledRealOrbit,
+    /// The CoupledWell energy scale.
+    CoupledEnergyScale,
+    /// The real-segment CoupledWell Hessian bound.
+    CoupledRealHessianBound,
+    /// A CoupledWell orbit passed to the ellipse majorant.
+    CoupledBernsteinOrbit,
+    /// Distance from a chirp image to an `asinh` branch point.
+    ChirpBranchPoint,
+    /// A positive lower bound on the real chirp span.
+    ChirpSpan,
+    /// The Chebyshev majorant of a CoupledWell orbit on the ellipse.
+    CoupledOrbitMajorant,
+    /// The CoupledWell Hessian majorant on the ellipse.
+    CoupledHessianMajorant,
+    /// The interior matching panel of a retained level.
+    MatchingPoint,
+    /// The propagated Lobatto frame is the two coordinate CoupledWell layout.
+    CoupledWellFrame,
 }
 
 /// Why a Chebyshev certificate was refused. Variants carry the numbers the
@@ -806,6 +840,44 @@ pub enum Uncertified {
     ExponentialOverflow { argument: f64 },
     /// An MPFR interval primitive refused.
     Interval(MpfrChebError),
+    /// The Lobatto certificate was requested without `certify_mpfr`.
+    FeatureDisabled,
+    /// The surface has no proved bound for this input.
+    MissingBound(MissingBound),
+    /// The sampled HVP radius sits above the sizing tolerance.
+    SampledRadius {
+        radius: f64,
+        required_eta: f64,
+        degree: usize,
+        precision: u32,
+    },
+    /// The interval sector calculation refused. The attached numbers are the
+    /// degree, precision, sampled radius, and sizing tolerance of that attempt.
+    Sector {
+        fault: MpfrSectorError,
+        degree: usize,
+        precision: u32,
+        sampled_radius: f64,
+        required_eta: f64,
+    },
+}
+
+/// A surface bound the Lobatto certificate asked for and did not receive.
+///
+/// Later units add variants. A match outside this crate keeps a wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MissingBound {
+    /// No closed-form CoupledWell HVP parameter.
+    CoupledWellMpfrHvp,
+    /// No complex-tau HVP or analytic Hessian bound on the orbit ellipse.
+    OrbitEllipseHvpOrHessian,
+    /// No analytic Hessian bound on the real orbit segment.
+    RealSegmentHessian,
+    /// No rgpot complex-tau HVP interval bound on the Bernstein ellipse.
+    RgpotBernsteinHvp,
+    /// No CBE complex-tau HVP interval bound on the Bernstein ellipse.
+    CbeBernsteinHvp,
 }
 
 impl fmt::Display for CertifiedQuantity {
@@ -829,6 +901,45 @@ impl fmt::Display for CertifiedQuantity {
             Self::OutwardProduct => "an outward-rounded product",
             Self::LobattoMass => "a Lobatto mass (a positive finite mass is required)",
             Self::HalfPeriod => "the half period (a positive finite number is required)",
+            Self::SizingBudget => "the interpolation sizing budget",
+            Self::PanelSchedule => "the retained Störmer panel schedule",
+            Self::PanelCount => "the retained panel count",
+            Self::PairedPanelCount => "the paired panel count",
+            Self::OperationCount => "the MPFR operation count",
+            Self::BarycentricPrecision => "the barycentric precision count",
+            Self::PrecisionCount => "the MPFR precision count",
+            Self::CoupledRealOrbit => "the coupled-well real orbit",
+            Self::CoupledEnergyScale => "the coupled-well energy scale",
+            Self::CoupledRealHessianBound => "the coupled-well real Hessian bound",
+            Self::CoupledBernsteinOrbit => "the coupled-well Bernstein orbit",
+            Self::ChirpBranchPoint => "the chirp asinh branch margin",
+            Self::ChirpSpan => "the coupled-well chirp span",
+            Self::CoupledOrbitMajorant => "the coupled-well orbit majorant",
+            Self::CoupledHessianMajorant => "the coupled-well Hessian majorant",
+            Self::MatchingPoint => "the fixed matching panel",
+            Self::CoupledWellFrame => {
+                "the propagated Lobatto frame (two coordinates, two masses, and four basis entries)"
+            }
+        })
+    }
+}
+
+impl fmt::Display for MissingBound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::CoupledWellMpfrHvp => "missing an MPFR closed-form CoupledWell HVP",
+            Self::OrbitEllipseHvpOrHessian => {
+                "missing complex-tau HVP or analytic interval Hessian bound on the orbit ellipse"
+            }
+            Self::RealSegmentHessian => {
+                "missing analytic interval Hessian bound on the real orbit segment"
+            }
+            Self::RgpotBernsteinHvp => {
+                "missing rgpot complex-tau HVP interval bound on the Bernstein ellipse"
+            }
+            Self::CbeBernsteinHvp => {
+                "missing CBE complex-tau HVP interval bound on the Bernstein ellipse"
+            }
         })
     }
 }
@@ -855,6 +966,29 @@ impl fmt::Display for Uncertified {
                 "the exponential upper bound overflowed at argument {argument:.6e}"
             ),
             Self::Interval(fault) => fault.fmt(f),
+            Self::FeatureDisabled => f.write_str(
+                "the MPFR Lobatto certificate is compiled only with the `certify_mpfr` feature",
+            ),
+            Self::MissingBound(bound) => bound.fmt(f),
+            Self::SampledRadius {
+                radius,
+                required_eta,
+                degree,
+                precision,
+            } => write!(
+                f,
+                "sampled mass-weighted HVP radius {radius:.6e} exceeds required eta {required_eta:.6e}; degree {degree}, MPFR precision {precision} bits"
+            ),
+            Self::Sector {
+                fault,
+                degree,
+                precision,
+                sampled_radius,
+                required_eta,
+            } => write!(
+                f,
+                "{fault}; degree {degree}, MPFR precision {precision} bits, sampled mass-weighted HVP radius {sampled_radius:.6e}, required eta {required_eta:.6e}"
+            ),
         }
     }
 }

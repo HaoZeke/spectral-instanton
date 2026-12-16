@@ -77,12 +77,12 @@ pub use cold::{
     cold_ln_kappa_from_uniform_on_map, cold_ln_kappa_jacobi, cold_ln_kappa_step_pair,
     cold_ln_kappa_with_observer, cold_ln_kappa_with_options, cold_ln_kappa_with_orbit,
     cold_ln_kappa_with_preconditioner, cold_ln_kappa_with_sector_options,
-    cold_ln_kappa_with_solver, cold_ln_kappa_with_symmetry, cold_orbit_from_uniform, jacobi_orbit,
-    read_cold_ladder_checkpoint, write_cold_ladder_checkpoint, CarriedFallback, CertifyOptions,
-    ChirpedOrbit, ColdCheckpoint, LadderCheckpoint, ColdCurvature, ColdDeterminant,
-    ColdFluctuation, ColdGridMap, ColdLadderRoute, ColdOptions, ColdPreconditioner, ColdRate,
-    ColdSystem, EstimatorOptions, JacobiOrbit, JacobiRate, PeriodTransfer, QuarterSymmetry,
-    StepPairRate,
+    cold_ln_kappa_with_solver, cold_ln_kappa_with_symmetry, cold_ln_kappa_hill,
+    cold_orbit_from_uniform, jacobi_orbit, read_cold_ladder_checkpoint,
+    write_cold_ladder_checkpoint, CarriedFallback, CertifyOptions, ChirpedOrbit, ColdCheckpoint,
+    LadderCheckpoint, ColdCurvature, ColdDeterminant, ColdFluctuation, ColdGridMap, ColdHill,
+    ColdLadderRoute, ColdOptions, ColdPreconditioner, ColdRate, ColdSystem, EstimatorOptions,
+    JacobiOrbit, JacobiRate, PeriodTransfer, QuarterSymmetry, StepPairRate,
 };
 pub use cold::{cold_ln_kappa_from_uniform_with_seed_beta, UniformSeed};
 mod trace;
@@ -94,7 +94,7 @@ pub mod dft;
 pub use detprime::LOGDET_HVP;
 mod doublewell;
 mod error;
-#[cfg(feature = "certify-mpfr")]
+#[cfg(feature = "certify_mpfr")]
 pub mod mpfr_cheb;
 pub mod mpfr_error;
 mod factorized;
@@ -102,6 +102,9 @@ mod fold;
 mod galerkin;
 mod gamma2;
 mod hvp_cheb;
+mod lobatto_cert;
+#[cfg(feature = "certify_mpfr")]
+mod mpfr_sector;
 mod hvp_jet;
 mod next_order;
 mod pinned_flux;
@@ -265,8 +268,10 @@ pub use error::{
     GoldenRuleRefusal, InertiaStage, KrylovRefusal, MorseIndexRefusal, NextOrderRefusal,
     NodalRefusal, NumericRefusal, PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal,
     SectorRefusal, ShapeContext, ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal,
-    TwoLoopRefusal, Uncertified,
+    TwoLoopRefusal, Uncertified, MissingBound,
 };
+#[cfg(feature = "certify_mpfr")]
+pub use lobatto_cert::{DeterminantAssumptions, DeterminantCertificate, NeumannCorrectionCertificate};
 pub use hvp_cheb::{BernsteinEllipse, HillHessian, LobattoCurvature};
 pub use inertia::{rayleigh_jacobi_weyl_inertia, InertiaCertificate, InertiaFailure};
 pub use factorized::{
@@ -337,7 +342,8 @@ pub use orbit::{
 pub use pbc::{displacement, prepare_cell, ring_neighbours, shifted_pairs, ShiftedPair, VerletSkin};
 pub use pes::{
     dense_hessian, cartesian_rigid_symmetry, CallbackPes, CurvatureBudget, DirectionalProduct,
-    EnclosedProduct, FreeCartesian, Pes, PesDeriv, Phase, RigidSymmetry, TaylorRefusal,
+    BernsteinOrbit, EnclosedProduct, FreeCartesian, Pes, PesDeriv, Phase, RigidSymmetry,
+    TaylorRefusal,
 };
 pub use kemble::{
     kemble_barrier_ln_kappa, kemble_ln_kappa, KembleCurvature, KembleQuery, KembleRate,
@@ -408,6 +414,8 @@ pub use galerkin::{
 
 #[cfg(test)]
 mod failopen_probe;
+#[cfg(test)]
+mod h3lsth;
 
 /// Distance in units in the last place between two finite doubles of the
 /// same sign, for test pins that must hold across BLAS and libm builds.

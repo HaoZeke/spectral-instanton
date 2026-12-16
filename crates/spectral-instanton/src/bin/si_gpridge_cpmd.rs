@@ -1215,6 +1215,8 @@ fn minimum_energies<P: Pes>(
     Ok(got.energy)
 }
 
+/// Counts Hessian entries on the historical rate path. Certificate bounds
+/// stay on the trait default: the orbit type stays inside the library.
 struct HessianAuditPes<'p, P> {
     inner: &'p mut P,
     hessian_entries: u64,

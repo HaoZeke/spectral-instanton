@@ -314,6 +314,10 @@ impl<P: Pes> HessianStepPair for FdJetPes<P> {
 }
 
 impl<P: Pes> Pes for FdJetPes<P> {
+    /// Hessian products are central differences. Certificate majorants stay on
+    /// the trait default: they bound the inner analytic Hessian, and this
+    /// product is a different operator.
+    ///
     /// Values and gradients come from the inner surface. A Hessian request
     /// that cannot be answered is recorded for [`FdJetPes::take_refusal`] and
     /// answered with NaN blocks of the requested shape, not `None`: callers
@@ -566,6 +570,47 @@ mod tests {
             within(&hv, &a.value, 1e-6, "product");
         }
         assert_eq!(fd.hessians(), 3);
+    }
+
+    /// The inner CoupledWell has closed-form majorants. The difference
+    /// product is another operator, so none of them may pass through.
+    #[test]
+    fn a_coupled_well_behind_difference_jets_has_no_certificate_bound() {
+        use crate::doublewell::CoupledWell;
+        use crate::error::{MissingBound, Uncertified};
+        use crate::pes::BernsteinOrbit;
+        let coeff = [0.1_f64, 0.02];
+        let orbit = BernsteinOrbit {
+            rho: 1.2,
+            coeff: &coeff,
+            k_count: 1,
+            dim: 2,
+            theta_star: 1.0,
+            sigma: 1.0,
+        };
+        let mut inner = CoupledWell::new(1.0);
+        assert!(inner.certified_bernstein_hessian_bound(&orbit).is_ok());
+        assert!(inner.certified_real_hessian_bound(&orbit).is_ok());
+        assert!(inner.coupled_well_mpfr_v0().is_ok());
+        let mut fd = FdJetPes::new(CoupledWell::new(1.0), 2, 1e-2, 1e-4).unwrap();
+        match fd.certified_bernstein_hessian_bound(&orbit) {
+            Err(SiError::Uncertified(Uncertified::MissingBound(
+                MissingBound::OrbitEllipseHvpOrHessian,
+            ))) => {}
+            other => panic!("expected the orbit-ellipse refusal, got {other:?}"),
+        }
+        match fd.certified_real_hessian_bound(&orbit) {
+            Err(SiError::Uncertified(Uncertified::MissingBound(
+                MissingBound::RealSegmentHessian,
+            ))) => {}
+            other => panic!("expected the real-segment refusal, got {other:?}"),
+        }
+        match fd.coupled_well_mpfr_v0() {
+            Err(SiError::Uncertified(Uncertified::MissingBound(
+                MissingBound::CoupledWellMpfrHvp,
+            ))) => {}
+            other => panic!("expected the CoupledWell HVP refusal, got {other:?}"),
+        }
     }
 
     #[test]

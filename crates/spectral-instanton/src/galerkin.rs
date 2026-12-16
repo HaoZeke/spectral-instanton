@@ -262,6 +262,25 @@ pub fn rigid_generators(
     for value in &mut mean {
         *value /= beads;
     }
+    // Three rotations of a collinear frame disagree with the linear rotor
+    // `molecule_is_linear` already certified. Two atoms stay linear either way.
+    if matches!(
+        motion,
+        crate::spectral::ExternalMotion::Molecule { linear: false }
+    ) && crate::spectral::molecule_is_linear(&mean, masses)?
+    {
+        let linear_rotations = crate::spectral::rigid_modes(
+            crate::spectral::ExternalMotion::Molecule { linear: true },
+            nat,
+        )
+        .rotations;
+        if modes.rotations != linear_rotations {
+            return Err(SiError::RotationalRankMismatch {
+                orbit_rot_rank: modes.rotations,
+                ts_rot_rank: linear_rotations,
+            });
+        }
+    }
     let axes = crate::spectral::rotation_axes(&mean, masses, modes.rotations)?;
     for e in axes {
         let mut disp = vec![0.0; ntheta * d];

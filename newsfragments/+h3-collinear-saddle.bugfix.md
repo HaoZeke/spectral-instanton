@@ -1,0 +1,1 @@
+The collinear H+H2 Sato LEPS Hessian now keeps the mixed second derivatives of the exchange term, so the saddle has one negative mass-weighted curvature. A nonlinear frame on that collinear geometry is refused when it disagrees with the linear rotor, and the strict cold rate at three quarters of the crossover is finite.

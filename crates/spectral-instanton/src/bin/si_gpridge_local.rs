@@ -21,8 +21,9 @@
 //! gradients only, so its Hessians have no error bar.
 //!
 //! `--acquire` picks the acquisition criterion: `conservative` (the default,
-//! the larger of the energy and gradient variances) or `energy-scale` (an
-//! energy variance that does not mix units). `--max-validations` (default 3)
+//! the larger of the energy and gradient variances), `energy-scale` (an
+//! energy variance that does not mix units) or `rate-directed` (the deviation
+//! of the orbit action, against the bar itself). `--max-validations` (default 3)
 //! bounds the validation passes below.
 //!
 //! # Validation
@@ -393,9 +394,10 @@ fn run() -> Result<bool, SiError> {
     let acquisition = match arg("--acquire").as_deref() {
         None | Some("conservative") => AcquisitionCriterion::Conservative,
         Some("energy-scale") => AcquisitionCriterion::EnergyScale,
+        Some("rate-directed") => AcquisitionCriterion::RateDirected,
         Some(other) => {
             return Err(SiError::value(format!(
-                "--acquire {other}: conservative or energy-scale"
+                "--acquire {other}: conservative, energy-scale or rate-directed"
             )))
         }
     };

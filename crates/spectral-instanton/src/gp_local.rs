@@ -34,6 +34,7 @@ use std::time::Instant;
 use crate::cbe::saddle_modes;
 use crate::counter::CallCounter;
 use crate::error::SiError;
+use crate::goal_acquisition::select_rate_directed_nodes;
 use crate::gpridge::{GpCurvaturePes, GpStats, GpTimers, TRAINS_SECOND_DERIVATIVES};
 use crate::hill::action_tolerance;
 use crate::orbit::{scan_until_slope_rises, OrbitSeed};
@@ -832,6 +833,28 @@ pub enum AcquisitionCriterion {
     /// gradient error causes over the step to a neighbouring node, in
     /// energy^2 and independent of the length unit.
     EnergyScale,
+    /// The standard deviation of the orbit action under the joint posterior
+    /// covariance of the node energies, compared with `bar` itself. The
+    /// action is taken as the trapezoid sum of the node energies over the
+    /// half orbit, times two. Nodes are bought greedily by the drop in that
+    /// variance their energy and gradient cause, so a node whose error does
+    /// not reach the rate is left alone. The variance is the latent one at
+    /// fixed hyperparameters and leaves out the fluctuation factor. It needs
+    /// `gpr_model_posterior_covariance_batch_checked` (gpridge C ABI 1.27).
+    RateDirected,
+}
+
+/// Trapezoid weights of `n` nodes over a half orbit, scaled so the sum of
+/// `weight * energy` is the potential part of the action over `beta`.
+fn orbit_action_weights(n: usize, beta: f64) -> Vec<f64> {
+    if n < 2 {
+        return vec![beta; n];
+    }
+    let interior = beta / (n - 1) as f64;
+    let mut weights = vec![interior; n];
+    weights[0] = 0.5 * interior;
+    weights[n - 1] = 0.5 * interior;
+    weights
 }
 
 #[derive(Debug, Clone)]
@@ -1102,25 +1125,38 @@ pub fn local_gp_rate<O: Pes>(
         let mut floor = false;
         if n > 0 {
             loop {
-                let (energy_variance, gradient_variance) = gp.predict_variance(&nodes, n)?;
-                let variance = match acquisition {
-                    AcquisitionCriterion::Conservative => {
-                        conservative_variance(n, d, &energy_variance, &gradient_variance)
-                    }
-                    AcquisitionCriterion::EnergyScale => {
+                let (worst, worst_sigma, picks) = if acquisition
+                    == AcquisitionCriterion::RateDirected
+                {
+                    let covariance = gp.posterior_covariance(&nodes, n)?;
+                    let chosen = select_rate_directed_nodes(
+                        &covariance,
+                        n,
+                        d,
+                        &orbit_action_weights(n, beta),
+                        bar,
+                        n,
+                    )?;
+                    let worst = chosen.picks.first().copied().unwrap_or(0);
+                    (worst, chosen.goal_std, chosen.picks)
+                } else {
+                    let (energy_variance, gradient_variance) = gp.predict_variance(&nodes, n)?;
+                    let variance = if acquisition == AcquisitionCriterion::EnergyScale {
                         energy_scale_variance(&nodes, n, d, &energy_variance, &gradient_variance)
+                    } else {
+                        conservative_variance(n, d, &energy_variance, &gradient_variance)
+                    };
+                    let mut worst = 0;
+                    for (i, &v) in variance.iter().enumerate() {
+                        if v > variance[worst] {
+                            worst = i;
+                        }
                     }
+                    (worst, variance[worst].sqrt(), run_maxima(&variance, sigma))
                 };
-                let mut worst = 0;
-                for (i, &v) in variance.iter().enumerate() {
-                    if v > variance[worst] {
-                        worst = i;
-                    }
-                }
                 if sweeps == 0 {
-                    max_sigma = variance[worst].sqrt();
+                    max_sigma = worst_sigma;
                 }
-                let picks = run_maxima(&variance, sigma);
                 if sweeps == 0 {
                     first_picks = picks.len();
                 }
@@ -2050,6 +2086,74 @@ mod tests {
         assert!(
             report.rounds[0].acquired > 0,
             "a node above the energy bar bar / beta was not acquired"
+        );
+    }
+
+    #[test]
+    fn the_orbit_action_weights_are_the_trapezoid_rule_over_beta() {
+        let weights = orbit_action_weights(5, 2.0);
+        assert_eq!(weights, vec![0.25, 0.5, 0.5, 0.5, 0.25]);
+        assert_eq!(orbit_action_weights(1, 2.0), vec![2.0]);
+        assert!(orbit_action_weights(0, 2.0).is_empty());
+    }
+
+    #[test]
+    #[ignore = "needs GPR_CAPI"]
+    fn the_rate_directed_sweep_lowers_the_action_deviation_to_the_bar() {
+        let (mut gp, nodes, _) = held_every_other_node();
+        let beta = 4.0;
+        let weights = orbit_action_weights(7, beta);
+        let deviation = |gp: &mut GpCurvaturePes<Dimer>| -> f64 {
+            let covariance = gp.posterior_covariance(&nodes, 7).expect("covariance");
+            let order = 7 * 7;
+            assert_eq!(covariance.len(), order * order);
+            for i in 0..order {
+                for j in 0..i {
+                    let (a, b) = (covariance[i * order + j], covariance[j * order + i]);
+                    assert!(
+                        (a - b).abs() <= 1e-9 * (1.0 + a.abs()),
+                        "asymmetric at {i} {j}"
+                    );
+                }
+            }
+            select_rate_directed_nodes(&covariance, 7, 6, &weights, 0.0, 0)
+                .expect("selection")
+                .goal_std
+        };
+        let start = deviation(&mut gp);
+        assert!(start > 0.0, "the held nodes leave no action variance");
+        let bar = 0.25 * start;
+        let options = LocalGpOptions {
+            bar,
+            max_rounds: 1,
+            max_sweeps: 40,
+            curvature: CurvatureSource::True,
+            beta,
+            round_budget: 1_000_000,
+            acquisition: AcquisitionCriterion::RateDirected,
+            max_validations: 3,
+        };
+        let report = local_gp_rate(
+            &mut gp,
+            options,
+            |_| Ok(()),
+            |view| {
+                view.set_phase(Phase::Orbit);
+                view.evaluate(&nodes, 7, 6, 1);
+                Ok(0.0)
+            },
+            |_| Ok(0.0),
+        )
+        .expect("the loop runs");
+        let end = deviation(&mut gp);
+        eprintln!(
+            "action deviation {start:e} -> {end:e}, bar {bar:e}, acquired {}, floor {}",
+            report.rounds[0].acquired, report.rounds[0].floor
+        );
+        assert!(report.rounds[0].acquired > 0);
+        assert!(
+            end <= bar || report.rounds[0].floor,
+            "{end:e} above {bar:e}"
         );
     }
 

@@ -410,6 +410,16 @@ impl Pes for CbePes {
         Ok(self.evaluate(xs, n_geom, n_dof, deriv))
     }
 
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &crate::pes::BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        let _ = orbit;
+        Err(SiError::uncertified(
+            crate::error::Uncertified::MissingBound(crate::error::MissingBound::CbeBernsteinHvp),
+        ))
+    }
+
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         assert_eq!(n_dof, 18, "CBE is 18 Cartesian coordinates");
         if deriv < 1 {
@@ -1746,6 +1756,31 @@ mod tests {
     use crate::pes::Pes;
 
     #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn cbe_has_no_bernstein_hvp_bound() {
+        let _serial = cbe_test_guard();
+        let mut pes = CbePes::open_located().expect("libcbe");
+        let coeff = vec![0.0_f64; 18];
+        let orbit = crate::pes::BernsteinOrbit {
+            rho: 1.2,
+            coeff: &coeff,
+            k_count: 1,
+            dim: 18,
+            theta_star: 1.0,
+            sigma: 1.0,
+        };
+        match pes.certified_bernstein_hessian_bound(&orbit) {
+            Err(SiError::Uncertified(crate::error::Uncertified::MissingBound(
+                crate::error::MissingBound::CbeBernsteinHvp,
+            ))) => {}
+            other => panic!("expected the CBE Bernstein refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_cbe_batch_shorter_than_its_geometry_count_is_refused() {
         assert!(CbePes::batch_shape(&[0.0; 72], 4, 18).is_ok());
         let short = CbePes::batch_shape(&[0.0; 18], 4, 18).expect_err("18 values for 4 geometries");
@@ -2864,6 +2899,7 @@ mod tests {
         let energy = q[0] + q[1] + q[2] - root;
         let mut gradient = [0.0; 9];
         let mut hessian = [0.0; 81];
+        let mut units = [[0.0; 3]; 3];
         for (p, (atom_a, atom_b)) in pairs.iter().enumerate() {
             let length = if dist[p] > 1.0e-14 { dist[p] } else { 1.0e-14 };
             let mut unit = [0.0; 3];
@@ -2891,6 +2927,32 @@ mod tests {
                 }
                 gradient[ia + row] -= first * unit[row];
                 gradient[ib + row] += first * unit[row];
+            }
+            units[p] = unit;
+        }
+        // The exchange couples distinct pairs. Each mixed radial derivative
+        // is carried into Cartesian coordinates by that pair's unit vector.
+        for p in 0..3 {
+            for q in 0..3 {
+                if p == q {
+                    continue;
+                }
+                let mixed = d2_radius[p][q];
+                let (start_p, end_p) = pairs[p];
+                let (start_q, end_q) = pairs[q];
+                for (atom_p, sign_p) in [(start_p, -1.0), (end_p, 1.0)] {
+                    for (atom_q, sign_q) in [(start_q, -1.0), (end_q, 1.0)] {
+                        let coeff = mixed * sign_p * sign_q;
+                        let ia = 3 * atom_p;
+                        let ib = 3 * atom_q;
+                        for row in 0..3 {
+                            for col in 0..3 {
+                                hessian[(ia + row) * 9 + ib + col] +=
+                                    coeff * units[p][row] * units[q][col];
+                            }
+                        }
+                    }
+                }
             }
         }
         (energy, gradient, hessian)
@@ -3090,7 +3152,7 @@ mod tests {
         let (values, _vectors) = crate::linalg::eigh(&weighted, 9).expect("saddle spectrum");
         let negative = values.iter().filter(|value| **value < -1.0e-12).count();
         let kernel = values.iter().filter(|value| value.abs() <= 1.0e-12).count();
-        assert_eq!(negative, 2, "saddle eigenvalues {values:?}");
+        assert_eq!(negative, 1, "saddle eigenvalues {values:?}");
         assert_eq!(kernel, 5, "saddle eigenvalues {values:?}");
     }
 
@@ -3131,7 +3193,19 @@ mod tests {
             &mut counter,
             action_tolerance(),
         );
-        assert!(refused.is_err());
+        let Err(error) = refused else {
+            panic!("a nonlinear frame on the collinear saddle must refuse");
+        };
+        assert!(
+            matches!(
+                error,
+                SiError::RotationalRankMismatch {
+                    orbit_rot_rank: 3,
+                    ts_rot_rank: 2,
+                }
+            ),
+            "{error}"
+        );
         let (_energy, _gradient, hessian) = leps_jet(&x_ts);
         let root = H_MASS.sqrt();
         let mut weighted = hessian;
@@ -3153,10 +3227,76 @@ mod tests {
             "H+H2 saddle period 300 K negative {} osc {} maslov {}",
             mono.unstable, sturm.total, sturm.maslov
         );
-        assert_eq!(mono.unstable, 4);
-        assert_eq!(sturm.total, 4);
-        assert_eq!(sturm.maslov, 4);
+        assert_eq!(mono.unstable, 5);
+        assert_eq!(sturm.total, 5);
+        assert_eq!(sturm.maslov, 5);
     }
+
+    #[test]
+    fn collinear_h3_cold_rate_keeps_five_rigid_modes_and_a_finite_log_kappa() {
+        let (x_ts, e_ts) = leps_saddle();
+        let masses = vec![H_MASS; 9];
+        let system = crate::ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: true,
+            periodic: false,
+        };
+        let motion = crate::cold::system_motion(&system).expect("frame");
+        let modes = crate::cold::system_rigid_modes(&system).expect("rigid modes");
+        assert_eq!(
+            (modes.translations, modes.rotations, modes.count()),
+            (3, 2, 5)
+        );
+        let (eckart, _log_i, _moments) = spectral::eckart_basis(&x_ts, &masses).expect("eckart");
+        assert_eq!(eckart.len() / x_ts.len(), 5);
+
+        let mut pes = LepsH2;
+        let (_mode, spectrum, _) =
+            unstable_direction(&mut pes, &x_ts, &masses, motion).expect("unstable mode");
+        let lowest = spectrum.iter().copied().fold(f64::INFINITY, f64::min);
+        let omega_b = (-lowest).sqrt();
+        let beta_c = 2.0 * spectral::PI / omega_b;
+        let crossover = 1.0 / (KB_DEFAULT * beta_c);
+        let temperature = 0.75 * crossover;
+        let ratio = temperature / crossover;
+        assert!(
+            (0.7..0.8).contains(&ratio),
+            "T/Tc {ratio} from Tc {crossover}"
+        );
+        let beta = 1.0 / (KB_DEFAULT * temperature);
+        let mut options = crate::ColdOptions::default();
+        options.certify.strict = true;
+        let rate =
+            crate::cold_ln_kappa_with_options(&mut pes, &system, beta, options).expect("cold rate");
+        assert!(rate.log_kappa.is_finite(), "log_kappa {}", rate.log_kappa);
+        crate::cold::tests::assert_certified(&rate, 1);
+        eprintln!(
+            "collinear H3 Tc {crossover:.6} K T {temperature:.6} K log_kappa {:.12} bar {:.3e}",
+            rate.log_kappa, rate.bar
+        );
+
+        let forced = crate::galerkin::rigid_generators(
+            &x_ts,
+            1,
+            beta,
+            &masses,
+            crate::galerkin::dealias_m(1),
+            spectral::ExternalMotion::Molecule { linear: false },
+        );
+        assert!(
+            matches!(
+                forced,
+                Err(SiError::RotationalRankMismatch {
+                    orbit_rot_rank: 3,
+                    ts_rot_rank: 2,
+                })
+            ),
+            "a forced nonlinear frame must refuse, got {forced:?}"
+        );
+    }
+
     /// Call profile of the uniform route on H + CH4 under each cost switch.
     /// Run with `--ignored --nocapture`; it asserts nothing.
     #[test]
