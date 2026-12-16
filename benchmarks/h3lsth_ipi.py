@@ -671,6 +671,10 @@ def run_ipi(workdir, temperature, n_half, frames, address, info):
     env = _env()
     ipi = _on_path("i-pi")
     driver = _on_path("rgpot-ipi-driver")
+    # i-PI refuses to bind over an existing file and unlinks it only on a
+    # clean exit, so a killed rung would block every later run.
+    socket = Path(f"/tmp/ipi_{address}")
+    socket.unlink(missing_ok=True)
     started = time.perf_counter()
     # i-PI 3.3.1 installs a Python entry point whose shebang names python.
     server = subprocess.Popen(
@@ -680,12 +684,13 @@ def run_ipi(workdir, temperature, n_half, frames, address, info):
         stdout=open(workdir / "ipi.log", "w"),
         stderr=subprocess.STDOUT,
     )
-    socket = Path(f"/tmp/ipi_{address}")
     deadline = time.perf_counter() + 60.0
     while not socket.exists():
-        if server.poll() is not None or time.perf_counter() > deadline:
-            server.wait(timeout=5)
+        if server.poll() is not None:
             return _failed(workdir, temperature, n_half, "i-PI exited before the socket")
+        if time.perf_counter() > deadline:
+            _stop(server, socket)
+            return _failed(workdir, temperature, n_half, "i-PI opened no socket")
         time.sleep(0.1)
     client = subprocess.Popen(
         [
@@ -713,13 +718,13 @@ def run_ipi(workdir, temperature, n_half, frames, address, info):
     try:
         client.wait(timeout=600)
     except subprocess.TimeoutExpired:
-        client.kill()
-        server.kill()
+        _stop(client, None)
+        _stop(server, socket)
         return _failed(workdir, temperature, n_half, "the driver timed out")
     try:
         server.wait(timeout=60)
     except subprocess.TimeoutExpired:
-        server.kill()
+        _stop(server, socket)
         return _failed(workdir, temperature, n_half, "i-PI did not exit")
     wall = time.perf_counter() - started
     driver_log = (workdir / "driver.log").read_text()
@@ -757,6 +762,13 @@ def run_ipi(workdir, temperature, n_half, frames, address, info):
     )
     _write_row(workdir, row)
     return row
+
+
+def _stop(process, socket):
+    process.kill()
+    process.wait()
+    if socket is not None:
+        socket.unlink(missing_ok=True)
 
 
 def _evaluations(log):
@@ -1018,16 +1030,18 @@ def main():
         return
     require_ipi_version()
     rows = {}
+    # Socket names carry the process id so concurrent runs stay apart.
+    prefix = f"h3p{os.getpid()}"
     for offset, temperature in enumerate(TEMPERATURES):
         rows[temperature] = run_temperature(
-            work, temperature, info, address_base=f"h3{offset}"
+            work, temperature, info, address_base=f"{prefix}t{offset}"
         )
         if not sequence_converged(rows[temperature]):
             break
     else:
         if all(sequence_converged(rows[t]) for t in TEMPERATURES):
             rows[OPTIONAL_TEMPERATURE] = run_temperature(
-                work, OPTIONAL_TEMPERATURE, info, address_base="h3o"
+                work, OPTIONAL_TEMPERATURE, info, address_base=f"{prefix}o"
             )
     (work / "ipi_rows.txt").write_text(repr(rows) + "\n")
     if args.spectral_csv and args.out:

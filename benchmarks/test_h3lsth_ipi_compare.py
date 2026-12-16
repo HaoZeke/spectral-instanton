@@ -6,6 +6,8 @@ i-PI stays unlaunched.
 
 import csv
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -124,6 +126,15 @@ class CompareFailures(unittest.TestCase):
                 harness.require_ipi_version()
         self.assertIn("3.3.1", str(caught.exception))
         self.assertIn("3.2.0", str(caught.exception))
+
+    def test_a_killed_server_leaves_no_socket_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            socket = Path(tmp) / "ipi_h3p1t00"
+            socket.write_text("")
+            server = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            harness._stop(server, socket)
+            self.assertIsNotNone(server.returncode)
+            self.assertFalse(socket.exists())
 
     def test_the_pinned_ipi_version_is_accepted(self):
         with mock.patch.object(harness, "_installed_ipi_version", return_value="3.3.1"):
