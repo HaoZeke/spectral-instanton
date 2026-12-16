@@ -1190,6 +1190,25 @@ def unfinished(rows):
     return missing
 
 
+def run_ladders(work, info, prefix):
+    """i-PI ladders for the required temperatures, then any opt-in ones.
+
+    Opt-in temperatures run only after every required ladder converges.
+    """
+    rows = {}
+    for offset, temperature in enumerate(TEMPERATURES):
+        rows[temperature] = run_temperature(
+            work, temperature, info, address_base=f"{prefix}t{offset}"
+        )
+        if not sequence_converged(rows[temperature]):
+            return rows
+    for offset, temperature in enumerate(extra_temperatures()):
+        rows[temperature] = run_temperature(
+            work, temperature, info, address_base=f"{prefix}x{offset}"
+        )
+    return rows
+
+
 def assert_masses_match():
     """Rust, i-PI and this script share one hydrogen mass.
 
@@ -1247,20 +1266,8 @@ def main():
         return
     require_ipi_version()
     assert_masses_match()
-    rows = {}
     # Socket names carry the process id so concurrent runs stay apart.
-    prefix = f"h3p{os.getpid()}"
-    for offset, temperature in enumerate(TEMPERATURES):
-        rows[temperature] = run_temperature(
-            work, temperature, info, address_base=f"{prefix}t{offset}"
-        )
-        if not sequence_converged(rows[temperature]):
-            break
-    else:
-        for offset, temperature in enumerate(extra_temperatures()):
-            rows[temperature] = run_temperature(
-                work, temperature, info, address_base=f"{prefix}x{offset}"
-            )
+    rows = run_ladders(work, info, f"h3p{os.getpid()}")
     (work / "ipi_rows.txt").write_text(repr(rows) + "\n")
     if args.spectral_csv and args.out:
         table = compare(args.spectral_csv, rows, info, args.out)

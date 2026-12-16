@@ -166,6 +166,30 @@ class CompareFailures(unittest.TestCase):
         finished[harness.OPTIONAL_TEMPERATURE] = [_fail(16, "stopped")]
         self.assertEqual(harness.unfinished(finished), [])
 
+    def test_opt_in_temperatures_run_after_the_required_ones(self):
+        quiet = [_ok(beads, -1.0) for beads in (16, 32, 64, 128)]
+        cold = harness.OPTIONAL_TEMPERATURE
+        env = {"H3IPI_EXTRA_TEMPS": f"{harness.TEMPERATURES[0]}, 206.86,206.86"}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(harness.extra_temperatures(), (cold,))
+            for first, expected in (
+                (quiet, [*harness.TEMPERATURES, cold]),
+                ([_fail(16, "stopped")], [harness.TEMPERATURES[0]]),
+            ):
+                ran = []
+
+                def fake(work, temperature, info, address_base, first=first):
+                    ran.append(temperature)
+                    return first if temperature == harness.TEMPERATURES[0] else quiet
+
+                with mock.patch.object(harness, "run_temperature", fake):
+                    rows = harness.run_ladders("/tmp/unused", {}, "p")
+                self.assertEqual(ran, expected)
+                self.assertEqual(list(rows), expected)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("H3IPI_EXTRA_TEMPS", None)
+            self.assertEqual(harness.extra_temperatures(), ())
+
     def test_hydrogen_masses_match(self):
         harness.assert_masses_match()
 
