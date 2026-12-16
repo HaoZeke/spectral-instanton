@@ -62,6 +62,8 @@ sample deviation.
 An incomplete ladder fills only ``temperature_K``, ``spectral_bar``,
 ``success`` and the three spectral cost columns.
 An incomplete ladder sets ``success`` to 0.
+A finished ladder writes the same row when the compared rung has no kept
+mode or no driver count.
 """
 
 from __future__ import annotations
@@ -1135,7 +1137,9 @@ def compare(spectral_csv, ipi_rows, info, out_csv):
         _width, finished = ipi_bar(rows)
         last = chosen["hi_row"]
         if _cell_blank(last.get("kept_cm")) or _cell_blank(last.get("pes_calls")):
-            record = _blank(temperature, spec, "i-PI bead sequence is incomplete")
+            record = _blank(
+                temperature, spec, "compared rung has no kept mode or driver count"
+            )
             table.append(record)
             lines.append(_failure_line(temperature, spec))
             continue
