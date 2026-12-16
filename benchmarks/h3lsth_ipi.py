@@ -40,16 +40,17 @@ The process exit follows the two required temperatures.
 ``comparison.csv`` has one row per temperature.
 ``temperature_K`` is the temperature in kelvin.
 ``ln_k_spectral`` is the spectral ln k.
-``spectral_bar`` is the spectral bar.
+``spectral_bar`` is the larger of the mean certified bar and the log kappa
+sample deviation.
 ``ln_k_ipi`` is the i-PI ln k at the compared rung.
 ``ipi_bar`` is the absolute ln k change across the guarded step.
 ``full_beads`` is the bead count of the compared rung.
 ``delta`` is the spectral ln k minus the i-PI ln k.
 ``combined_bar`` is the sum of the two bars.
 ``success`` is 1 for a complete ladder inside the combined bar.
-``spectral_forces`` is the spectral gradient count.
-``spectral_hvps`` is the spectral Hessian-vector count.
-``spectral_wall_s`` is the spectral wall time in seconds.
+``spectral_forces`` is the median spectral gradient count, setup included.
+``spectral_hvps`` is the median spectral Hessian-vector count, setup included.
+``spectral_wall_s`` is the median spectral wall time in seconds.
 ``ipi_forces`` is the compared-rung driver count.
 ``ipi_wall_s`` is the compared-rung wall time in seconds.
 ``ladder_forces`` is the driver count summed over finished rungs.
@@ -58,7 +59,8 @@ The process exit follows the two required temperatures.
 ``bar_lo_dropped_cm`` is the signed loudest dropped mode there.
 ``bar_hi_dropped_cm`` is that mode at the compared rung.
 ``kept_cm`` is the signed quietest kept mode at the compared rung.
-An incomplete ladder leaves the i-PI rate fields empty.
+An incomplete ladder fills only ``temperature_K``, ``spectral_bar``,
+``success`` and the three spectral cost columns.
 An incomplete ladder sets ``success`` to 0.
 """
 
