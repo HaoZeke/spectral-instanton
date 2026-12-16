@@ -2,7 +2,10 @@
 
 The result is 1 when every required temperature meets the success rule.
 The result is 0 when any required temperature misses that rule.
+A temperature passes when both ladders are complete.
+The absolute ln k gap is at most the sum of the two bars.
 The Snakefile reruns the spectral arm and the i-PI arm.
+Opt-in temperatures stay out of this result.
 """
 
 import os
@@ -21,6 +24,7 @@ class LsthIpi:
         env = os.environ.copy()
         env.setdefault("H3IPI_REPEATS", "6")
         env.setdefault("H3IPI_TEMPS", "310.295696,258.579747")
+        env.pop("H3IPI_EXTRA_TEMPS", None)
         subprocess.run(
             [
                 "snakemake",

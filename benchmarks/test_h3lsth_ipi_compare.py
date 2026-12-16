@@ -140,6 +140,41 @@ class CompareFailures(unittest.TestCase):
         with mock.patch.object(harness, "_installed_ipi_version", return_value="3.3.1"):
             harness.require_ipi_version()
 
+    def test_an_incomplete_opt_in_records_success_0(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spectral = root / "spectral.csv"
+            out = root / "comparison.csv"
+            temperatures = list(harness.TEMPERATURES) + [harness.OPTIONAL_TEMPERATURE]
+            _spectral(spectral, temperatures)
+            ipi = {
+                harness.TEMPERATURES[0]: [_fail(16, "stopped")],
+                harness.TEMPERATURES[1]: [],
+                harness.OPTIONAL_TEMPERATURE: [_fail(16, "stopped")],
+            }
+            with mock.patch.dict(os.environ, {"H3IPI_EXTRA_TEMPS": "206.86"}):
+                harness.compare(spectral, ipi, {}, out)
+            stored = _rows_by_temperature(out)
+            self.assertEqual(len(stored), 3)
+            self.assertTrue(all(row["success"] == "0" for row in stored))
+        finished = {
+            temperature: [_ok(beads, -1.0) for beads in (16, 32, 64, 128)]
+            for temperature in harness.TEMPERATURES
+        }
+        finished[harness.OPTIONAL_TEMPERATURE] = [_fail(16, "stopped")]
+        self.assertEqual(harness.unfinished(finished), [])
+
+    def test_help_states_the_success_rule(self):
+        proc = subprocess.run(
+            [sys.executable, str(Path(harness.__file__)), "--help"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("bead-doubling", proc.stdout)
+        self.assertIn("H3IPI_EXTRA_TEMPS", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

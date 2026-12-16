@@ -12,6 +12,14 @@ Neither arm multiplies by a count of equivalent transition states.
 i-PI 3.3.1 has no linear acoustic-sum-rule implementation.
 The optimizer uses the crystal sum rule.
 The rate uses eqs. 4, 6a, 8, 9 and 11 from JPCL 7, 4374 (2016).
+A temperature passes when both ladders are complete.
+The absolute ln k gap is at most the sum of the two bars.
+The spectral bar is the maximum of the mean certified bar and the sample
+standard deviation of at least six repeats.
+The i-PI bar is the last bead-doubling step.
+``H3IPI_EXTRA_TEMPS`` names opt-in temperatures.
+An incomplete opt-in ladder records success 0.
+The process exit follows the two required temperatures.
 """
 
 from __future__ import annotations
@@ -906,13 +914,32 @@ COMPARISON_HEADER = (
 )
 
 
+def extra_temperatures():
+    """Opt-in temperatures from ``H3IPI_EXTRA_TEMPS``.
+
+    The two required temperatures stay out of this list.
+    """
+    raw = os.environ.get("H3IPI_EXTRA_TEMPS", "").strip()
+    found = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        value = float(part)
+        if value in TEMPERATURES or value in found:
+            continue
+        found.append(value)
+    return tuple(found)
+
+
 def compare(spectral_csv, ipi_rows, info, out_csv):
     spectral = spectral_summary(spectral_csv)
     lines = [COMPARISON_HEADER]
     table = []
     temperatures = list(TEMPERATURES)
-    if OPTIONAL_TEMPERATURE in spectral and OPTIONAL_TEMPERATURE in ipi_rows:
-        temperatures.append(OPTIONAL_TEMPERATURE)
+    for temperature in extra_temperatures():
+        if temperature in spectral or temperature in ipi_rows:
+            temperatures.append(temperature)
     for temperature in temperatures:
         if temperature not in spectral:
             raise SystemExit(f"spectral CSV has no rows at {temperature} K")
@@ -996,18 +1023,22 @@ def sequence_converged(rows):
 
 
 def unfinished(rows):
-    """Temperatures whose bead sequence did not finish."""
+    """Required temperatures whose bead sequence did not finish.
+
+    An opt-in temperature stays out of this list.
+    """
     missing = []
     for temperature in TEMPERATURES:
         if temperature not in rows or not sequence_converged(rows[temperature]):
             missing.append(temperature)
-    if OPTIONAL_TEMPERATURE in rows and not sequence_converged(rows[OPTIONAL_TEMPERATURE]):
-        missing.append(OPTIONAL_TEMPERATURE)
     return missing
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--engine", default=os.environ.get("RGPOT_POTLIBC_ENGINE", ""))
     parser.add_argument("--work", default="/tmp/h3ipi3-ipi")
     parser.add_argument("--spectral-csv", default="")
@@ -1039,9 +1070,9 @@ def main():
         if not sequence_converged(rows[temperature]):
             break
     else:
-        if all(sequence_converged(rows[t]) for t in TEMPERATURES):
-            rows[OPTIONAL_TEMPERATURE] = run_temperature(
-                work, OPTIONAL_TEMPERATURE, info, address_base=f"{prefix}o"
+        for offset, temperature in enumerate(extra_temperatures()):
+            rows[temperature] = run_temperature(
+                work, temperature, info, address_base=f"{prefix}x{offset}"
             )
     (work / "ipi_rows.txt").write_text(repr(rows) + "\n")
     if args.spectral_csv and args.out:
