@@ -47,6 +47,22 @@ ZERO_CM = 30.0
 IPI_VERSION = "3.3.1"
 
 
+def _installed_ipi_version():
+    from ipi import __version__
+
+    return __version__
+
+
+def require_ipi_version():
+    """The rate reads i-PI 3.3.1 restart arrays and spring Hessians."""
+    try:
+        found = _installed_ipi_version()
+    except ImportError as error:
+        raise SystemExit(f"i-PI {IPI_VERSION} is required: {error}")
+    if found != IPI_VERSION:
+        raise SystemExit(f"i-PI {IPI_VERSION} is required, found {found}")
+
+
 def _ipi():
     from ipi.engine.motion.instanton import SpringMapper
     from ipi.engine.simulation import Simulation
@@ -1000,6 +1016,7 @@ def main():
     if args.characterize_only:
         print(meta)
         return
+    require_ipi_version()
     rows = {}
     for offset, temperature in enumerate(TEMPERATURES):
         rows[temperature] = run_temperature(

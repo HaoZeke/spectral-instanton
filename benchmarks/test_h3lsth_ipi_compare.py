@@ -118,6 +118,17 @@ class CompareFailures(unittest.TestCase):
         self.assertEqual(env["LD_LIBRARY_PATH"], "/keep")
         self.assertNotIn("/tmp/rgpot-build", env["LD_LIBRARY_PATH"])
 
+    def test_another_ipi_version_is_refused(self):
+        with mock.patch.object(harness, "_installed_ipi_version", return_value="3.2.0"):
+            with self.assertRaises(SystemExit) as caught:
+                harness.require_ipi_version()
+        self.assertIn("3.3.1", str(caught.exception))
+        self.assertIn("3.2.0", str(caught.exception))
+
+    def test_the_pinned_ipi_version_is_accepted(self):
+        with mock.patch.object(harness, "_installed_ipi_version", return_value="3.3.1"):
+            harness.require_ipi_version()
+
 
 if __name__ == "__main__":
     unittest.main()
