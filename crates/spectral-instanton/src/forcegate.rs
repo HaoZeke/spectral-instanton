@@ -383,6 +383,26 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn the_gate_has_no_bernstein_hvp_bound() {
+        let coeff = [0.1_f64, 0.02];
+        let orbit = crate::pes::BernsteinOrbit {
+            rho: 1.2,
+            coeff: &coeff,
+            k_count: 1,
+            dim: 2,
+            theta_star: 1.0,
+            sigma: 1.0,
+        };
+        let mut gate = RgpotGate::new(|x: &[f64]| Ok((0.0, vec![0.0; x.len()])));
+        match gate.certified_bernstein_hessian_bound(&orbit) {
+            Err(SiError::Uncertified(crate::error::Uncertified::MissingBound(
+                crate::error::MissingBound::RgpotBernsteinHvp,
+            ))) => {}
+            other => panic!("expected the rgpot Bernstein refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn batch_errors_are_latched_without_nan_placeholders() {
         let attempts = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&attempts);

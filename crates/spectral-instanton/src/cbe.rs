@@ -1756,6 +1756,31 @@ mod tests {
     use crate::pes::Pes;
 
     #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn cbe_has_no_bernstein_hvp_bound() {
+        let _serial = cbe_test_guard();
+        let mut pes = CbePes::open_located().expect("libcbe");
+        let coeff = vec![0.0_f64; 18];
+        let orbit = crate::pes::BernsteinOrbit {
+            rho: 1.2,
+            coeff: &coeff,
+            k_count: 1,
+            dim: 18,
+            theta_star: 1.0,
+            sigma: 1.0,
+        };
+        match pes.certified_bernstein_hessian_bound(&orbit) {
+            Err(SiError::Uncertified(crate::error::Uncertified::MissingBound(
+                crate::error::MissingBound::CbeBernsteinHvp,
+            ))) => {}
+            other => panic!("expected the CBE Bernstein refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_cbe_batch_shorter_than_its_geometry_count_is_refused() {
         assert!(CbePes::batch_shape(&[0.0; 72], 4, 18).is_ok());
         let short = CbePes::batch_shape(&[0.0; 18], 4, 18).expect_err("18 values for 4 geometries");
