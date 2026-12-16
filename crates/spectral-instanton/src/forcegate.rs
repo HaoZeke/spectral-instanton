@@ -1,11 +1,11 @@
 //! Every geometry goes through one rgpot callback.
 //!
 //! rgpot-core, pin `d8b35c25`, returns forces. A repeated geometry is answered
-//! from the callback's cache and is not evaluated again. A caller that has an
-//! analytic product or an analytic matrix installs it with [`RgpotGate::set_product`]
-//! or [`RgpotGate::set_hessian`]. Otherwise a Hessian-vector product is the
-//! closure supplied by the caller, and a dense Hessian is the central
-//! difference of the gradient at the comparison step, counted once per matrix.
+//! from the callback's cache and is not evaluated again. A Hessian-vector
+//! product is the closure installed with [`RgpotGate::set_product`]; without
+//! one, [`RgpotGate::hvp`] refuses. A dense Hessian is the matrix installed
+//! with [`RgpotGate::set_hessian`], or otherwise the central difference of the
+//! gradient at the comparison step, counted once per matrix.
 //! A non-finite matrix, a non-finite step, or a step that is not positive is
 //! refused. An error from the infallible [`Pes::evaluate`] boundary is latched
 //! for [`RgpotGate::take_failure`].
@@ -296,8 +296,10 @@ impl<F> RgpotGate<F>
 where
     F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError>,
 {
-    /// Central difference of the gradient at `step`, the same probe the
-    /// comparison surface uses. The centre geometry is not evaluated again.
+    /// The matrix from [`Self::set_hessian`] when one is installed, and `step`
+    /// is then unused. Otherwise the central difference of the gradient at
+    /// `step`, the same probe the comparison surface uses. The centre geometry
+    /// is not evaluated again.
     pub fn central_hessian(&mut self, x: &[f64], step: f64) -> Result<Vec<f64>, SiError> {
         if let Some(hessian) = self.hessian.as_mut() {
             let hess = hessian(x)?;

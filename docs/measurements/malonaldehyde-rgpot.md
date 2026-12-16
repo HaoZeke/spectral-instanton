@@ -135,8 +135,8 @@ analytic-Hessian evaluations. No certified 100 K rate is therefore claimed.
 The serial Netlib run also refuses at level 6: its gap falls to `8.239e-4` at
 level 5 and rises to `1.269e-3`. Thus neither BLAS arm returns `ln(kappa)` or
 an error bar to compare with the referee `6.5879617660`. Those 100 K
-counts and gaps are the earlier corrected run. This restack did not repeat
-that temperature. The default route remains half then auto on one loaded
+counts and gaps are the earlier corrected run, and 100 K was not run again
+with the `transfer` driver. The default route remains half then auto on one loaded
 engine, and a printed refusal there does not change the process status.
 
 The missing canonical component is a generic dxtb engine in rgpot that owns a
@@ -150,7 +150,7 @@ a local PES inside this crate.
 ## H-transfer at 250 K, 200 K and 150 K
 
 None of the three temperatures is a certified rate. This table is the record
-from PR #164. This restack did not run xTB again. The acceptance threshold
+from PR #164; xTB was not run again after it. The acceptance threshold
 stays `1.0e-4`. Curvature in that record is the Richardson fallback at
 `h = 5.0e-3` bohr. Each solve, including the half-step probe, loads a new
 engine and starts from an empty geometry cache. The reported bar is the
