@@ -16030,7 +16030,7 @@ pub(crate) mod tests {
     #[cfg(feature = "certify_mpfr")]
     #[test]
     fn coupled_well_low_temperature_lobatto_refusals_are_typed() {
-        for temperature in [100.0, 50.0] {
+        let refusal = |temperature: f64| {
             let mut pes = CoupledWell::new(1.0);
             let masses = coupled_masses();
             let x_ts = [0.0, 0.0];
@@ -16043,29 +16043,36 @@ pub(crate) mod tests {
                 periodic: false,
             };
             let beta = 1.0 / (spectral::KB_DEFAULT * temperature);
-            let error = cold_ln_kappa_hill(
+            cold_ln_kappa_hill(
                 &mut pes,
                 &system,
                 beta,
                 ColdOptions::default(),
                 HillHessian::lobatto(1.2, 1.0e-6).expect("ellipse"),
             )
-            .expect_err("the low-temperature interval proof must refuse");
-            match error {
-                SiError::Uncertified(Uncertified::Overflow(
-                    CertifiedQuantity::ChebyshevRemainder,
-                )) => {}
-                SiError::Uncertified(
-                    reason @ (Uncertified::SampledRadius { .. } | Uncertified::Sector { .. }),
-                ) => {
-                    let text = reason.to_string();
-                    assert!(text.contains("degree"), "{text}");
-                    assert!(text.contains("MPFR precision"), "{text}");
-                    assert!(text.contains("sampled mass-weighted HVP radius"), "{text}");
-                    assert!(text.contains("required eta"), "{text}");
-                }
-                other => panic!("expected a typed Uncertified refusal, got {other}"),
+            .expect_err("the low-temperature interval proof must refuse")
+        };
+        match refusal(50.0) {
+            SiError::Uncertified(Uncertified::Overflow(CertifiedQuantity::ChebyshevRemainder)) => {}
+            other => panic!("expected the 50 K Chebyshev remainder overflow, got {other}"),
+        }
+        match refusal(100.0) {
+            SiError::Uncertified(
+                reason @ Uncertified::Sector {
+                    fault:
+                        MpfrSectorError::Indeterminate(
+                            "the verified midpoint QR has no positive Gram determinant",
+                        ),
+                    degree: 2340,
+                    precision: 408,
+                    ..
+                },
+            ) => {
+                let text = reason.to_string();
+                assert!(text.contains("sampled mass-weighted HVP radius"), "{text}");
+                assert!(text.contains("required eta"), "{text}");
             }
+            other => panic!("expected the 100 K Gram refusal at degree 2340, got {other}"),
         }
     }
 
