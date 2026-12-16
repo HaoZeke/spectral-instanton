@@ -188,6 +188,16 @@ class CompareFailures(unittest.TestCase):
         self.assertIn("zero_cm", message)
         self.assertIn("ZERO_CM", message)
 
+    def test_the_dropped_mode_keeps_its_sign(self):
+        rest_cm = harness.np.array([-38.586, 5.0, -3.0, 2.0, 1.0, 0.5, 776.98, -800.0])
+        dropped = harness.np.argsort(harness.np.abs(rest_cm))[:6]
+        zero_cm, kept_cm = harness.dropped_and_kept_cm(rest_cm, dropped)
+        self.assertEqual(zero_cm, -38.586)
+        self.assertEqual(kept_cm, 776.98)
+        self.assertFalse(harness.guard_passes(_ok(64, -1.0, zero_cm=zero_cm)))
+        _zero, nothing = harness.dropped_and_kept_cm(rest_cm[:6], dropped[dropped < 6])
+        self.assertEqual(nothing, "")
+
     def test_a_nan_dropped_mode_is_refused(self):
         with self.assertRaises(harness.DroppedModeError):
             harness.require_rigid_zeros(float("nan"))

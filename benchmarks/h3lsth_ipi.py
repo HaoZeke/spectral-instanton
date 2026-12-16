@@ -378,6 +378,24 @@ def require_rigid_zeros(zero_cm):
     return zero_cm
 
 
+def dropped_and_kept_cm(rest_cm, dropped):
+    """Signed loudest dropped mode and signed quietest kept mode in cm^-1.
+
+    ``rest_cm`` excludes the imaginary instanton mode.
+    ``dropped`` indexes the six modes dropped as zeros.
+    The kept mode is empty when nothing is kept.
+    """
+    rest_cm = np.asarray(rest_cm, dtype=float)
+    dropped_cm = rest_cm[dropped]
+    zero_cm = float(dropped_cm[int(np.argmax(np.abs(dropped_cm)))])
+    kept_cm_values = np.delete(rest_cm, dropped)
+    if kept_cm_values.size:
+        kept_cm = float(kept_cm_values[int(np.argmin(np.abs(kept_cm_values)))])
+    else:
+        kept_cm = ""
+    return zero_cm, kept_cm
+
+
 def instanton_ln_k(restart, info):
     """Absolute ln k from a finished i-PI rate restart.
 
@@ -438,15 +456,8 @@ def instanton_ln_k(restart, info):
     rest = freq[1:]
     smallest = np.argsort(np.abs(rest))[:6]
     zero_modes = rest[smallest]
-    dropped_cm = cm[1:][smallest]
-    # Signed frequency of the dropped mode with the largest absolute value.
-    zero_cm = float(dropped_cm[int(np.argmax(np.abs(dropped_cm)))])
+    zero_cm, kept_cm = dropped_and_kept_cm(cm[1:], smallest)
     drop = set(int(i) for i in smallest)
-    kept_cm_values = cm[1:][[i for i in range(cm[1:].shape[0]) if i not in drop]]
-    if kept_cm_values.size:
-        kept_cm = float(kept_cm_values[int(np.argmin(np.abs(kept_cm_values)))])
-    else:
-        kept_cm = ""
     kept = [float(w) for i, w in enumerate(rest) if i not in drop]
     kept.append(abs(float(freq[0])))
     beta = 1.0 / temperature
