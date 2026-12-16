@@ -8,8 +8,9 @@
 rule lsth_ipi_rates:
     """Compare spectral and i-PI instanton rates for collinear H + H2 on LSTH.
 
-    Both arms use potlibc id h3lsth, protium mass 1.00794 u, and the
-    separated H + H2 energy as the zero of energy.
+    Both arms use potlibc id h3lsth and the hydrogen standard atomic weight
+    1.00794 u.
+    The energy zero is the separated H + H2 energy.
     The shared reactant partition function is an H atom times H2, with the
     H2 symmetry number 2.
     i-PI temperatures are the spectral k_B T in hartree.

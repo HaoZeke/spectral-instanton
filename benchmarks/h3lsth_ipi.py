@@ -2,7 +2,7 @@
 """Collinear H + H2 instanton rates on LSTH, spectral arm against i-PI.
 
 Both arms call potlibc surface ``h3lsth``.
-Masses are 1.00794 u.
+Masses are the hydrogen standard atomic weight 1.00794 u.
 The energy zero is the separated H + H2 asymptote.
 The reactant partition function is the usual separated-reactant product.
 That product is an H atom times H2, divided by the H2 symmetry number 2.
@@ -41,6 +41,7 @@ import csv
 import ctypes
 import math
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -53,6 +54,8 @@ HARTREE_TO_EV = 27.211386245988
 EV_TO_HARTREE = 1.0 / HARTREE_TO_EV
 KB_HARTREE = 3.1668115634556e-6
 AMU = 1822.8885
+# Hydrogen standard atomic weight 1.00794 u.
+# Rust H_MASS and the i-PI element table use 1.00794 u.
 MASS_U = 1.00794
 MASS = MASS_U * AMU
 ENERGY_SHIFT = -8.029885090188316e-11
@@ -1188,6 +1191,36 @@ def unfinished(rows):
     return missing
 
 
+def assert_masses_match():
+    """Rust, i-PI and this script share one hydrogen mass.
+
+    The shared value is the hydrogen standard atomic weight 1.00794 u.
+    """
+    root = Path(__file__).resolve().parents[1] / "crates" / "spectral-instanton" / "src"
+    h3 = (root / "h3lsth.rs").read_text()
+    cbe = (root / "cbe.rs").read_text()
+    rust_u = re.search(r"const H_MASS: f64 = ([0-9.]+) \* AMU;", h3)
+    rust_amu = re.search(r"pub const AMU: f64 = ([0-9.]+);", cbe)
+    if rust_u is None or rust_amu is None:
+        raise SystemExit("H_MASS or AMU is missing from the Rust sources")
+    from ipi.utils.units import Constants, Elements
+
+    found = (
+        MASS_U,
+        float(rust_u.group(1)),
+        float(Elements.mass_list["H"]),
+        AMU,
+        float(rust_amu.group(1)),
+        float(Constants.amu),
+    )
+    expected = (1.00794, 1.00794, 1.00794, 1822.8885, 1822.8885, 1822.8885)
+    if found != expected:
+        raise SystemExit(
+            "hydrogen standard atomic weight mismatch: "
+            f"python {found[0]} u, rust {found[1]} u, i-PI {found[2]} u"
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -1214,6 +1247,7 @@ def main():
         print(meta)
         return
     require_ipi_version()
+    assert_masses_match()
     rows = {}
     # Socket names carry the process id so concurrent runs stay apart.
     prefix = f"h3p{os.getpid()}"

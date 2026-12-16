@@ -166,6 +166,18 @@ class CompareFailures(unittest.TestCase):
         finished[harness.OPTIONAL_TEMPERATURE] = [_fail(16, "stopped")]
         self.assertEqual(harness.unfinished(finished), [])
 
+    def test_hydrogen_masses_match(self):
+        harness.assert_masses_match()
+
+    def test_a_different_ipi_mass_is_refused(self):
+        import ipi.utils.units as units
+
+        with mock.patch.dict(units.Elements.mass_list, {"H": 1.00782503207}):
+            with self.assertRaises(SystemExit) as caught:
+                harness.assert_masses_match()
+        self.assertIn("1.00794", str(caught.exception))
+        self.assertIn("1.00782503207", str(caught.exception))
+
     def test_a_quiet_dropped_mode_is_accepted(self):
         self.assertEqual(harness.require_rigid_zeros(20.3), 20.3)
 
