@@ -277,6 +277,46 @@ class CompareFailures(unittest.TestCase):
         self.assertIsNone(harness.select_bar(rows))
         self.assertEqual(harness.next_full_beads(rows), 256)
 
+    def test_a_loud_upper_endpoint_walks_the_ladder_to_512(self):
+        rows = [
+            _ok(16, -1.0),
+            _ok(32, -1.1),
+            _ok(64, -1.2, zero_cm=5.0),
+            _ok(128, -1.3, zero_cm=-40.0),
+        ]
+        self.assertEqual(harness.next_full_beads(rows), 256)
+        rows.append(_ok(256, -1.4, zero_cm=7.0))
+        self.assertIsNone(harness.select_bar(rows))
+        self.assertEqual(harness.next_full_beads(rows), 512)
+        rows.append(_ok(512, -1.45, zero_cm=-6.0, kept_cm=30.0))
+        self.assertIsNone(harness.next_full_beads(rows))
+        chosen = harness.select_bar(rows)
+        self.assertEqual((chosen["lo"], chosen["hi"]), (256, 512))
+        self.assertAlmostEqual(chosen["width"], 0.05)
+        self.assertTrue(harness.sequence_converged(rows))
+
+    def test_the_ladder_runs_at_most_two_extra_rungs(self):
+        zero_cm = {16: 50.0, 32: -60.0, 64: -40.0, 128: -40.0, 256: 7.0, 512: 6.0}
+        calls = []
+
+        def fake_run_ipi(work, temperature, n_half, frames, address, info):
+            calls.append(2 * n_half)
+            row = _ok(2 * n_half, -1.0 - n_half * 1e-3, zero_cm=zero_cm[2 * n_half])
+            row["restart"] = f"{work}/RESTART"
+            return row
+
+        def fake_load(restart):
+            return harness.np.zeros((int(restart.split("/n")[-1].split("/")[0]), 9))
+
+        info = {"saddle": harness.np.zeros(9)}
+        with mock.patch.object(harness, "run_ipi", fake_run_ipi), mock.patch.object(
+            harness, "load_half_path", fake_load
+        ):
+            rows = harness.run_temperature("/tmp/unused", 300.0, info, "a")
+        self.assertEqual(calls, [16, 32, 64, 128, 256, 512])
+        chosen = harness.select_bar(rows)
+        self.assertEqual((chosen["lo"], chosen["hi"]), (256, 512))
+
     def test_help_states_the_success_rule(self):
         proc = subprocess.run(
             [sys.executable, str(Path(harness.__file__)), "--help"],

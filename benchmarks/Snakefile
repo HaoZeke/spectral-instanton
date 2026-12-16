@@ -27,9 +27,10 @@ rule lsth_ipi_rates:
     Both must pass the dropped-mode guard.
     The guard refuses a dropped mode at or above ZERO_CM in absolute value.
     An imaginary dropped mode is negative.
-    A failed lower endpoint extends the ladder by one doubling.
+    A refused step extends the ladder by one doubling.
+    That holds whichever endpoint failed.
     The next endpoints are 128 beads and 256 beads.
-    One further failed lower endpoint extends the ladder to 512 beads.
+    One further refused step extends the ladder to 512 beads.
     The last endpoints are 256 beads and 512 beads.
     The compared rate is the upper endpoint.
     A temperature passes when both ladders are complete.

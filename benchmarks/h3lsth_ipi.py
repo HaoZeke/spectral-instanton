@@ -21,9 +21,10 @@ The first endpoints are 64 beads and 128 beads.
 Both must pass the dropped-mode guard.
 The guard compares the absolute value with ``ZERO_CM``.
 An imaginary dropped mode is negative.
-A failed lower endpoint extends the ladder by one doubling.
+A refused step extends the ladder by one doubling.
+That holds whichever endpoint failed.
 The next endpoints are 128 beads and 256 beads.
-One further failed lower endpoint extends the ladder to 512 beads.
+One further refused step extends the ladder to 512 beads.
 The last endpoints are 256 beads and 512 beads.
 The compared rate is the upper endpoint.
 A ladder with no guarded step records an empty bar and success 0.
@@ -939,22 +940,10 @@ def guard_passes(row):
     return True
 
 
-def _earlier_step_rejected(by_beads, lo):
-    for left, right in BAR_STEPS:
-        if right != lo:
-            continue
-        left_row = by_beads.get(left)
-        right_row = by_beads.get(right)
-        if left_row is None or right_row is None:
-            return False
-        return not (guard_passes(left_row) and guard_passes(right_row))
-    return False
-
-
 def next_full_beads(rows):
     """The next full-bead count to run, or None when the ladder should stop.
 
-    A failed lower endpoint asks for one more doubling.
+    A refused step asks for one more doubling, whichever endpoint failed.
     The last count is 512 beads.
     """
     _finished, by_beads = _finished_map(rows)
@@ -967,8 +956,6 @@ def next_full_beads(rows):
         if lo_row is None:
             return None
         if hi_row is None:
-            if guard_passes(lo_row) and not _earlier_step_rejected(by_beads, lo):
-                return None
             return hi
         if guard_passes(lo_row) and guard_passes(hi_row):
             return None
@@ -1003,7 +990,7 @@ def ipi_bar(rows):
     """Absolute ln k change across the guarded doubling step.
 
     The first endpoints are 64 beads and 128 beads.
-    A failed lower endpoint moves the step up by one doubling.
+    A refused step moves the bar up by one doubling.
     The last endpoints are 256 beads and 512 beads.
     """
     finished, _by_beads = _finished_map(rows)
