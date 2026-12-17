@@ -924,15 +924,13 @@ pub(crate) fn coefficients_on_grid(
     let mut shifted = vec![0.0; samples.len()];
     for t in 0..nodes {
         let scale = grid.map.profile(grid.phi[t]);
-        for coordinate in 0..d {
+        for (coordinate, centre) in constant.iter().enumerate() {
             let index = t * d + coordinate;
-            shifted[index] = (samples[index] - constant[coordinate]) / scale;
+            shifted[index] = (samples[index] - centre) / scale;
         }
     }
     let mut coeff = cosine_coefficients(&shifted, k_count, d, grid.m)?;
-    for coordinate in 0..d {
-        coeff[coordinate] = constant[coordinate];
-    }
+    coeff[..d].copy_from_slice(&constant);
     Ok(coeff)
 }
 
@@ -1434,8 +1432,8 @@ mod tests {
         let xphi = phi_derivative(&coeff, k_count, 1, grid.m).expect("slope");
         let piece = 1.1e308_f64;
         let mut used = 0;
-        for t in 0..grid.nodes() {
-            let density = xphi[t] * xphi[t];
+        for (t, slope) in xphi.iter().enumerate().take(grid.nodes()) {
+            let density = slope * slope;
             let rate = grid.rate[t];
             if used >= 2 || !(density > 0.0 && rate.is_finite() && rate > 0.0) {
                 grid.weights[t] = 0.0;
@@ -1454,8 +1452,8 @@ mod tests {
         assert_eq!(used, 2, "two finite kinetic nodes");
         let mut summed_b = 0.0;
         let mut summed_action = 0.0;
-        for t in 0..grid.nodes() {
-            let density = xphi[t] * xphi[t];
+        for (t, slope) in xphi.iter().enumerate().take(grid.nodes()) {
+            let density = slope * slope;
             let w = 2.0 * grid.weights[t];
             let b_node = w * density * grid.rate[t];
             summed_b += b_node;

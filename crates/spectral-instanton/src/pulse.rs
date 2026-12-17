@@ -295,7 +295,7 @@ impl NonlinearChirpMap {
             if !linear.span().is_normal() {
                 return Err(SiError::runtime("nonlinear chirp span underflowed"));
             }
-            return Ok(linear.inverse(phi)?);
+            return linear.inverse(phi);
         }
         if !phi.is_finite() || !(0.0..=PI).contains(&phi) {
             return Err(SiError::value(format!(
@@ -375,7 +375,7 @@ impl NonlinearChirpMap {
             if !linear.span().is_normal() {
                 return Err(SiError::runtime("nonlinear chirp span underflowed"));
             }
-            return Ok(linear.forward(theta)?);
+            return linear.forward(theta);
         }
         if !theta.is_finite() || !(0.0..=PI).contains(&theta) {
             return Err(SiError::value(format!(
@@ -847,7 +847,7 @@ pub fn wkb_fitted_map(
     if !(theta_star.is_finite() && sigma.is_finite()) {
         return Err(SiError::runtime("the WKB chirp parameters are not finite"));
     }
-    Ok(ChirpMap::new(theta_star, sigma)?)
+    ChirpMap::new(theta_star, sigma)
 }
 
 /// Objective, forward-sensitivity gradient, and `2 × 2` Gauss–Newton matrix of

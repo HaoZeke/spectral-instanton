@@ -2523,13 +2523,12 @@ fn y_precondition(
     Ok(out)
 }
 
+type OperatorNodes = (Vec<f64>, Vec<f64>, Vec<f64>);
+
 /// The kinetic Gram matrix, node weights `2 w_t / φ̇_t` and node cosines
 /// `cos kφ_t` of a [`BorderedOperator`], the factors of
 /// [`chirp::jacobian_matvec`] and [`action_jacobian_with_curvatures`].
-fn operator_nodes(
-    grid: &ChirpGrid,
-    k_count: usize,
-) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), SiError> {
+fn operator_nodes(grid: &ChirpGrid, k_count: usize) -> Result<OperatorNodes, SiError> {
     let (kinetic, _) = chirp::gram_matrices(k_count, grid)?;
     let nodes = grid.nodes();
     let mut node_weights = Vec::with_capacity(nodes);
@@ -15952,7 +15951,7 @@ fn encode_ladder(
     betas: &[f64],
     rows: &[Result<ColdRate, SiError>],
 ) -> Result<(Vec<u8>, u32), SiError> {
-    let version = ladder_version(&options, rows);
+    let version = ladder_version(options, rows);
     let record = version == 10;
     let mut out = Put { bytes: Vec::new() };
     out.bytes(digest)?;
@@ -18214,10 +18213,12 @@ pub(crate) mod tests {
             molecule: false,
             periodic: false,
         };
-        let mut options = ColdOptions::default();
-        options.map = ColdMap::Plain;
-        options.amplitude = AmplitudeMode::Envelope;
-        options.amplitude_coefficient = -0.25;
+        let options = ColdOptions {
+            map: ColdMap::Plain,
+            amplitude: AmplitudeMode::Envelope,
+            amplitude_coefficient: -0.25,
+            ..ColdOptions::default()
+        };
         let mut rate = blank_rate();
         rate.map = ColdMap::Plain;
         rate.amplitude_mode = AmplitudeMode::Envelope;
@@ -36815,7 +36816,7 @@ pub(crate) mod tests {
     fn eckart_294k_envelope_matches_the_referee_for_every_amplitude() -> Result<(), SiError> {
         use crate::quantum_rate::{cold_eckart_rate_with_options, semiclassical_eckart_rate, Eckart};
         let barrier = Eckart::from_opacity(12.0, 300.0)?;
-        let referee = 2.5027620539035593_f64;
+        let referee = 2.502762053903559_f64;
         let analytic = semiclassical_eckart_rate(&barrier, 294.0)?;
         let analytic_gap = (analytic - referee).abs();
         if analytic_gap > analytic.abs() * f64::EPSILON {
@@ -36832,9 +36833,11 @@ pub(crate) mod tests {
             )));
         }
         for coefficient in [-0.5_f64, -0.25, 0.0, 0.25, 0.5] {
-            let mut options = ColdOptions::default();
-            options.amplitude = AmplitudeMode::Envelope;
-            options.amplitude_coefficient = coefficient;
+            let options = ColdOptions {
+                amplitude: AmplitudeMode::Envelope,
+                amplitude_coefficient: coefficient,
+                ..ColdOptions::default()
+            };
             let rate = cold_eckart_rate_with_options(&barrier, 294.0, options)?;
             let pair = (rate.log_kappa - zero.log_kappa).abs();
             let pair_bar = rate.conversion_bar.max(zero.conversion_bar);

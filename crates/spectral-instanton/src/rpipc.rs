@@ -142,8 +142,8 @@ pub fn spectral_orbit(
         let mut sample = vec![0.0; dimensions];
         for k in 0..k_count {
             let wave = map.basis(k, phi, 0);
-            for coordinate in 0..dimensions {
-                sample[coordinate] += wave * rate.coeff[k * dimensions + coordinate];
+            for (coordinate, slot) in sample.iter_mut().enumerate() {
+                *slot += wave * rate.coeff[k * dimensions + coordinate];
             }
         }
         Ok(sample)

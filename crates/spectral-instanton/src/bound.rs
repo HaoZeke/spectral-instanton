@@ -1134,7 +1134,7 @@ mod tests {
         ));
 
         let mut terms = vec![2f64.powi(32)];
-        terms.extend(std::iter::repeat(2f64.powi(-22)).take(1024));
+        terms.extend(std::iter::repeat_n(2f64.powi(-22), 1024));
         let sum = density_sum(&terms).expect("density sum");
         let true_sum = 2f64.powi(32) + 2f64.powi(-12);
         assert!(
@@ -1210,7 +1210,7 @@ mod tests {
         let weight = 2.0 * grid.weights[centre];
         let rate = grid.rate[centre];
         let mut samples = vec![2f64.powi(18)];
-        samples.extend(std::iter::repeat(2f64.powi(-9)).take(400));
+        samples.extend(std::iter::repeat_n(2f64.powi(-9), 400));
         let mut density_terms = vec![2f64.powi(18)];
         density_terms.extend(samples.iter().skip(1).map(|sample| sample * sample));
         let summed = density_sum(&density_terms).expect("identity density");
@@ -1239,7 +1239,7 @@ mod tests {
         // 1.0000000000000000818e-4 and 1e-4 + 4.4e-22 both round to the f64
         // of the certification bar. The outward sum steps off that f64, so
         // the comparison refuses.
-        let on_the_bar: f64 = 1.0000000000000000818e-4;
+        let on_the_bar: f64 = "1.0000000000000000818e-4".parse().expect("decimal");
         assert_eq!(on_the_bar.to_bits(), 1.0e-4_f64.to_bits());
         assert!(matches!(
             commit_cold_bar(on_the_bar, 0.0, 0.0, 0.0, 0.0),
