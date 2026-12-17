@@ -2075,6 +2075,55 @@ mod tests {
         }
     }
 
+    /// Energies `2^45`, `-2^45`, and `0`, barrier `1e-4`, unit rates, and
+    /// unit loop weights. The f64 action is `-1e-4`. The enclosure of each
+    /// `energy - barrier` covers the two lost copies of the barrier.
+    #[test]
+    fn a_lost_barrier_subtraction_is_covered_by_the_pulse_action_width() {
+        struct Steps;
+        impl Pes for Steps {
+            fn evaluate(
+                &mut self,
+                _xs: &[f64],
+                n_geom: usize,
+                n_dof: usize,
+                _deriv: u8,
+            ) -> crate::pes::PesDeriv {
+                crate::pes::PesDeriv {
+                    energy: vec![2f64.powi(45), -2f64.powi(45), 0.0],
+                    gradient: Some(vec![0.0; n_geom * n_dof]),
+                    hessian: None,
+                }
+            }
+        }
+        let map = NonlinearChirpMap::new(0.5 * PI, 0.85, 0.0, 0.0).unwrap();
+        let mut grid = PulseGrid::new(map, 1.0, 2).unwrap();
+        assert_eq!(grid.nodes(), 3);
+        for rate in &mut grid.rate {
+            *rate = 1.0;
+        }
+        for weight in &mut grid.weights {
+            *weight = 0.5;
+        }
+        let unit = chirp::phi_derivative(&[0.0, 1.0], 2, 1, grid.m).unwrap();
+        assert_eq!(unit[0].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(unit[2].to_bits(), 0.0_f64.to_bits());
+        assert!(unit[1].is_finite() && unit[1] != 0.0);
+        let coeff = [0.0, 2f64.powi(-20) / unit[1]];
+        let xphi = chirp::phi_derivative(&coeff, 2, 1, grid.m).unwrap();
+        assert_eq!(xphi[1].to_bits(), 2f64.powi(-20).to_bits());
+        let mut counter = CallCounter::default();
+        let got = evaluate(&coeff, 2, &[1.0], &grid, 1.0e-4, &mut Steps, &mut counter).unwrap();
+        assert_eq!(got.action.to_bits(), (-1.0e-4_f64).to_bits());
+        let covered = 2.0e-4 - 2f64.powi(-41);
+        assert!(
+            got.action_width >= covered,
+            "action_width {} bits {:x}",
+            got.action_width,
+            got.action_width.to_bits()
+        );
+    }
+
     #[test]
     fn nonlinear_pulse_grid_matches_gram_operator_on_quadratic_surface() {
         let d = 2usize;
