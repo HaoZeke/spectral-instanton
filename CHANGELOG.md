@@ -4,6 +4,26 @@ The notes are built from `newsfragments/` with towncrier.
 
 <!-- towncrier release notes start -->
 
+## spectral-instanton 0.14.0 (2026-12-17)
+
+### Features
+
+- The cold solver takes a time map and an amplitude profile `1 + a cos(2 phi)` with `|a| <= 1/2`. `ColdOptions.map` is `ColdMap::Chirp`, the default, or `ColdMap::Plain`, and `ColdOptions.amplitude` is `AmplitudeMode::None`, the default, `AmplitudeMode::Envelope`, or `AmplitudeMode::WeightedGram`, with `a` in `ColdOptions.amplitude_coefficient`. `ColdRate` stores the representation it was solved on. The chirped Wick route and the continuum threshold return `SiError::RouteUnavailable` for any representation other than the chirp with no amplitude. A ladder checkpoint that stores another representation is version 10, and the chirp with a zero amplitude stays version 9. The prefix checkpoint is written as version 11, which earlier releases do not read, and version 2 files still resume.
+- The malonaldehyde rgpot driver uses an engine's analytic Hessian-vector product when `analytic_hvp` is advertised, and the fixed Richardson force difference otherwise. A supplied analytic matrix replaces the gate's finite-difference Hessian. The default route stays the 100 K half and automatic quarter-symmetry run and still returns success when that run prints `status=refused`. The `transfer` route prints, for each requested temperature, `ln kappa`, the nominal solver bar, the half-step solver bar, the Richardson step sensitivity, the combined bar, the curvature source and the step. A zero direction is an exact zero; a non-finite direction is an error. On `transfer`, a refusal, including a combined bar above `1e-4`, makes the process exit non-zero after every requested temperature has been printed.
+- `AcquisitionCriterion::RateDirected` buys orbit nodes for the local surrogate by the drop each causes in the variance of the orbit action, from the joint posterior covariance of the node energies and gradients, and stops when the action deviation is within the bar. `GpCurvaturePes::posterior_covariance` and `goal_acquisition::select_rate_directed_nodes` are its two parts. It needs gpridge C ABI 1.27.
+
+### Fixes
+
+- The CBE 300 K test compared `spectral_kappa` with `cbe_ln_kappa` bit for bit and failed by 32 units in the last place on an AVX-512 host. It now holds the two to a relative 1e-12.
+- The collinear H+H2 Sato LEPS Hessian now keeps the mixed second derivatives of the exchange term, so the saddle has one negative mass-weighted curvature. A nonlinear frame on that collinear geometry is refused when it disagrees with the linear rotor, and the strict cold rate at three quarters of the crossover is finite.
+- The malonaldehyde rgpot driver reads the error latched by a failed batch evaluation. Finite zero placeholders are not reported as a rate. The latch keeps the original error variant.
+
+### Changed
+
+- Every chirp action term goes through one rounding boundary, and the cold bar is the outward sum of its pieces. `ln kappa` is unchanged. The reported total bar is a few units in the last place wider, and the determinant and roundoff pieces carry that widening, so the four pieces still sum to the total. A total that passes `1e-4` only because of the enclosed action width is `NumericRefusal::UncertifiedRate`. An inexact Hessian step gap rounds outward before it is added, so a step pair that met the bar only by rounding is `FdJetRefusal::HessianStepBar`. `orbit_wick_chirped_estimate` and `orbit_wick_chirped_reduced_estimate` take the `ColdRate` in place of its coefficients, cosine count, `theta_star` and `sigma`. A struct literal of `ColdOptions` must set `map`, `amplitude` and `amplitude_coefficient`, and one of `ColdRate` must set `map`, `amplitude_mode` and `amplitude`. `spectral_instanton::ChirpMap` is now this crate's type, its methods return `SiError`, and `GaussJacobiMeshKind::ChirpClustered` and `pulse::NonlinearChirpMap::from_linear` take it in place of `gauss_jacobi_quad::ChirpMap`.
+- The optional MPFR feature is now spelled `certify_mpfr`. A build that passed `--features certify-mpfr` must pass `--features certify_mpfr`.
+
+
 ## spectral-instanton 0.13.0 (2026-12-12)
 
 ### Features
