@@ -2543,6 +2543,10 @@ fn operator_nodes(grid: &ChirpGrid, k_count: usize) -> Result<OperatorNodes, SiE
 }
 
 /// `P^{-1/2} J P^{-1/2} z`, the preconditioned Jacobian, rigid part removed.
+///
+/// A mass that is not finite and positive is [`SiError::Value`].
+/// [`finite_image`] keeps the product, or returns [`SiError::NonFinite`]
+/// naming `the preconditioned Jacobian image`.
 fn preconditioned_product<P: Pes>(
     system: &ColdSystem<'_>,
     pes: &mut P,
@@ -2554,6 +2558,13 @@ fn preconditioned_product<P: Pes>(
 ) -> Result<Vec<f64>, SiError> {
     let d = system.masses.len();
     let masses = system.masses;
+    for &mass in masses {
+        if !(mass.is_finite() && mass > 0.0) {
+            return Err(SiError::value(
+                "a preconditioned mass is not finite and positive",
+            ));
+        }
+    }
     let mut q = pre.apply(z);
     project(&mut q, &local.rigid);
     for k in 0..k_count {
@@ -2583,7 +2594,7 @@ fn preconditioned_product<P: Pes>(
         }
     }
     project(&mut out, &local.rigid);
-    Ok(pre.apply(&out))
+    finite_image(pre.apply(&out), "the preconditioned Jacobian image")
 }
 
 /// The unit tangent `(t_q, t_λ)` in mass-weighted coefficients.
@@ -27509,6 +27520,144 @@ pub(crate) mod tests {
                 })
             ),
             "rank 1, mass 1e200, gradient 1e-224 must refuse the flushed weight, got {error:?}"
+        );
+    }
+
+    /// `H v = image` at every node, or `H v = v`.
+    enum NodeImage {
+        Constant(f64),
+        Direction,
+    }
+
+    struct NodeImagePes {
+        image: NodeImage,
+    }
+
+    impl Pes for NodeImagePes {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, _n_dof: usize, _deriv: u8) -> PesDeriv {
+            PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: Some(vec![0.0; xs.len()]),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, _x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            match self.image {
+                NodeImage::Constant(value) => Ok(vec![value; v.len()]),
+                NodeImage::Direction => Ok(v.to_vec()),
+            }
+        }
+    }
+
+    /// One cosine mode, identity preconditioner, plain period `2π`.
+    fn preconditioned_one_mode(mass: f64, image: NodeImage, z: f64) -> Result<Vec<f64>, SiError> {
+        let masses = [mass];
+        let x_ts = [0.0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let grid = ChirpGrid::identity(dealias_m(1), 2.0 * crate::spectral::PI)?;
+        let nodes = grid.nodes();
+        let eval = ChirpEval {
+            residual: vec![0.0],
+            residual_log_beta: vec![0.0],
+            action: 0.0,
+            b_int: 0.0,
+            path: vec![0.0; nodes],
+            gradient: vec![0.0; nodes],
+            action_width: 0.0,
+        };
+        let local = Local {
+            grid,
+            eval,
+            rq: vec![0.0],
+            rq_lam: vec![0.0],
+            rigid: Vec::new(),
+            curvature: None,
+            symmetry: None,
+        };
+        let pre = Precond::Nodal(AbsoluteRoot {
+            n: 1,
+            vectors: vec![1.0],
+            scale: vec![1.0],
+        });
+        let mut pes = NodeImagePes { image };
+        let mut counter = CallCounter::default();
+        preconditioned_product(&system, &mut pes, &mut counter, &local, &pre, 1, &[z])
+    }
+
+    #[test]
+    fn a_subnormal_mass_refuses_an_overflowed_preconditioned_image() {
+        let mass = f64::from_bits(1);
+        let nodal: f64 = 1.0e200;
+        let root = mass.sqrt();
+        assert!(
+            mass.is_subnormal()
+                && nodal.is_finite()
+                && root.is_finite()
+                && root > 0.0
+                && !(nodal / root).is_finite(),
+            "the fixture needs a finite nodal image and a tiny subnormal root"
+        );
+        let masses = [mass];
+        let grid = ChirpGrid::identity(dealias_m(1), 2.0 * crate::spectral::PI).expect("grid");
+        let mut pes = NodeImagePes {
+            image: NodeImage::Constant(nodal),
+        };
+        let mut counter = CallCounter::default();
+        let q = [1.0 / root];
+        let image = chirp::jacobian_matvec(
+            &vec![0.0; grid.nodes()],
+            1,
+            &masses,
+            &grid,
+            &q,
+            &mut pes,
+            &mut counter,
+        )
+        .expect("jacobian image");
+        assert!(
+            image.iter().all(|value| value.is_finite())
+                && image.iter().any(|value| !(*value / root).is_finite()),
+            "the Jacobian image must be finite and overflow once divided by the mass root, got {image:?}"
+        );
+        let got = preconditioned_one_mode(mass, NodeImage::Constant(nodal), 1.0);
+        assert!(
+            matches!(
+                got,
+                Err(SiError::NonFinite {
+                    quantity: std::borrow::Cow::Borrowed("the preconditioned Jacobian image")
+                })
+            ),
+            "subnormal mass {mass:e} and nodal image {nodal:e} must refuse, got {got:?}"
+        );
+    }
+
+    #[test]
+    fn an_infinite_mass_refuses_the_preconditioned_product() {
+        let got = preconditioned_one_mode(f64::INFINITY, NodeImage::Constant(1.0), 1.0);
+        assert!(
+            matches!(
+                got,
+                Err(SiError::Value(ref text))
+                    if text == "a preconditioned mass is not finite and positive"
+            ),
+            "an infinite mass must refuse, got {got:?}"
+        );
+    }
+
+    #[test]
+    fn a_unit_direction_on_mass_four_keeps_half_pi() {
+        let got = preconditioned_one_mode(4.0, NodeImage::Direction, 1.0);
+        let expected = std::f64::consts::PI / 2.0;
+        assert!(
+            matches!(got, Ok(ref value) if value.len() == 1 && value[0].to_bits() == expected.to_bits()),
+            "mass 4 and direction 1 must stay {expected:?}, got {got:?}"
         );
     }
 
