@@ -39038,4 +39038,437 @@ pub(crate) mod tests {
         assert!(wrapped_pair.log_kappa_doubled_step.is_finite());
         Ok(())
     }
+
+    /// One quartic orbit, solved once and reused. `finish` reads
+    /// `action_width` from this evaluation, so a test can price a chosen
+    /// width without another continuation.
+    struct PricedWidthOrbit {
+        beta: f64,
+        e_ts: f64,
+        masses: Vec<f64>,
+        x_ts: Vec<f64>,
+        orbit: ColdOrbit,
+    }
+
+    fn priced_width_orbit() -> &'static std::sync::Mutex<PricedWidthOrbit> {
+        static ORBIT: std::sync::OnceLock<std::sync::Mutex<PricedWidthOrbit>> =
+            std::sync::OnceLock::new();
+        ORBIT.get_or_init(|| {
+            let masses = vec![1.0];
+            let x_ts = vec![0.0];
+            let mut pes = DoubleWell::new(1.0);
+            let e_ts = pes.evaluate(&x_ts, 1, 1, 0).energy[0];
+            let beta = {
+                let system = ColdSystem {
+                    masses: &masses,
+                    x_ts: &x_ts,
+                    e_ts,
+                    molecule: false,
+                    periodic: false,
+                };
+                let cross = crossover(&mut pes, &system)
+                    .unwrap_or_else(|err| panic!("the quartic crossover: {err}"));
+                cross.lam_c.exp() * 2.0
+            };
+            let orbit = {
+                let system = ColdSystem {
+                    masses: &masses,
+                    x_ts: &x_ts,
+                    e_ts,
+                    molecule: false,
+                    periodic: false,
+                };
+                cold_orbit(
+                    &mut pes,
+                    &system,
+                    beta,
+                    ColdOptions::default(),
+                    ColdPreconditioner::Saddle,
+                )
+                .unwrap_or_else(|err| panic!("the quartic cold orbit: {err}"))
+            };
+            std::sync::Mutex::new(PricedWidthOrbit {
+                beta,
+                e_ts,
+                masses,
+                x_ts,
+                orbit,
+            })
+        })
+    }
+
+    fn lock_priced_width_orbit() -> std::sync::MutexGuard<'static, PricedWidthOrbit> {
+        priced_width_orbit()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Puts the solved action width back when the guard drops.
+    struct PricedWidthHold<'a> {
+        guard: std::sync::MutexGuard<'a, PricedWidthOrbit>,
+        saved: f64,
+    }
+
+    impl Drop for PricedWidthHold<'_> {
+        fn drop(&mut self) {
+            self.guard.orbit.local.eval.action_width = self.saved;
+        }
+    }
+
+    /// `finish` with the production shooting arguments and one priced width.
+    fn finish_priced(width: f64, tol: f64) -> Result<ColdRate, SiError> {
+        let mut guard = lock_priced_width_orbit();
+        let saved = guard.orbit.local.eval.action_width;
+        guard.orbit.local.eval.action_width = width;
+        let hold = PricedWidthHold { guard, saved };
+        let masses = hold.guard.masses.clone();
+        let x_ts = hold.guard.x_ts.clone();
+        let e_ts = hold.guard.e_ts;
+        let beta = hold.guard.beta;
+        let mut pes = DoubleWell::new(1.0);
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        finish(
+            &mut pes,
+            FinishParams {
+                system: &system,
+                orbit: &hold.guard.orbit,
+                beta,
+                tol,
+                strict: false,
+                principal_axes: false,
+                sector_options: sector_det::SectorOptions::default(),
+                symmetry: QuarterSymmetry::HalfPeriod,
+                determinant: ColdDeterminant::UniformStormer,
+                fluctuation: ColdFluctuation::Shooting,
+                curvature: ColdCurvature::Surface,
+                flow_gate: false,
+            },
+        )
+    }
+
+    fn priced_action_roundoff(solved: &PricedWidthOrbit) -> f64 {
+        let k_count = solved.orbit.point.k_count as f64;
+        let nodes = solved.orbit.local.grid.nodes() as f64;
+        let action = solved.orbit.local.eval.action;
+        let b_int = solved.orbit.local.eval.b_int;
+        k_count.sqrt()
+            * nodes
+            * f64::EPSILON
+            * (action.abs() + b_int + solved.beta * solved.e_ts.abs())
+    }
+
+    /// Phase and saddle roundoff, by the same formulas `finish` uses when the
+    /// well has no rotor and the determinant keeps the half period.
+    fn priced_phase_and_saddle(solved: &PricedWidthOrbit) -> Result<(f64, f64), SiError> {
+        let beta = solved.beta;
+        let b_int = solved.orbit.local.eval.b_int;
+        let phase = spectral::thermal_phase(b_int)?;
+        let phase_roundoff = 2.0 * f64::EPSILON * phase.abs();
+        let log_2sinh = saddle_log_2sinh(&solved.orbit.saddle.values, beta)?;
+        let mut saddle_roundoff = crate::bound::widen_bar(2.0 * f64::EPSILON * log_2sinh.abs());
+        let mut pes = DoubleWell::new(1.0);
+        let masses = solved.masses.as_slice();
+        let d = masses.len();
+        let k_count = solved.orbit.point.k_count;
+        let coeff = &solved.orbit.point.coeff;
+        let map = solved.orbit.local.grid.map;
+        let mut highest = finite_max_abs(&solved.orbit.saddle.values)
+            .ok_or_else(|| SiError::runtime("the saddle curvature spectrum was not finite"))?;
+        for &phi in &[0.0, PI] {
+            let position = cosine_series(coeff, k_count, d, map, phi, 0);
+            let turn = saddle_modes(&mut pes, &position, masses, spectral::ExternalMotion::None)?;
+            let turn_highest = finite_max_abs(&turn.values)
+                .ok_or_else(|| SiError::runtime("a turning-point curvature was not finite"))?;
+            if turn_highest > highest {
+                highest = turn_highest;
+            }
+        }
+        let saddle_round = (d as f64) * f64::EPSILON * highest;
+        for &lam in &solved.orbit.saddle.values {
+            if lam > 0.0 {
+                let w = lam.sqrt();
+                let u = 0.5 * beta * w;
+                let coth = (1.0 + (-2.0 * u).exp()) / -((-2.0 * u).exp_m1());
+                let term = (beta / (4.0 * w)) * coth * saddle_round;
+                saddle_roundoff =
+                    crate::bound::add_bar(saddle_roundoff, crate::bound::widen_bar(term));
+            }
+        }
+        Ok((phase_roundoff, saddle_roundoff))
+    }
+
+    struct PricedBarInputs {
+        action_roundoff: f64,
+        phase_roundoff: f64,
+        saddle_roundoff: f64,
+        det: f64,
+        orbit: f64,
+        symmetry: f64,
+    }
+
+    fn priced_split_total(inputs: &PricedBarInputs, width: f64) -> Result<f64, SiError> {
+        let action_piece = if inputs.action_roundoff.is_finite() && inputs.action_roundoff >= 0.0 {
+            crate::bound::charge_action(inputs.action_roundoff, width)?
+        } else {
+            inputs.action_roundoff
+        };
+        let roundoff = crate::bound::sum_bar(&[
+            action_piece,
+            inputs.phase_roundoff,
+            0.0,
+            inputs.saddle_roundoff,
+        ]);
+        Ok(
+            crate::bound::publish_cold_split(inputs.det, inputs.orbit, roundoff, inputs.symmetry)
+                .total,
+        )
+    }
+
+    fn recover_priced_det(
+        measured: &ColdRate,
+        action_roundoff: f64,
+        phase_roundoff: f64,
+        saddle_roundoff: f64,
+        tol: f64,
+    ) -> Option<f64> {
+        let heuristic =
+            crate::bound::sum_bar(&[action_roundoff, phase_roundoff, 0.0, saddle_roundoff]);
+        let mut cursor = measured.det_bar;
+        for _ in 0..256 {
+            let split =
+                crate::bound::publish_cold_split(cursor, tol, heuristic, measured.symmetry_bar);
+            if split.total.to_bits() == measured.bar.to_bits()
+                && split.det_bar.to_bits() == measured.det_bar.to_bits()
+                && split.orbit_bar.to_bits() == measured.orbit_bar.to_bits()
+                && split.roundoff_bar.to_bits() == measured.roundoff_bar.to_bits()
+                && split.symmetry_bar.to_bits() == measured.symmetry_bar.to_bits()
+            {
+                return Some(cursor);
+            }
+            let down = cursor.next_down();
+            if down.to_bits() == cursor.to_bits() {
+                break;
+            }
+            cursor = down;
+        }
+        None
+    }
+
+    fn width_for_priced_total(
+        inputs: &PricedBarInputs,
+        limit: f64,
+    ) -> Result<Option<f64>, SiError> {
+        let lo = inputs.action_roundoff.next_up();
+        if !(lo > inputs.action_roundoff && lo.is_finite()) {
+            return Ok(None);
+        }
+        let class = |width: f64| -> Result<std::cmp::Ordering, SiError> {
+            let total = priced_split_total(inputs, width)?;
+            let bar = summed_certification_bar(total, 0.0);
+            Ok(match bar {
+                Ok(bar) if bar.to_bits() == limit.to_bits() => std::cmp::Ordering::Equal,
+                Ok(bar) if bar < limit => std::cmp::Ordering::Less,
+                _ => std::cmp::Ordering::Greater,
+            })
+        };
+        if class(lo)? == std::cmp::Ordering::Greater {
+            return Ok(None);
+        }
+        let hi = 1.0_f64;
+        if class(hi)? == std::cmp::Ordering::Less {
+            return Ok(None);
+        }
+        let mut under = lo;
+        let mut over = hi;
+        for _ in 0..80 {
+            if class(under)? == std::cmp::Ordering::Equal {
+                return Ok(Some(under));
+            }
+            if class(over)? == std::cmp::Ordering::Equal {
+                return Ok(Some(over));
+            }
+            let mid_bits = under.to_bits() + (over.to_bits().saturating_sub(under.to_bits())) / 2;
+            if mid_bits == under.to_bits() || mid_bits == over.to_bits() {
+                break;
+            }
+            let mid = f64::from_bits(mid_bits);
+            match class(mid)? {
+                std::cmp::Ordering::Equal => return Ok(Some(mid)),
+                std::cmp::Ordering::Less => under = mid,
+                std::cmp::Ordering::Greater => over = mid,
+            }
+        }
+        let mut width = under;
+        for _ in 0..16 {
+            if class(width)? == std::cmp::Ordering::Equal {
+                return Ok(Some(width));
+            }
+            let next = width.next_up();
+            if next.to_bits() == width.to_bits() || next.to_bits() > over.to_bits() {
+                break;
+            }
+            width = next;
+        }
+        Ok(None)
+    }
+
+    fn assert_uncertified_rate(refused: &SiError) {
+        match refused {
+            SiError::Numeric(NumericRefusal::UncertifiedRate) => {
+                assert_eq!(refused.to_string(), "the cold rate bound is not certified");
+            }
+            other => panic!(
+                "a priced width past the bar with the heuristic inside must be NumericRefusal::UncertifiedRate, got {other:?}"
+            ),
+        }
+    }
+
+    fn assert_runtime_past_the_bar(refused: &SiError) {
+        let SiError::Runtime(message) = refused else {
+            panic!(
+                "a heuristic total past the certification bar must be SiError::Runtime, got {refused:?}"
+            );
+        };
+        let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+        let suffix = format!(" exceeds certification bar {limit:.6e}");
+        assert!(message.starts_with("cold ln kappa bar "), "{message}");
+        assert!(message.ends_with(&suffix), "{message}");
+        let total_text = &message["cold ln kappa bar ".len()..message.len() - suffix.len()];
+        let total: f64 = total_text
+            .parse()
+            .unwrap_or_else(|_| panic!("the runtime message must name the total, got {message}"));
+        assert!(total > limit, "{message}");
+        assert_eq!(
+            refused.to_string(),
+            format!("cold ln kappa bar {total_text} exceeds certification bar {limit:.6e}")
+        );
+    }
+
+    /// The heuristic total stays inside `1e-4`. The priced width is larger
+    /// than that heuristic and is what pushes the total past the bar.
+    #[test]
+    fn a_priced_width_past_the_bar_is_uncertified_rate() -> Result<(), SiError> {
+        let tol = cold_budget_half();
+        let inside = finish_priced(0.0, tol)?;
+        let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+        assert!(
+            inside.bar <= limit,
+            "the heuristic total {} must stay inside {limit}",
+            inside.bar
+        );
+        let action_roundoff = priced_action_roundoff(&lock_priced_width_orbit());
+        let width = 1.0;
+        assert!(width > action_roundoff);
+        let refused = match finish_priced(width, tol) {
+            Err(err) => err,
+            Ok(rate) => panic!(
+                "a priced width past the bar must refuse, got bar {}",
+                rate.bar
+            ),
+        };
+        assert_uncertified_rate(&refused);
+        Ok(())
+    }
+
+    /// The orbit allowance is the certification bar. Widening that piece
+    /// puts the heuristic total past the line, so the priced width, even
+    /// though it is larger than the heuristic action piece, returns
+    /// `SiError::Runtime`.
+    #[test]
+    fn a_heuristic_total_past_the_bar_is_runtime() -> Result<(), SiError> {
+        let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+        let tol = limit;
+        let action_roundoff = priced_action_roundoff(&lock_priced_width_orbit());
+        let width = 1.0;
+        assert!(
+            action_roundoff.is_finite() && width > action_roundoff,
+            "the priced width must be the larger action piece"
+        );
+        let refused = match finish_priced(width, tol) {
+            Err(err) => err,
+            Ok(rate) => panic!(
+                "a heuristic total past the bar must refuse, got bar {}",
+                rate.bar
+            ),
+        };
+        assert_runtime_past_the_bar(&refused);
+        Ok(())
+    }
+
+    /// A priced total with the bits of `1e-4` still certifies. The
+    /// comparison with the certification bar is `>`.
+    #[test]
+    fn a_priced_total_on_the_certification_bar_certifies() -> Result<(), SiError> {
+        let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+        let solved = lock_priced_width_orbit();
+        assert!(
+            solved.orbit.rotor.is_none(),
+            "the one dimensional quartic has no rotor"
+        );
+        let action_roundoff = priced_action_roundoff(&solved);
+        let (phase_roundoff, saddle_roundoff) = priced_phase_and_saddle(&solved)?;
+        drop(solved);
+        let tols = [cold_budget_half(), 4.0e-5, 2.0e-5, 1.0e-5, 1.0e-6];
+        let mut notes = Vec::new();
+        for tol in tols {
+            let measured = finish_priced(0.0, tol)?;
+            if measured.bar.partial_cmp(&limit) != Some(std::cmp::Ordering::Less) {
+                notes.push(format!("tol {tol:.6e} heuristic bar {}", measured.bar));
+                continue;
+            }
+            let Some(det) = recover_priced_det(
+                &measured,
+                action_roundoff,
+                phase_roundoff,
+                saddle_roundoff,
+                tol,
+            ) else {
+                let heuristic =
+                    crate::bound::sum_bar(&[action_roundoff, phase_roundoff, 0.0, saddle_roundoff]);
+                notes.push(format!(
+                    "tol {tol:.6e} det recovery missed bar {} det {} orbit {} roundoff {} symmetry {} heuristic {heuristic}",
+                    measured.bar,
+                    measured.det_bar,
+                    measured.orbit_bar,
+                    measured.roundoff_bar,
+                    measured.symmetry_bar
+                ));
+                continue;
+            };
+            let inputs = PricedBarInputs {
+                action_roundoff,
+                phase_roundoff,
+                saddle_roundoff,
+                det,
+                orbit: tol,
+                symmetry: measured.symmetry_bar,
+            };
+            let Some(width) = width_for_priced_total(&inputs, limit)? else {
+                notes.push(format!("tol {tol:.6e} has no priced total on {limit}"));
+                continue;
+            };
+            assert!(width > action_roundoff);
+            match finish_priced(width, tol) {
+                Ok(rate) if rate.bar.to_bits() == limit.to_bits() => {
+                    assert!(rate.bar <= limit);
+                    return Ok(());
+                }
+                Ok(rate) => notes.push(format!(
+                    "tol {tol:.6e} width {width:.16e} certified {}",
+                    rate.bar
+                )),
+                Err(err) => notes.push(format!("tol {tol:.6e} width {width:.16e} refused {err}")),
+            }
+        }
+        panic!(
+            "a priced total equal to the certification bar must certify, search notes: {}",
+            notes.join("; ")
+        );
+    }
 }
