@@ -166,7 +166,7 @@ pub enum GaussJacobiMeshKind {
     /// at both turning points (`0`, `beta/2`) and the kink centre (`tau*`) via
     /// canonical `gauss_jacobi_quad::half_period_grid`.
     TurningPointJacobi,
-    /// Smooth chirp-mapped panels via canonical `gauss_jacobi_quad::ChirpGrid`.
+    /// Smooth chirp-mapped panels on the chirp grid of the given [`ChirpMap`].
     ChirpClustered(ChirpMap),
 }
 
