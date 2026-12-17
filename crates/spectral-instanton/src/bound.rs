@@ -1277,4 +1277,32 @@ mod tests {
             ((split.det_bar + split.orbit_bar) + split.roundoff_bar).to_bits()
         );
     }
+
+    #[test]
+    fn a_priced_action_width_replaces_only_a_smaller_heuristic() {
+        let heuristic = 3.0e-9;
+        let priced = 1.0e-12;
+        assert!(matches!(
+            charge_action(heuristic, priced),
+            Ok(piece) if piece.to_bits() == heuristic.to_bits()
+        ));
+        assert!(matches!(
+            charge_action(priced, heuristic),
+            Ok(piece) if piece.to_bits() == heuristic.to_bits()
+        ));
+        assert!(matches!(
+            charge_action(heuristic, heuristic),
+            Ok(piece) if piece.to_bits() == heuristic.to_bits()
+        ));
+        for (roundoff, width) in [
+            (f64::NAN, priced),
+            (heuristic, f64::INFINITY),
+            (-1.0, priced),
+        ] {
+            assert!(matches!(
+                charge_action(roundoff, width),
+                Err(SiError::Numeric(NumericRefusal::UncertifiedRate))
+            ));
+        }
+    }
 }
