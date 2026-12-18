@@ -230,6 +230,8 @@ mod uniform_crossover;
 pub use fdjet::{FdJetPes, HessianStepPair};
 pub mod units;
 pub mod workflow;
+#[cfg(feature = "conf")]
+pub mod conf;
 
 #[doc(hidden)]
 pub use linalg::{eigh, eigvalsh_values, ldl_logabs_inertia, lu_logabs};
