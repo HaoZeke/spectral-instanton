@@ -692,25 +692,44 @@ mod tests {
 
     #[test]
     fn enclosed_refuses_a_directional_product_of_the_wrong_length() {
-        let refused = enclose_one(Vec::new());
-        match &refused {
-            Err(SiError::Value(message)) => assert_eq!(message, "directional product length"),
-            _ => panic!(
-                "a directional product of the wrong length must be SiError::Value, got {}",
-                shown(refused)
-            ),
+        for value in [Vec::new(), vec![2.0, 2.0]] {
+            let refused = enclose_one(value);
+            match &refused {
+                Err(SiError::Value(message)) => assert_eq!(message, "directional product length"),
+                _ => panic!(
+                    "a directional product of the wrong length must be SiError::Value, got {}",
+                    shown(refused)
+                ),
+            }
         }
     }
 
     #[test]
     fn enclosed_refuses_a_hessian_that_is_not_finite() {
-        let refused = enclose_one(vec![f64::INFINITY]);
+        for value in [f64::INFINITY, f64::NAN] {
+            let refused = enclose_one(vec![value]);
+            match &refused {
+                Err(SiError::Runtime(message)) => {
+                    assert_eq!(message, "a nodal Hessian or its error bound is not finite")
+                }
+                _ => panic!(
+                    "a nodal Hessian that is not finite must be SiError::Runtime, got {}",
+                    shown(refused)
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn enclosed_refuses_an_error_bound_that_is_not_finite() {
+        // The entry is finite, but its square overflows the Frobenius norm.
+        let refused = enclose_one(vec![f64::MAX]);
         match &refused {
             Err(SiError::Runtime(message)) => {
                 assert_eq!(message, "a nodal Hessian or its error bound is not finite")
             }
             _ => panic!(
-                "a nodal Hessian that is not finite must be SiError::Runtime, got {}",
+                "an error bound that is not finite must be SiError::Runtime, got {}",
                 shown(refused)
             ),
         }
