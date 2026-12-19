@@ -1677,12 +1677,19 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
         let j_cut = matsubara_j_cut(beta, power_sum, eta);
         coupling = coupling_logdet_tail(&hat, nq, &omega, &rot, beta, modes, None, Some(j_cut))?;
         if let Some(sel) = &selection {
-            third = sel.third_order;
+            // `select_modes` has already accepted the power tail and the two
+            // diagram remainders. Callers charge `|third_order|`, so that
+            // magnitude is the whole budget. The log determinant keeps the diagram.
+            let diagram = sel.third_order;
+            let magnitude =
+                sel.bound + diagram.abs() + sel.vertex_remainder + sel.matsubara_remainder;
+            coupling += diagram;
+            third = magnitude.copysign(diagram);
         } else {
             let (_, v_nmax, _) = vertex_shell(&hat, nq, d);
             third = third_order(&hat, nq, &omega, &rot, beta, modes, v_nmax);
+            coupling += third;
         }
-        coupling += third;
     }
     logdet_inst += coupling;
     let log_ratio = logdet_inst - free + tail;
@@ -3154,5 +3161,72 @@ mod index_gate_tests {
                 "diagram_matsubara_bound mismatch (d={d}, asym={asymmetric}): got={got_bound:.16e}, ref={naive_bound:.16e}, rel={rel_bound:.3e}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod accepted_tail_charge {
+    use super::*;
+
+    /// One cosine at harmonic 12 on a positive curvature. `select_modes`
+    /// accepts it: the power tail sits under `1e-7` and the diagram is zero.
+    /// The published ratio has to charge that tail.
+    #[test]
+    fn an_accepted_power_tail_is_charged_on_the_hill_ratio() {
+        let nq = 128usize;
+        let beta = 80.0;
+        let mean = 4.0;
+        let amp = 1.0e-4;
+        let harmonic = 12usize;
+        let mut samples = vec![mean; nq];
+        for (t, sample) in samples.iter_mut().enumerate() {
+            let angle = 2.0 * PI * (t as f64) / (nq as f64);
+            *sample += amp * (harmonic as f64 * angle).cos();
+        }
+        let hat = fft_axis0(&samples, nq, 1).expect("fft");
+        let omega = [hat[0].re];
+        let rot = [1.0];
+        let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance()).expect("cutoff");
+        let diagram = sel.third_order.abs();
+        let tails = sel.bound + sel.vertex_remainder + sel.matsubara_remainder;
+        let budget = diagram + tails;
+        assert!(
+            sel.bound > 1.0e-8 && sel.bound < logdet_tolerance(),
+            "power tail {} must sit under the cutoff tolerance",
+            sel.bound
+        );
+        assert!(
+            diagram + sel.vertex_remainder + sel.matsubara_remainder < 1.0e-12,
+            "diagram {} vertex {} matsubara {}",
+            sel.third_order,
+            sel.vertex_remainder,
+            sel.matsubara_remainder
+        );
+        let limit = LN_KAPPA_CERTIFICATION_BAR;
+        let published = (limit - diagram) + diagram;
+        let with_tail = (limit - diagram) + budget;
+        assert!(
+            published <= limit && with_tail > limit,
+            "published {published} tail {with_tail} limit {limit}"
+        );
+        let ratio = hill_log_ratio_with_index::<0>(&samples, nq, 1, beta, 0, None, true)
+            .expect("hill ratio");
+        assert_eq!(ratio.modes, sel.modes);
+        let explicit =
+            hill_log_ratio_with_index::<0>(&samples, nq, 1, beta, 0, Some(sel.modes), true)
+                .expect("explicit modes");
+        let expected_gap = -0.5 * (sel.third_order - explicit.third_order);
+        let raw_gap = ratio.raw - explicit.raw;
+        let scale = 1.0 + ratio.raw.abs() + explicit.raw.abs();
+        assert!(
+            (raw_gap - expected_gap).abs() <= 4.0 * f64::EPSILON * scale,
+            "the log determinant must keep the diagram, raw gap {raw_gap} expected {expected_gap}"
+        );
+        let charged = budget.copysign(sel.third_order);
+        assert!(
+            ratio.third_order.to_bits() == charged.to_bits(),
+            "an accepted power tail must be charged, got Ok({})",
+            ratio.third_order
+        );
     }
 }
