@@ -3979,6 +3979,29 @@ mod fourier_tail_public {
             "modes 2 and modes 31 raw differ by {gap:.16e}"
         );
     }
+
+    /// Harmonic 17 on curvature `-1e-4`, with the cutoff passed in.
+    /// The absolute pair charge keeps the Fourier tail past that harmonic.
+    /// `modes = 2` and `modes = 31` keep one raw move.
+    #[test]
+    fn the_public_ratio_keeps_a_negative_harmonic_in_raw() {
+        let nq = 128usize;
+        let beta = 1.0;
+        let amp = 3.0211478628385816e-2;
+        for (d, diag, axis) in [
+            (1usize, &[-1.0e-4][..], 0usize),
+            (2, &[4.0, -1.0e-4][..], 1),
+        ] {
+            let samples = super::axis_cosine(nq, d, diag, 17, axis, amp);
+            let low = hill_log_ratio(&samples, nq, d, beta, 0, Some(2), true).expect("modes 2");
+            let high = hill_log_ratio(&samples, nq, d, beta, 0, Some(31), true).expect("modes 31");
+            let gap = (low.raw - high.raw).abs();
+            assert!(
+                gap < 1.0e-5,
+                "d {d}: modes 2 and modes 31 raw differ by {gap:.16e}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
