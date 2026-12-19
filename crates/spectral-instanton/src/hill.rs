@@ -565,16 +565,22 @@ fn exterior_matrix_integral(
     ext
 }
 
-/// Majorant of the omitted Fourier power's second order move in `raw`.
+/// Second order bubble of positive omitted power at one lag.
 ///
-/// `g(j) = 1/((2 π j / β)^2 + w)` and `w` is the softest positive mean curvature.
-/// One positive bin of power `P` moves `raw` by `P/2` times the sum of `g(j) g(j-n)`.
-/// That pair sum is even in the lag, so both frequency signs are included.
-/// The sum falls as the lag grows, and the first omitted lag covers every higher harmonic.
-/// A stiffer curvature makes `g` smaller, so this `w` covers every direction.
-/// The value is the closed cotangent sum, and it keeps the `j = 0` leg `g(0) = 1/w`.
-/// The massless integral of the omitted power is used when that integral is larger.
-/// A nonpositive or nonfinite mean curvature leaves positive omitted power unbounded.
+/// `g(j) = 1/((2 π j / β)^2 + w)` with `w` finite and positive.
+/// One positive bin of power `P` moves `raw` by `P/2` times the pair sum.
+/// The summand is `g(j) g(j-n)`.
+/// The pair sum is even in the lag, so both frequency signs are included.
+/// The sum falls as the lag grows.
+/// Callers pass the first omitted lag.
+/// That lag covers every higher harmonic.
+/// A stiffer curvature makes `g` smaller.
+/// This `w` covers every positive direction.
+/// The value is the closed cotangent sum.
+/// It keeps the `j = 0` leg `g(0) = 1/w`.
+/// `select_modes` keeps the max with the massless integral.
+/// `fourier_vertex_nmax` stops on that same pair.
+/// [`nonpositive_harmonic_charge`] prices a nonpositive eigenvalue.
 fn omitted_bubble_bound(power: f64, lag: usize, beta: f64, w_min: f64) -> f64 {
     if power == 0.0 {
         return 0.0;
@@ -586,6 +592,284 @@ fn omitted_bubble_bound(power: f64, lag: usize, beta: f64, w_min: f64) -> f64 {
     match matsubara_pair_sum(lag as i32, w_min, w_min, nu) {
         Some(sum) if sum.is_finite() && sum >= 0.0 => 0.5 * power * sum,
         _ => f64::INFINITY,
+    }
+}
+
+/// `true` when `ν j² + w` vanishes at an integer Matsubara index.
+fn curvature_is_pole(w: f64, nu: f64) -> bool {
+    if !(w.is_finite() && nu.is_finite() && nu > 0.0) {
+        return true;
+    }
+    if w == 0.0 {
+        return true;
+    }
+    w < 0.0 && curvature_weight(w / nu).is_none()
+}
+
+fn g_or_pole(j: i64, omega: f64, nu: f64) -> Option<f64> {
+    if !omega.is_finite() || !nu.is_finite() || nu <= 0.0 {
+        return None;
+    }
+    if omega == 0.0 && j == 0 {
+        return None;
+    }
+    let jf = j as f64;
+    let j2 = jf * jf;
+    let den = nu * j2 + omega;
+    if den.abs() > EPS * (nu * j2 + omega.abs()) {
+        Some(1.0 / den)
+    } else {
+        None
+    }
+}
+
+/// Largest integer whose denominator `ν j² + w` is negative.
+///
+/// A positive curvature has no such index.
+fn negative_radius(w: f64, nu: f64) -> Option<i64> {
+    if w > 0.0 {
+        return Some(-1);
+    }
+    if !(w.is_finite() && w < 0.0 && nu.is_finite() && nu > 0.0) {
+        return None;
+    }
+    let alpha = (-w / nu).sqrt();
+    if !(alpha.is_finite() && alpha < 1.0e6) {
+        return None;
+    }
+    Some(alpha.floor() as i64)
+}
+
+/// Sum of `|g(j) g(j-n)|` on the indices where the product is negative.
+fn negative_product_sum(n: i64, w_a: f64, w_b: f64, nu: f64) -> Option<(f64, f64)> {
+    let ra = negative_radius(w_a, nu)?;
+    let rb = negative_radius(w_b, nu)?;
+    let mut acc = 0.0;
+    let mut count = 0.0;
+    if ra >= 0 {
+        for j in -ra..=ra {
+            let shift = j - n;
+            if rb >= 0 && shift.abs() <= rb {
+                continue;
+            }
+            let prod = g_or_pole(j, w_a, nu)? * g_or_pole(shift, w_b, nu)?;
+            if prod < 0.0 {
+                acc += -prod;
+                count += 1.0;
+            }
+        }
+    }
+    if rb >= 0 {
+        for shift in -rb..=rb {
+            let j = shift + n;
+            if ra >= 0 && j.abs() <= ra {
+                continue;
+            }
+            let prod = g_or_pole(j, w_a, nu)? * g_or_pole(shift, w_b, nu)?;
+            if prod < 0.0 {
+                acc += -prod;
+                count += 1.0;
+            }
+        }
+    }
+    if acc.is_finite() {
+        Some((acc, count))
+    } else {
+        None
+    }
+}
+
+fn uv_factor(gap: f64, w: f64, nu: f64) -> Option<f64> {
+    if w >= 0.0 {
+        return Some(1.0);
+    }
+    let alpha2 = -w / nu;
+    let gap2 = gap * gap;
+    if !(gap2.is_finite() && gap2 > alpha2) {
+        return None;
+    }
+    let factor = gap2 / (gap2 - alpha2);
+    if factor.is_finite() && factor >= 1.0 {
+        Some(factor * (1.0 + 8.0 * f64::EPSILON))
+    } else {
+        None
+    }
+}
+
+/// Upper bound on `Σ_{|j| > J} |g(j) g(j-n)|` with `gap = J - |n|`.
+fn absolute_pair_tail(gap: f64, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
+    if !(gap >= 1.0 && nu.is_finite() && nu > 0.0) {
+        return None;
+    }
+    let factor_a = uv_factor(gap, w_a, nu)?;
+    let factor_b = uv_factor(gap, w_b, nu)?;
+    let tail = 2.0 * factor_a * factor_b / (nu * nu) / (3.0 * gap.powi(3));
+    if tail.is_finite() && tail >= 0.0 {
+        Some(tail * (1.0 + 8.0 * f64::EPSILON))
+    } else {
+        None
+    }
+}
+
+/// Explicit absolute pair sum plus a rigorous ultraviolet tail.
+///
+/// The closed cotangent sum is singular at a removable lag.
+/// This sum is the bound on that lag.
+fn absolute_pair_direct(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
+    let n_abs = i64::from(n.unsigned_abs());
+    let reach = |w: f64| -> Option<i64> {
+        if w >= 0.0 {
+            return Some(0);
+        }
+        let alpha = (-w / nu).sqrt();
+        if !(alpha.is_finite() && alpha < 1.0e6) {
+            return None;
+        }
+        Some(alpha.ceil() as i64)
+    };
+    let mut j_cap = n_abs
+        .saturating_add(reach(w_a)?.max(reach(w_b)?))
+        .saturating_add(8)
+        .clamp(8, 200_000);
+    loop {
+        let mut window = 0.0;
+        let mut terms = 0.0;
+        for j in -j_cap..=j_cap {
+            let ga = g_or_pole(j, w_a, nu)?;
+            let gb = g_or_pole(j - i64::from(n), w_b, nu)?;
+            window += ga.abs() * gb.abs();
+            terms += 1.0;
+        }
+        if !window.is_finite() {
+            return None;
+        }
+        let window = window * (1.0 + 8.0 * terms * f64::EPSILON);
+        let gap = (j_cap - n_abs) as f64;
+        let tail = absolute_pair_tail(gap, w_a, w_b, nu)?;
+        if tail <= window * 1.0e-9 + 1.0e-18 || j_cap >= 200_000 {
+            let sum = window + tail;
+            if sum.is_finite() && sum >= 0.0 {
+                return Some(sum);
+            }
+            return None;
+        }
+        j_cap = (j_cap.saturating_mul(2)).min(200_000);
+    }
+}
+
+/// Upper bound on `Σ_j |g(j)| |g(j-n)|`.
+///
+/// `g(j) = 1/(ν j² + w)`.
+/// The closed sum supplies the signed total.
+/// A negative product is restored by twice its absolute value.
+/// A Matsubara pole returns `None`.
+/// The cushion covers the rounding of that restoration.
+fn absolute_pair_sum(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
+    if n == 0 || !(nu.is_finite() && nu > 0.0 && w_a.is_finite() && w_b.is_finite()) {
+        return None;
+    }
+    if curvature_is_pole(w_a, nu) || curvature_is_pole(w_b, nu) {
+        return None;
+    }
+    let Some(signed) = matsubara_pair_sum(n, w_a, w_b, nu) else {
+        return absolute_pair_direct(n, w_a, w_b, nu);
+    };
+    let (neg, count) = negative_product_sum(i64::from(n), w_a, w_b, nu)?;
+    let raw = signed + 2.0 * neg;
+    if !raw.is_finite() {
+        return None;
+    }
+    let scale = signed.abs() + 2.0 * neg;
+    let magnitude = raw.max(signed.abs());
+    let cushion = scale * (1.0e-9 + count * f64::EPSILON);
+    let sum = magnitude + cushion;
+    if sum.is_finite() && sum >= 0.0 {
+        Some(sum)
+    } else {
+        None
+    }
+}
+
+/// Absolute second order charge of one rotated Fourier bin.
+fn harmonic_abs_charge(
+    rotated: &[Complex<f64>],
+    d: usize,
+    omega: &[f64],
+    bad: &[bool],
+    lag: i32,
+    nu: f64,
+) -> f64 {
+    let mut acc = 0.0;
+    for a in 0..d {
+        for b in 0..d {
+            if !bad[a] && !bad[b] {
+                continue;
+            }
+            let power = rotated[a * d + b].norm_sqr();
+            if power == 0.0 {
+                continue;
+            }
+            let Some(forward) = absolute_pair_sum(lag, omega[a], omega[b], nu) else {
+                return f64::INFINITY;
+            };
+            let Some(backward) = absolute_pair_sum(-lag, omega[a], omega[b], nu) else {
+                return f64::INFINITY;
+            };
+            acc += 0.25 * power * (forward + backward);
+            if !acc.is_finite() {
+                return f64::INFINITY;
+            }
+        }
+    }
+    acc
+}
+
+/// Absolute pair charge of each harmonic on a nonpositive eigenvalue.
+///
+/// One entry is the move in `raw` from that harmonic.
+/// The charge uses the lag of that harmonic.
+/// A later lag keeps its own absolute sum.
+/// The absolute sum can rise as the lag grows.
+/// A zero bin leaves a zero eigenvalue accepted.
+/// A Matsubara pole on a bin with positive power is infinite.
+fn nonpositive_harmonic_charge(
+    hat: &[Complex<f64>],
+    nq: usize,
+    d: usize,
+    rot: &[f64],
+    omega: &[f64],
+    bad: &[bool],
+    beta: f64,
+) -> Vec<f64> {
+    let n_avail = nq / 2 - 1;
+    let mut charge = vec![0.0; n_avail];
+    if n_avail < 1 || d == 0 || omega.len() != d || bad.len() != d || !bad.iter().any(|flag| *flag)
+    {
+        return charge;
+    }
+    let nu = (2.0 * PI / beta).powi(2);
+    for n in 1..=n_avail {
+        let rotated = rotate(blk_c(hat, mod_index(n as i32, nq), d), rot, d);
+        charge[n - 1] = harmonic_abs_charge(&rotated, d, omega, bad, n as i32, nu);
+    }
+    charge
+}
+
+fn charge_suffix(charge: &[f64], start: usize) -> f64 {
+    if start >= charge.len() {
+        return 0.0;
+    }
+    let mut acc = 0.0;
+    for value in &charge[start..] {
+        if !value.is_finite() {
+            return f64::INFINITY;
+        }
+        acc += *value;
+    }
+    if acc.is_finite() {
+        acc
+    } else {
+        f64::INFINITY
     }
 }
 
@@ -603,10 +887,12 @@ fn soft_curvature(omega: &[f64]) -> (f64, Vec<bool>) {
     (w_pos, bad)
 }
 
-/// Fourier power that touches a nonpositive eigenvalue, one bin per harmonic.
+/// Fourier power that touches a nonpositive eigenvalue, one bin per
+/// harmonic.
 ///
 /// The rotation is the eigenbasis of the mean curvature.
-/// An empty flag list means every direction is positive, so every bin is zero.
+/// An empty flag list means every direction is positive, so every bin is
+/// zero.
 fn nonpositive_power(
     hat: &[Complex<f64>],
     nq: usize,
@@ -653,6 +939,7 @@ fn fourier_vertex_nmax(
     let massless_coeff = (beta / (2.0 * PI)).powi(4) / 3.0;
     let (w_pos, bad) = soft_curvature(omega);
     let bad_power = nonpositive_power(hat, nq, d, rot, &bad);
+    let bad_charge = nonpositive_harmonic_charge(hat, nq, d, rot, omega, &bad, beta);
     let mut power = vec![0.0; n_avail];
     for n in 1..=n_avail {
         power[n - 1] = frobenius_sq_c(blk_c(hat, mod_index(n as i32, nq), d));
@@ -667,7 +954,14 @@ fn fourier_vertex_nmax(
         let massless = tail * massless_coeff;
         let good = (tail - tail_bad).max(0.0);
         let massive = omitted_bubble_bound(good, n + 1, beta, w_pos);
-        if massless.max(massive) <= eta {
+        let omitted_bad_charge = charge_suffix(&bad_charge, n);
+        let covered = massless.max(massive);
+        let covered = if omitted_bad_charge == 0.0 {
+            covered
+        } else {
+            covered.max(massive + omitted_bad_charge)
+        };
+        if covered <= eta {
             break;
         }
     }
@@ -1461,6 +1755,7 @@ fn select_modes(
     let scale = (beta / (2.0 * PI)).powi(4);
     let (w_pos, bad) = soft_curvature(omega);
     let bad_power = nonpositive_power(hat, nq, d, rot, &bad);
+    let bad_charge = nonpositive_harmonic_charge(hat, nq, d, rot, omega, &bad, beta);
     let (norms, v_nmax, relative) = vertex_shell(hat, nq, d);
     let mut cache = RotatedHarmonics::new(d);
     cache.ensure(hat, nq, rot, 2 * v_nmax);
@@ -1481,10 +1776,18 @@ fn select_modes(
         };
         let massless = 0.5 * omitted * scale * (2.0 / (3.0 * (m as f64).powi(3)));
         // The massless integral prices the whole omitted tail.
-        // The softest positive eigenvalue prices power on positive eigenvalues.
+        // The softest positive eigenvalue prices positive power.
+        // The lag is the first omitted harmonic.
+        // Each nonpositive bin adds the absolute pair sum at its own lag.
         let omitted_good = (omitted - omitted_bad).max(0.0);
         let massive = omitted_bubble_bound(omitted_good, m + 1, beta, w_pos);
+        let omitted_bad_charge = charge_suffix(&bad_charge, m);
         let bound = massless.max(massive);
+        let bound = if omitted_bad_charge == 0.0 {
+            bound
+        } else {
+            bound.max(massive + omitted_bad_charge)
+        };
         let third = third_order_cached(cache, omega, beta, m, v_nmax);
         let third_band = third.abs() * (1.0 + relative);
         Cutoff {
@@ -1768,8 +2071,10 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
         let j_cut = matsubara_j_cut(beta, power_sum, eta);
         coupling = coupling_logdet_tail(&hat, nq, &omega, &rot, beta, modes, None, Some(j_cut))?;
         if let Some(sel) = &selection {
-            // This cutoff is accepted with the power tail and both remainders under tolerance.
-            // Callers charge `|third_order|`, so the stored magnitude is that whole budget.
+            // This cutoff is accepted with the power tail and both remainders under
+            // tolerance.
+            // Callers charge `|third_order|`, so the stored magnitude is that whole
+            // budget.
             // The log determinant adds the diagram.
             // The stored sign follows the diagram.
             let diagram = sel.third_order;
@@ -3348,7 +3653,7 @@ mod soft_omitted_harmonic {
                 let bar = ratio.third_order.abs();
                 assert!(
                     bar >= 2.0004e-4,
-                    "accepted m={} certified bar {} is under 1e-4",
+                    "accepted m={} certified bar {} is under 2.0004e-4",
                     ratio.modes,
                     bar
                 );
@@ -3449,6 +3754,168 @@ mod accepted_diagram_charge {
         assert!(
             bar.to_bits() == abs_sum.to_bits(),
             "stored |third_order| {bar:.16e} must equal absolute sum {abs_sum:.16e} with diagram {diagram:.16e} vertex {vertex:.16e} matsubara {matsubara:.16e}"
+        );
+    }
+}
+
+#[cfg(test)]
+fn axis_cosine(
+    nq: usize,
+    d: usize,
+    diag: &[f64],
+    harmonic: usize,
+    axis: usize,
+    amp: f64,
+) -> Vec<f64> {
+    let mut samples = vec![0.0; nq * d * d];
+    for t in 0..nq {
+        let block = t * d * d;
+        for a in 0..d {
+            samples[block + a * d + a] = diag[a];
+        }
+        let angle = 2.0 * PI * (t as f64) / (nq as f64);
+        samples[block + axis * d + axis] += amp * (harmonic as f64 * angle).cos();
+    }
+    samples
+}
+
+#[cfg(test)]
+mod negative_omitted_harmonic {
+    use super::*;
+
+    fn covers_or_refuses(samples: &[f64], nq: usize, d: usize, beta: f64, move_floor: f64) {
+        match hill_log_ratio(samples, nq, d, beta, 0, None, true) {
+            Ok(ratio) => {
+                let bar = ratio.third_order.abs();
+                assert!(
+                    bar >= move_floor,
+                    "accepted m={} certified bar {:.16e} is under the raw move {:.16e}",
+                    ratio.modes,
+                    bar,
+                    move_floor
+                );
+            }
+            Err(err) => {
+                let text = err.to_string();
+                assert!(
+                    text.contains("no Hill cutoff"),
+                    "a negative omitted harmonic must refuse or charge the move, got {text}"
+                );
+            }
+        }
+    }
+
+    /// Harmonic 17 on curvature `-1e-4`.
+    /// The massless tail sits under the cutoff tolerance.
+    /// The absolute pair sum moves `raw` by more than `1.999566876209613e-4`.
+    #[test]
+    fn a_negative_omitted_harmonic_is_not_a_certificate_under_the_bar() {
+        let nq = 64usize;
+        let beta = 1.0;
+        let amp = 3.0211478628385816e-2;
+        let samples = super::axis_cosine(nq, 1, &[-1.0e-4], 17, 0, amp);
+        covers_or_refuses(&samples, nq, 1, beta, 1.999566876209613e-4);
+    }
+
+    /// The same cosine on the negative axis beside eigenvalue `4`.
+    /// The absolute pair sum prices that axis.
+    /// The converged move stays above `1.9995669117633952e-4`.
+    #[test]
+    fn a_negative_axis_beside_a_positive_eigenvalue_is_not_a_certificate() {
+        let nq = 64usize;
+        let beta = 1.0;
+        let amp = 3.0211478628385816e-2;
+        let samples = super::axis_cosine(nq, 2, &[4.0, -1.0e-4], 17, 1, amp);
+        covers_or_refuses(&samples, nq, 2, beta, 1.9995669117633952e-4);
+    }
+}
+
+#[cfg(test)]
+mod omitted_lag_and_soft_curvature {
+    use super::*;
+
+    fn certified_move_is_covered(
+        samples: &[f64],
+        nq: usize,
+        d: usize,
+        beta: f64,
+        converged_modes: usize,
+    ) {
+        let limit = LN_KAPPA_CERTIFICATION_BAR;
+        let converged = hill_log_ratio(samples, nq, d, beta, 0, Some(converged_modes), true)
+            .expect("converged hill ratio");
+        match hill_log_ratio(samples, nq, d, beta, 0, None, true) {
+            Ok(ratio) => {
+                let bar = ratio.third_order.abs();
+                let raw_move = (ratio.raw - converged.raw).abs();
+                assert!(
+                    bar > limit || raw_move <= limit,
+                    "accepted m={} bar {:.16e} certifies raw move {:.16e}",
+                    ratio.modes,
+                    bar,
+                    raw_move
+                );
+            }
+            Err(err) => {
+                let text = err.to_string();
+                assert!(
+                    text.contains("no Hill cutoff"),
+                    "a soft omitted harmonic must refuse or cover the raw move, got {text}"
+                );
+            }
+        }
+    }
+
+    /// Harmonic 3 on the soft positive entry, beside a negative eigenvalue.
+    /// The first omitted lag keeps the certified move under `1e-4`.
+    #[test]
+    fn the_first_omitted_lag_covers_the_certified_move() {
+        let nq = 256usize;
+        let beta = 1.0;
+        let amp = 0.004918963253276957;
+        let samples = super::axis_cosine(nq, 2, &[-0.5, 1.0e-4], 3, 1, amp);
+        certified_move_is_covered(&samples, nq, 2, beta, 63);
+    }
+
+    /// Eigenvalues `-0.5`, `1e-4`, and `100`, cosine on the soft entry.
+    /// The softest positive curvature keeps the certified move under `1e-4`.
+    #[test]
+    fn the_softest_positive_curvature_covers_the_certified_move() {
+        let nq = 64usize;
+        let beta = 1.0;
+        let amp = 0.05496315783870798;
+        let samples = super::axis_cosine(nq, 3, &[-0.5, 1.0e-4, 100.0], 3, 1, amp);
+        certified_move_is_covered(&samples, nq, 3, beta, 15);
+    }
+}
+
+#[cfg(test)]
+mod fourier_tail_public {
+    use super::*;
+
+    /// Harmonic 17 on a soft positive curvature, with the cutoff passed in.
+    /// `modes = 2` and `modes = 31` keep one raw move.
+    /// The Fourier tail carries the harmonic at `modes = 2`.
+    #[test]
+    fn the_public_ratio_keeps_a_soft_harmonic_in_raw() {
+        let nq = 128usize;
+        let beta = 1.0;
+        let mean = 1.0e-4;
+        let amp = 3.0211478628385816e-2;
+        let harmonic = 17usize;
+        let mut samples = vec![mean; nq];
+        for (t, sample) in samples.iter_mut().enumerate() {
+            let angle = 2.0 * PI * (t as f64) / (nq as f64);
+            *sample += amp * (harmonic as f64 * angle).cos();
+        }
+        let low = hill_log_ratio_with_index::<0>(&samples, nq, 1, beta, 0, Some(2), true)
+            .expect("modes 2");
+        let high = hill_log_ratio_with_index::<0>(&samples, nq, 1, beta, 0, Some(31), true)
+            .expect("modes 31");
+        let gap = (low.raw - high.raw).abs();
+        assert!(
+            gap < 1.0e-5,
+            "modes 2 and modes 31 raw differ by {gap:.16e}"
         );
     }
 }
