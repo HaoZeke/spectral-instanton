@@ -565,12 +565,84 @@ fn exterior_matrix_integral(
     ext
 }
 
+/// Majorant of the omitted Fourier power's second order move in `raw`.
+///
+/// `g(j) = 1/((2 π j / β)^2 + w)` and `w` is the softest positive mean curvature.
+/// One positive bin of power `P` moves `raw` by `P/2` times the sum of `g(j) g(j-n)`.
+/// That pair sum is even in the lag, so both frequency signs are included.
+/// The sum falls as the lag grows, and the first omitted lag covers every higher harmonic.
+/// A stiffer curvature makes `g` smaller, so this `w` covers every direction.
+/// The value is the closed cotangent sum, and it keeps the `j = 0` leg `g(0) = 1/w`.
+/// The massless integral of the omitted power is used when that integral is larger.
+/// A nonpositive or nonfinite mean curvature leaves positive omitted power unbounded.
+fn omitted_bubble_bound(power: f64, lag: usize, beta: f64, w_min: f64) -> f64 {
+    if power == 0.0 {
+        return 0.0;
+    }
+    if !(power.is_finite() && power > 0.0 && w_min.is_finite() && w_min > 0.0 && lag >= 1) {
+        return f64::INFINITY;
+    }
+    let nu = (2.0 * PI / beta).powi(2);
+    match matsubara_pair_sum(lag as i32, w_min, w_min, nu) {
+        Some(sum) if sum.is_finite() && sum >= 0.0 => 0.5 * power * sum,
+        _ => f64::INFINITY,
+    }
+}
+
+/// Softest positive eigenvalue, and a flag for every other eigenvalue.
+fn soft_curvature(omega: &[f64]) -> (f64, Vec<bool>) {
+    let mut w_pos = f64::INFINITY;
+    let mut bad = vec![false; omega.len()];
+    for (i, &w) in omega.iter().enumerate() {
+        if w.is_finite() && w > 0.0 {
+            w_pos = w_pos.min(w);
+        } else {
+            bad[i] = true;
+        }
+    }
+    (w_pos, bad)
+}
+
+/// Fourier power that touches a nonpositive eigenvalue, one bin per harmonic.
+///
+/// The rotation is the eigenbasis of the mean curvature.
+/// An empty flag list means every direction is positive, so every bin is zero.
+fn nonpositive_power(
+    hat: &[Complex<f64>],
+    nq: usize,
+    d: usize,
+    rot: &[f64],
+    bad: &[bool],
+) -> Vec<f64> {
+    let n_avail = nq / 2 - 1;
+    let mut power = vec![0.0; n_avail];
+    if n_avail < 1 || !bad.iter().any(|flag| *flag) {
+        return power;
+    }
+    for n in 1..=n_avail {
+        let rotated = rotate(blk_c(hat, mod_index(n as i32, nq), d), rot, d);
+        let mut acc = 0.0;
+        for a in 0..d {
+            let row = a * d;
+            for b in 0..d {
+                if bad[a] || bad[b] {
+                    acc += rotated[row + b].norm_sqr();
+                }
+            }
+        }
+        power[n - 1] = acc;
+    }
+    power
+}
+
 fn fourier_vertex_nmax(
     hat: &[Complex<f64>],
     nq: usize,
     d: usize,
     beta: f64,
     eta: f64,
+    omega: &[f64],
+    rot: &[f64],
 ) -> Result<usize, SiError> {
     let n_avail = nq / 2 - 1;
     if n_avail < 1 {
@@ -578,17 +650,24 @@ fn fourier_vertex_nmax(
             "quadrature grid is too coarse for a Fourier tail",
         ));
     }
-    let coeff = (beta / (2.0 * PI)).powi(4) / 3.0;
+    let massless_coeff = (beta / (2.0 * PI)).powi(4) / 3.0;
+    let (w_pos, bad) = soft_curvature(omega);
+    let bad_power = nonpositive_power(hat, nq, d, rot, &bad);
     let mut power = vec![0.0; n_avail];
     for n in 1..=n_avail {
         power[n - 1] = frobenius_sq_c(blk_c(hat, mod_index(n as i32, nq), d));
     }
     let mut tail: f64 = power.iter().sum();
+    let mut tail_bad: f64 = bad_power.iter().sum();
     let mut nmax = 0usize;
     for n in 1..=n_avail {
         tail -= power[n - 1];
+        tail_bad -= bad_power[n - 1];
         nmax = n;
-        if tail * coeff <= eta {
+        let massless = tail * massless_coeff;
+        let good = (tail - tail_bad).max(0.0);
+        let massive = omitted_bubble_bound(good, n + 1, beta, w_pos);
+        if massless.max(massive) <= eta {
             break;
         }
     }
@@ -608,7 +687,7 @@ fn coupling_logdet_tail(
     let d = omega.len();
     let nmax = match nmax {
         Some(n) => n,
-        None => fourier_vertex_nmax(hat, nq, d, beta, logdet_tolerance())?,
+        None => fourier_vertex_nmax(hat, nq, d, beta, logdet_tolerance(), omega, rot)?,
     };
     let mut acc = 0.0;
     for n in 1..=nmax {
@@ -1380,6 +1459,8 @@ fn select_modes(
         power[n - 1] = frobenius_sq_c(blk_c(hat, n, d));
     }
     let scale = (beta / (2.0 * PI)).powi(4);
+    let (w_pos, bad) = soft_curvature(omega);
+    let bad_power = nonpositive_power(hat, nq, d, rot, &bad);
     let (norms, v_nmax, relative) = vertex_shell(hat, nq, d);
     let mut cache = RotatedHarmonics::new(d);
     cache.ensure(hat, nq, rot, 2 * v_nmax);
@@ -1393,7 +1474,17 @@ fn select_modes(
         } else {
             0.0
         };
-        let bound = 0.5 * omitted * scale * (2.0 / (3.0 * (m as f64).powi(3)));
+        let omitted_bad = if m < bad_power.len() {
+            bad_power[m..].iter().sum()
+        } else {
+            0.0
+        };
+        let massless = 0.5 * omitted * scale * (2.0 / (3.0 * (m as f64).powi(3)));
+        // The massless integral prices the whole omitted tail.
+        // The softest positive eigenvalue prices power on positive eigenvalues.
+        let omitted_good = (omitted - omitted_bad).max(0.0);
+        let massive = omitted_bubble_bound(omitted_good, m + 1, beta, w_pos);
+        let bound = massless.max(massive);
         let third = third_order_cached(cache, omega, beta, m, v_nmax);
         let third_band = third.abs() * (1.0 + relative);
         Cutoff {
@@ -1677,9 +1768,10 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
         let j_cut = matsubara_j_cut(beta, power_sum, eta);
         coupling = coupling_logdet_tail(&hat, nq, &omega, &rot, beta, modes, None, Some(j_cut))?;
         if let Some(sel) = &selection {
-            // `select_modes` has already accepted the power tail and the two
-            // diagram remainders. Callers charge `|third_order|`, so that
-            // magnitude is the whole budget. The log determinant keeps the diagram.
+            // This cutoff is accepted with the power tail and both remainders under tolerance.
+            // Callers charge `|third_order|`, so the stored magnitude is that whole budget.
+            // The log determinant adds the diagram.
+            // The stored sign follows the diagram.
             let diagram = sel.third_order;
             let magnitude =
                 sel.bound + diagram.abs() + sel.vertex_remainder + sel.matsubara_remainder;
@@ -3168,9 +3260,10 @@ mod index_gate_tests {
 mod accepted_tail_charge {
     use super::*;
 
-    /// One cosine at harmonic 12 on a positive curvature. `select_modes`
-    /// accepts it: the power tail sits under `1e-7` and the diagram is zero.
-    /// The published ratio has to charge that tail.
+    /// One cosine at harmonic 12 sits on a positive curvature.
+    /// `select_modes` accepts that cosine.
+    /// The power tail sits under `1e-7` and the diagram is zero.
+    /// The published ratio charges that tail.
     #[test]
     fn an_accepted_power_tail_is_charged_on_the_hill_ratio() {
         let nq = 128usize;
@@ -3227,6 +3320,135 @@ mod accepted_tail_charge {
             ratio.third_order.to_bits() == charged.to_bits(),
             "an accepted power tail must be charged, got Ok({})",
             ratio.third_order
+        );
+    }
+}
+
+#[cfg(test)]
+mod soft_omitted_harmonic {
+    use super::*;
+
+    /// Harmonic 17 on a soft positive curvature.
+    /// The massless tail sits under the cutoff tolerance.
+    /// The soft `j = 0` bubble moves `raw` by more than `2.0004e-4`.
+    #[test]
+    fn a_soft_omitted_harmonic_is_not_a_certificate_under_the_bar() {
+        let nq = 64usize;
+        let beta = 1.0;
+        let mean = 1.0e-4;
+        let amp = 3.0211478628385816e-2;
+        let harmonic = 17usize;
+        let mut samples = vec![mean; nq];
+        for (t, sample) in samples.iter_mut().enumerate() {
+            let angle = 2.0 * PI * (t as f64) / (nq as f64);
+            *sample += amp * (harmonic as f64 * angle).cos();
+        }
+        match hill_log_ratio_with_index::<0>(&samples, nq, 1, beta, 0, None, true) {
+            Ok(ratio) => {
+                let bar = ratio.third_order.abs();
+                assert!(
+                    bar >= 2.0004e-4,
+                    "accepted m={} certified bar {} is under 1e-4",
+                    ratio.modes,
+                    bar
+                );
+            }
+            Err(err) => {
+                let text = err.to_string();
+                assert!(
+                    text.contains("no Hill cutoff"),
+                    "a soft omitted harmonic must refuse or charge the bubble, got {text}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod accepted_diagram_charge {
+    use super::*;
+
+    fn cosine_sum(nq: usize, mean: f64, terms: &[(usize, f64)]) -> Vec<f64> {
+        let mut samples = vec![mean; nq];
+        for (t, sample) in samples.iter_mut().enumerate() {
+            let angle = 2.0 * PI * (t as f64) / (nq as f64);
+            for &(harmonic, amp) in terms {
+                *sample += amp * (harmonic as f64 * angle).cos();
+            }
+        }
+        samples
+    }
+
+    /// Harmonic 1 and harmonic 2 on curvature 4.
+    /// The diagram is negative and the Matsubara remainder is positive.
+    /// `|third_order|` is the absolute sum, and that sum covers the raw move.
+    #[test]
+    fn a_negative_diagram_charges_the_absolute_sum() {
+        let nq = 128usize;
+        let beta = 80.0;
+        let samples = cosine_sum(nq, 4.0, &[(1, 1.0e-3), (2, -1.0e-3)]);
+        let hat = fft_axis0(&samples, nq, 1).expect("fft");
+        let omega = [hat[0].re];
+        let rot = [1.0];
+        let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance()).expect("cutoff");
+        let extended = third_order(&hat, nq, &omega, &rot, beta, sel.modes, nq / 2 - 2);
+        let raw_move = 0.5 * (extended - sel.third_order).abs();
+        let abs_sum =
+            sel.bound + sel.third_order.abs() + sel.vertex_remainder + sel.matsubara_remainder;
+        let signed =
+            (sel.bound + sel.third_order + sel.vertex_remainder + sel.matsubara_remainder).abs();
+        assert_eq!(sel.modes, 2, "accepted modes {}", sel.modes);
+        assert!(
+            sel.third_order < 0.0 && sel.matsubara_remainder > 0.0 && signed < raw_move,
+            "diagram {} matsubara {} signed {} raw move {}",
+            sel.third_order,
+            sel.matsubara_remainder,
+            signed,
+            raw_move
+        );
+        let ratio = hill_log_ratio_with_index::<0>(&samples, nq, 1, beta, 0, None, true)
+            .expect("hill ratio");
+        let bar = ratio.third_order.abs();
+        assert!(
+            bar.to_bits() == abs_sum.to_bits() && bar >= raw_move,
+            "stored |third_order| {bar:.16e} must equal absolute sum {abs_sum:.16e} and cover raw move {raw_move:.16e}"
+        );
+    }
+
+    /// Alternating `1/k^2` harmonics on curvature 1.
+    /// The accepted cutoff has a nonzero diagram and both remainders.
+    /// `|third_order|` equals the absolute sum of those four terms.
+    #[test]
+    fn an_accepted_cutoff_charges_the_diagram_and_both_remainders() {
+        let nq = 128usize;
+        let beta = 4.0;
+        let scale = 1.0e-2;
+        let terms: Vec<(usize, f64)> = (1..=8)
+            .map(|k| {
+                let amp = scale / (k as f64).powi(2);
+                let signed = if k % 2 == 0 { -amp } else { amp };
+                (k, signed)
+            })
+            .collect();
+        let samples = cosine_sum(nq, 1.0, &terms);
+        let hat = fft_axis0(&samples, nq, 1).expect("fft");
+        let omega = [hat[0].re];
+        let rot = [1.0];
+        let sel = select_modes(&hat, nq, &omega, &rot, beta, logdet_tolerance()).expect("cutoff");
+        let diagram = sel.third_order;
+        let vertex = sel.vertex_remainder;
+        let matsubara = sel.matsubara_remainder;
+        assert!(
+            diagram != 0.0 && vertex > 0.0 && matsubara > 0.0,
+            "diagram {diagram:.16e} vertex {vertex:.16e} matsubara {matsubara:.16e}"
+        );
+        let abs_sum = sel.bound + diagram.abs() + vertex + matsubara;
+        let ratio = hill_log_ratio_with_index::<0>(&samples, nq, 1, beta, 0, None, true)
+            .expect("hill ratio");
+        let bar = ratio.third_order.abs();
+        assert!(
+            bar.to_bits() == abs_sum.to_bits(),
+            "stored |third_order| {bar:.16e} must equal absolute sum {abs_sum:.16e} with diagram {diagram:.16e} vertex {vertex:.16e} matsubara {matsubara:.16e}"
         );
     }
 }
