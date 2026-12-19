@@ -579,7 +579,9 @@ fn exterior_matrix_integral(
 /// The value is the closed cotangent sum.
 /// It keeps the `j = 0` leg `g(0) = 1/w`.
 /// `select_modes` keeps the max with the massless integral.
-/// `fourier_vertex_nmax` stops on that same pair.
+/// `fourier_vertex_nmax` massless term is `tail * (beta / 2 π)^4 / 3`.
+/// A positive `omitted_bad_charge` raises the stop.
+/// The raised stop is `massive + omitted_bad_charge`.
 /// [`nonpositive_harmonic_charge`] prices a nonpositive eigenvalue.
 fn omitted_bubble_bound(power: f64, lag: usize, beta: f64, w_min: f64) -> f64 {
     if power == 0.0 {
@@ -595,7 +597,11 @@ fn omitted_bubble_bound(power: f64, lag: usize, beta: f64, w_min: f64) -> f64 {
     }
 }
 
-/// `true` when `ν j² + w` vanishes at an integer Matsubara index.
+/// `true` in the `1e-10` sine neighbourhood of an integer index.
+/// A zero curvature is a pole.
+/// A nonfinite curvature is a pole.
+/// `g_or_pole` returns `None` at an `EPS` denominator.
+/// The scale on that test is `ν j² + |w|`.
 fn curvature_is_pole(w: f64, nu: f64) -> bool {
     if !(w.is_finite() && nu.is_finite() && nu > 0.0) {
         return true;
@@ -711,8 +717,35 @@ fn absolute_pair_tail(gap: f64, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
     }
 }
 
+/// Absolute factor `1 / (|ν j² + w| - guard)`.
+///
+/// The guard is four units of `EPS` on `ν j² + |w|`.
+/// `curvature_guard` is eight units of `EPS` on `|w_a| + |w_b|`.
+/// A denominator inside the guard returns `None`.
+fn g_abs_upper(j: i64, omega: f64, nu: f64, curvature_guard: f64) -> Option<f64> {
+    if !omega.is_finite() || !nu.is_finite() || nu <= 0.0 || !curvature_guard.is_finite() {
+        return None;
+    }
+    let jf = j as f64;
+    let j2 = jf * jf;
+    let scale = nu * j2 + omega.abs();
+    let den = nu * j2 + omega;
+    let guard = 4.0 * EPS * scale + curvature_guard;
+    let room = den.abs() - guard;
+    if !(room > 0.0 && room.is_finite()) {
+        return None;
+    }
+    let magnitude = 1.0 / room;
+    if magnitude.is_finite() {
+        Some(magnitude)
+    } else {
+        None
+    }
+}
+
 /// Explicit absolute pair sum plus a rigorous ultraviolet tail.
 ///
+/// Each factor uses [`g_abs_upper`].
 /// The closed cotangent sum is singular at a removable lag.
 /// This sum is the bound on that lag.
 fn absolute_pair_direct(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
@@ -731,13 +764,14 @@ fn absolute_pair_direct(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
         .saturating_add(reach(w_a)?.max(reach(w_b)?))
         .saturating_add(8)
         .clamp(8, 200_000);
+    let curvature_guard = 8.0 * EPS * (w_a.abs() + w_b.abs());
     loop {
         let mut window = 0.0;
         let mut terms = 0.0;
         for j in -j_cap..=j_cap {
-            let ga = g_or_pole(j, w_a, nu)?;
-            let gb = g_or_pole(j - i64::from(n), w_b, nu)?;
-            window += ga.abs() * gb.abs();
+            let ga = g_abs_upper(j, w_a, nu, curvature_guard)?;
+            let gb = g_abs_upper(j - i64::from(n), w_b, nu, curvature_guard)?;
+            window += ga * gb;
             terms += 1.0;
         }
         if !window.is_finite() {
@@ -757,6 +791,15 @@ fn absolute_pair_direct(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
     }
 }
 
+/// `true` when `√(-w/ν)` can meet an integer Matsubara index.
+fn explicit_pair_helps(w: f64, nu: f64) -> bool {
+    if !(w < 0.0 && w.is_finite() && nu.is_finite() && nu > 0.0) {
+        return false;
+    }
+    let alpha = (-w / nu).sqrt();
+    alpha.is_finite() && (0.5..1.0e6).contains(&alpha)
+}
+
 /// Upper bound on `Σ_j |g(j)| |g(j-n)|`.
 ///
 /// `g(j) = 1/(ν j² + w)`.
@@ -764,6 +807,9 @@ fn absolute_pair_direct(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
 /// A negative product is restored by twice its absolute value.
 /// A Matsubara pole returns `None`.
 /// The cushion covers the rounding of that restoration.
+/// A curvature with `√(-w/ν)` at least `0.5` takes the explicit window.
+/// The bound keeps the larger of the closed sum and that window.
+/// A guard failure on that window refuses the pair sum.
 fn absolute_pair_sum(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
     if n == 0 || !(nu.is_finite() && nu > 0.0 && w_a.is_finite() && w_b.is_finite()) {
         return None;
@@ -771,23 +817,36 @@ fn absolute_pair_sum(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
     if curvature_is_pole(w_a, nu) || curvature_is_pole(w_b, nu) {
         return None;
     }
-    let Some(signed) = matsubara_pair_sum(n, w_a, w_b, nu) else {
-        return absolute_pair_direct(n, w_a, w_b, nu);
+    let closed = match matsubara_pair_sum(n, w_a, w_b, nu) {
+        Some(signed) => {
+            let (neg, count) = negative_product_sum(i64::from(n), w_a, w_b, nu)?;
+            let raw = signed + 2.0 * neg;
+            if !raw.is_finite() {
+                return None;
+            }
+            let scale = signed.abs() + 2.0 * neg;
+            let magnitude = raw.max(signed.abs());
+            let cushion = scale * (1.0e-9 + count * f64::EPSILON);
+            let sum = magnitude + cushion;
+            if sum.is_finite() && sum >= 0.0 {
+                Some(sum)
+            } else {
+                None
+            }
+        }
+        None => None,
     };
-    let (neg, count) = negative_product_sum(i64::from(n), w_a, w_b, nu)?;
-    let raw = signed + 2.0 * neg;
-    if !raw.is_finite() {
-        return None;
+    if !explicit_pair_helps(w_a, nu) && !explicit_pair_helps(w_b, nu) {
+        return match closed {
+            Some(sum) => Some(sum),
+            None => absolute_pair_direct(n, w_a, w_b, nu),
+        };
     }
-    let scale = signed.abs() + 2.0 * neg;
-    let magnitude = raw.max(signed.abs());
-    let cushion = scale * (1.0e-9 + count * f64::EPSILON);
-    let sum = magnitude + cushion;
-    if sum.is_finite() && sum >= 0.0 {
-        Some(sum)
-    } else {
-        None
-    }
+    let explicit = absolute_pair_direct(n, w_a, w_b, nu)?;
+    Some(match closed {
+        Some(sum) => sum.max(explicit),
+        None => explicit,
+    })
 }
 
 /// Absolute second order charge of one rotated Fourier bin.
@@ -826,7 +885,8 @@ fn harmonic_abs_charge(
 
 /// Absolute pair charge of each harmonic on a nonpositive eigenvalue.
 ///
-/// One entry is the move in `raw` from that harmonic.
+/// One entry is `0.25 * power * (forward + backward)` after the cushion.
+/// That entry bounds the move in `raw` from that harmonic.
 /// The charge uses the lag of that harmonic.
 /// A later lag keeps its own absolute sum.
 /// The absolute sum can rise as the lag grows.
@@ -3917,5 +3977,106 @@ mod fourier_tail_public {
             gap < 1.0e-5,
             "modes 2 and modes 31 raw differ by {gap:.16e}"
         );
+    }
+}
+
+#[cfg(test)]
+fn off_diagonal_cosine(nq: usize, diag: &[f64], harmonic: usize, amp: f64) -> Vec<f64> {
+    let d = diag.len();
+    let mut samples = vec![0.0; nq * d * d];
+    for t in 0..nq {
+        let block = t * d * d;
+        for a in 0..d {
+            samples[block + a * d + a] = diag[a];
+        }
+        let angle = 2.0 * PI * (t as f64) / (nq as f64);
+        let wave = amp * (harmonic as f64 * angle).cos();
+        samples[block + 1] += wave;
+        samples[block + d] += wave;
+    }
+    samples
+}
+
+#[cfg(test)]
+mod near_pole_shell {
+    use super::*;
+
+    /// Off diagonal harmonic 17 sits just outside the sine gate.
+    /// The period is `0.2` and the converged move is `8.03137648888533e-8`.
+    #[test]
+    fn a_near_pole_shell_covers_the_converged_move() {
+        let nq = 64usize;
+        let beta = 0.2;
+        let amp = 5.857903431155302e-11;
+        let curvature = f64::from_bits(0xc11168be44cd9060);
+        let samples = super::off_diagonal_cosine(nq, &[curvature, 1.0e-8], 17, amp);
+        let move_floor = 8.03137648888533e-8;
+        match hill_log_ratio_with_index::<5>(&samples, nq, 2, beta, 0, None, true) {
+            Ok(ratio) => {
+                let bar = ratio.third_order.abs();
+                assert!(
+                    bar >= move_floor,
+                    "accepted m={} certified bar {:.16e} is under the raw move {:.16e}",
+                    ratio.modes,
+                    bar,
+                    move_floor
+                );
+            }
+            Err(err) => {
+                let text = err.to_string();
+                assert!(
+                    text.contains(
+                        "no Hill cutoff below the sample Nyquist index meets the tolerance"
+                    ),
+                    "a near pole shell must refuse or cover the move, got {text}"
+                );
+            }
+        }
+    }
+
+    /// Lag 17 on `w = -1.1409262687706278e4` mixed with `-0.5`.
+    /// The partial through `|j| <= 4000` is `4.2572643906374566e7`.
+    #[test]
+    fn a_mixed_near_pole_pair_sum_covers_its_partial() {
+        let nu = (2.0 * PI).powi(2);
+        let curvature = -1.1409262687706278e4;
+        let got = absolute_pair_sum(17, curvature, -0.5, nu).expect("pair sum");
+        let partial = 4.2572643906374566e7;
+        assert!(
+            got >= partial,
+            "absolute pair sum {got:.16e} is under the partial {partial:.16e}"
+        );
+    }
+
+    /// Exact square `w = -(2 π)^2 * 64` at `beta = 1`.
+    /// A mutant maps the pole to zero.
+    /// That mutant prices harmonic 17 by the massless integral.
+    #[test]
+    fn an_exact_matsubara_pole_refuses_the_cutoff() {
+        let nq = 64usize;
+        let beta = 1.0;
+        let amp = 3.0211478628385816e-2;
+        let curvature = -(2.0 * PI).powi(2) * 64.0;
+        let samples = super::axis_cosine(nq, 1, &[curvature], 17, 0, amp);
+        match hill_log_ratio_with_index::<5>(&samples, nq, 1, beta, 0, None, true) {
+            Ok(ratio) => {
+                let stored = ratio.third_order.abs();
+                assert!(
+                    stored > LN_KAPPA_CERTIFICATION_BAR,
+                    "accepted m={} stores {:.16e}",
+                    ratio.modes,
+                    stored
+                );
+            }
+            Err(err) => {
+                let text = err.to_string();
+                assert!(
+                    text.contains(
+                        "no Hill cutoff below the sample Nyquist index meets the tolerance"
+                    ),
+                    "a Matsubara pole must refuse the cutoff, got {text}"
+                );
+            }
+        }
     }
 }
