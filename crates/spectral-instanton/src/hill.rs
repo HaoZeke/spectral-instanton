@@ -580,8 +580,8 @@ fn exterior_matrix_integral(
 /// It keeps the `j = 0` leg `g(0) = 1/w`.
 /// `select_modes` keeps the max with the massless integral.
 /// `fourier_vertex_nmax` massless term is `tail * (beta / 2 π)^4 / 3`.
-/// A positive `omitted_bad_charge` raises the stop.
-/// The raised stop is `massive + omitted_bad_charge`.
+/// A positive `omitted_bad_charge` raises the tested stop.
+/// The tested stop is `max(massless, massive + omitted_bad_charge)`.
 /// [`nonpositive_harmonic_charge`] prices a nonpositive eigenvalue.
 fn omitted_bubble_bound(power: f64, lag: usize, beta: f64, w_min: f64) -> f64 {
     if power == 0.0 {
@@ -791,7 +791,7 @@ fn absolute_pair_direct(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
     }
 }
 
-/// `true` when `√(-w/ν)` can meet an integer Matsubara index.
+/// `true` when `√(-w/ν)` lies in `[0.5, 1e6)`.
 fn explicit_pair_helps(w: f64, nu: f64) -> bool {
     if !(w < 0.0 && w.is_finite() && nu.is_finite() && nu > 0.0) {
         return false;
@@ -807,7 +807,8 @@ fn explicit_pair_helps(w: f64, nu: f64) -> bool {
 /// A negative product is restored by twice its absolute value.
 /// A Matsubara pole returns `None`.
 /// The cushion covers the rounding of that restoration.
-/// A curvature with `√(-w/ν)` at least `0.5` takes the explicit window.
+/// A curvature with `√(-w/ν)` in `[0.5, 1e6)` takes the explicit window.
+/// A root at `1e6` or above refuses the pair sum.
 /// The bound keeps the larger of the closed sum and that window.
 /// A guard failure on that window refuses the pair sum.
 fn absolute_pair_sum(n: i32, w_a: f64, w_b: f64, nu: f64) -> Option<f64> {
@@ -4078,5 +4079,76 @@ mod near_pole_shell {
                 );
             }
         }
+    }
+
+    /// Two raw values at modes 24 pin the shell literal.
+    /// An `nq` of 128 holds that window.
+    /// The gap stays inside `1e-12`.
+    #[test]
+    fn the_shell_literal_matches_two_raw_evaluations() {
+        let nq = 128usize;
+        let modes = 24usize;
+        let beta = 0.2;
+        let amp = 5.857903431155302e-11;
+        let curvature = f64::from_bits(0xc11168be44cd9060);
+        let with = super::off_diagonal_cosine(nq, &[curvature, 1.0e-8], 17, amp);
+        let flat = super::off_diagonal_cosine(nq, &[curvature, 1.0e-8], 17, 0.0);
+        let raw_of = |samples: &[f64]| -> f64 {
+            let hat = super::fft_axis0(samples, nq, 2).expect("fft");
+            let mut re = vec![0.0; hat.len()];
+            let mut im = vec![0.0; hat.len()];
+            for (i, z) in hat.iter().enumerate() {
+                re[i] = z.re;
+                im[i] = z.im;
+            }
+            let matrix = super::real_hill_matrix(&re, &im, nq, 2, beta, modes, 2 * modes);
+            let nmat = 2 * (2 * modes + 1);
+            let logdet = crate::linalg::ldl_logabs_inertia(&matrix, nmat, 0.0)
+                .expect("logdet")
+                .0;
+            let mut free = 0.0;
+            for k in 1..=modes {
+                let nu2 = (2.0 * PI * k as f64 / beta).powi(2);
+                free += 2.0 * nu2.ln();
+            }
+            free *= 2.0;
+            -0.5 * (logdet - free) - 2.0 * beta.ln()
+        };
+        let raw_move = (raw_of(&with) - raw_of(&flat)).abs();
+        let literal = 8.03137648888533e-8;
+        let gap = (raw_move - literal).abs();
+        let tol = 1.0e-12;
+        assert!(
+            gap <= tol,
+            "computed {raw_move:.16e} misses literal {literal:.16e}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod negative_product_restoration {
+    use super::*;
+
+    /// Harmonic 3 on curvature `-9` beside eigenvalue `4`.
+    /// `√(9/ν)` sits below `0.5`, so the closed sum runs.
+    /// The stored bar covers `|raw|` at modes 2 against modes 31.
+    #[test]
+    fn the_closed_restoration_covers_the_raw_move() {
+        let nq = 128usize;
+        let beta = 1.0;
+        let amp = 0.02;
+        let samples = super::axis_cosine(nq, 2, &[-9.0, 4.0], 3, 0, amp);
+        let accepted = hill_log_ratio(&samples, nq, 2, beta, 0, None, true).expect("cutoff");
+        let fine = hill_log_ratio(&samples, nq, 2, beta, 0, Some(31), true).expect("modes 31");
+        assert_eq!(accepted.modes, 2, "accepted modes {}", accepted.modes);
+        let raw_move = (accepted.raw - fine.raw).abs();
+        let bar = accepted.third_order.abs();
+        assert!(
+            bar >= raw_move,
+            "accepted m={} certified bar {:.16e} is under the raw move {:.16e}",
+            accepted.modes,
+            bar,
+            raw_move
+        );
     }
 }
