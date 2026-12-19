@@ -572,17 +572,16 @@ fn exterior_matrix_integral(
 /// The summand is `g(j) g(j-n)`.
 /// The pair sum is even in the lag, so both frequency signs are included.
 /// The sum falls as the lag grows.
-/// Callers pass the first omitted lag.
-/// That lag covers every higher harmonic.
+/// The suffix charges each omitted bin at its own lag.
 /// A stiffer curvature makes `g` smaller.
 /// This `w` covers every positive direction.
 /// The value is the closed cotangent sum.
 /// It keeps the `j = 0` leg `g(0) = 1/w`.
 /// `select_modes` keeps the max with the massless integral.
 /// `fourier_vertex_nmax` massless term is `tail * (beta / 2 π)^4 / 3`.
-/// A positive `omitted_bad_charge` raises the tested stop.
-/// The tested stop is `max(massless, massive + omitted_bad_charge)`.
-/// [`nonpositive_harmonic_charge`] prices a nonpositive eigenvalue.
+/// The suffix adds the nonpositive charge of each bin to this charge.
+/// The tested stop is the max of the massless term and that suffix.
+/// [`harmonic_abs_charge`] prices a nonpositive eigenvalue.
 fn omitted_bubble_bound(power: f64, lag: usize, beta: f64, w_min: f64) -> f64 {
     if power == 0.0 {
         return 0.0;
@@ -884,54 +883,77 @@ fn harmonic_abs_charge(
     acc
 }
 
-/// Absolute pair charge of each harmonic on a nonpositive eigenvalue.
-///
-/// One entry is `0.25 * power * (forward + backward)` after the cushion.
-/// That entry bounds the move in `raw` from that harmonic.
-/// The charge uses the lag of that harmonic.
-/// A later lag keeps its own absolute sum.
-/// The absolute sum can rise as the lag grows.
-/// A zero bin leaves a zero eigenvalue accepted.
-/// A Matsubara pole on a bin with positive power is infinite.
-fn nonpositive_harmonic_charge(
-    hat: &[Complex<f64>],
-    nq: usize,
-    d: usize,
-    rot: &[f64],
-    omega: &[f64],
-    bad: &[bool],
-    beta: f64,
-) -> Vec<f64> {
-    let n_avail = nq / 2 - 1;
-    let mut charge = vec![0.0; n_avail];
-    if n_avail < 1 || d == 0 || omega.len() != d || bad.len() != d || !bad.iter().any(|flag| *flag)
-    {
-        return charge;
+/// Add finite nonnegative computed bounds without rounding a sum down.
+/// This protects accumulation, not the FFT, rotation or pair formula.
+fn suffix_bound_add(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::INFINITY;
     }
-    let nu = (2.0 * PI / beta).powi(2);
-    for n in 1..=n_avail {
-        let rotated = rotate(blk_c(hat, mod_index(n as i32, nq), d), rot, d);
-        charge[n - 1] = harmonic_abs_charge(&rotated, d, omega, bad, n as i32, nu);
+    if a == 0.0 {
+        return b;
     }
-    charge
+    if b == 0.0 {
+        return a;
+    }
+    (a + b).next_up()
 }
 
-fn charge_suffix(charge: &[f64], start: usize) -> f64 {
-    if start >= charge.len() {
-        return 0.0;
+/// At index m, store the power and pair charge of harmonics strictly past m.
+#[derive(Clone, Copy, Default)]
+struct FourierTail {
+    power: f64,
+    bubble: f64,
+}
+
+fn fourier_tail_suffix(
+    hat: &[Complex<f64>],
+    nq: usize,
+    omega: &[f64],
+    rot: &[f64],
+    beta: f64,
+) -> Vec<FourierTail> {
+    let d = omega.len();
+    let n_avail = nq / 2 - 1;
+    let (w_pos, bad) = soft_curvature(omega);
+    let mixed = bad.iter().any(|flag| *flag);
+    let nu = (2.0 * PI / beta).powi(2);
+    let mut tails = vec![FourierTail::default(); n_avail + 1];
+    // Both callers retain at least harmonic 1. Do not evaluate its pair here.
+    for n in (2..=n_avail).rev() {
+        let block = blk_c(hat, n, d);
+        let power = frobenius_sq_c(block);
+        let (positive, exceptional) = if !mixed {
+            (power, 0.0)
+        } else if block.iter().all(|z| z.re == 0.0 && z.im == 0.0) {
+            (0.0, 0.0)
+        } else {
+            let rotated = rotate(block, rot, d);
+            let mut positive = 0.0;
+            for a in 0..d {
+                for b in 0..d {
+                    if !bad[a] && !bad[b] {
+                        positive = suffix_bound_add(positive, rotated[a * d + b].norm_sqr());
+                    }
+                }
+            }
+            (
+                positive,
+                harmonic_abs_charge(&rotated, d, omega, &bad, n as i32, nu),
+            )
+        };
+        // The softest positive curvature bounds every positive-positive
+        // pair pointwise. Price each lag at its own pair sum, not the first
+        // omitted lag, before combining with the exceptional-channel charge.
+        let positive_charge = omitted_bubble_bound(positive, n, beta, w_pos);
+        tails[n - 1] = FourierTail {
+            power: suffix_bound_add(tails[n].power, power),
+            bubble: suffix_bound_add(
+                tails[n].bubble,
+                suffix_bound_add(positive_charge, exceptional),
+            ),
+        };
     }
-    let mut acc = 0.0;
-    for value in &charge[start..] {
-        if !value.is_finite() {
-            return f64::INFINITY;
-        }
-        acc += *value;
-    }
-    if acc.is_finite() {
-        acc
-    } else {
-        f64::INFINITY
-    }
+    tails
 }
 
 /// Softest positive eigenvalue, and a flag for every other eigenvalue.
@@ -948,44 +970,9 @@ fn soft_curvature(omega: &[f64]) -> (f64, Vec<bool>) {
     (w_pos, bad)
 }
 
-/// Fourier power that touches a nonpositive eigenvalue, one bin per
-/// harmonic.
-///
-/// The rotation is the eigenbasis of the mean curvature.
-/// An empty flag list means every direction is positive, so every bin is
-/// zero.
-fn nonpositive_power(
-    hat: &[Complex<f64>],
-    nq: usize,
-    d: usize,
-    rot: &[f64],
-    bad: &[bool],
-) -> Vec<f64> {
-    let n_avail = nq / 2 - 1;
-    let mut power = vec![0.0; n_avail];
-    if n_avail < 1 || !bad.iter().any(|flag| *flag) {
-        return power;
-    }
-    for n in 1..=n_avail {
-        let rotated = rotate(blk_c(hat, mod_index(n as i32, nq), d), rot, d);
-        let mut acc = 0.0;
-        for a in 0..d {
-            let row = a * d;
-            for b in 0..d {
-                if bad[a] || bad[b] {
-                    acc += rotated[row + b].norm_sqr();
-                }
-            }
-        }
-        power[n - 1] = acc;
-    }
-    power
-}
-
 fn fourier_vertex_nmax(
     hat: &[Complex<f64>],
     nq: usize,
-    d: usize,
     beta: f64,
     eta: f64,
     omega: &[f64],
@@ -998,35 +985,14 @@ fn fourier_vertex_nmax(
         ));
     }
     let massless_coeff = (beta / (2.0 * PI)).powi(4) / 3.0;
-    let (w_pos, bad) = soft_curvature(omega);
-    let bad_power = nonpositive_power(hat, nq, d, rot, &bad);
-    let bad_charge = nonpositive_harmonic_charge(hat, nq, d, rot, omega, &bad, beta);
-    let mut power = vec![0.0; n_avail];
-    for n in 1..=n_avail {
-        power[n - 1] = frobenius_sq_c(blk_c(hat, mod_index(n as i32, nq), d));
-    }
-    let mut tail: f64 = power.iter().sum();
-    let mut tail_bad: f64 = bad_power.iter().sum();
-    let mut nmax = 0usize;
-    for n in 1..=n_avail {
-        tail -= power[n - 1];
-        tail_bad -= bad_power[n - 1];
-        nmax = n;
-        let massless = tail * massless_coeff;
-        let good = (tail - tail_bad).max(0.0);
-        let massive = omitted_bubble_bound(good, n + 1, beta, w_pos);
-        let omitted_bad_charge = charge_suffix(&bad_charge, n);
-        let covered = massless.max(massive);
-        let covered = if omitted_bad_charge == 0.0 {
-            covered
-        } else {
-            covered.max(massive + omitted_bad_charge)
-        };
+    let suffix = fourier_tail_suffix(hat, nq, omega, rot, beta);
+    for (n, tail) in suffix.iter().enumerate().skip(1) {
+        let covered = (tail.power * massless_coeff).max(tail.bubble);
         if covered <= eta {
-            break;
+            return Ok(n);
         }
     }
-    Ok(nmax.max(1))
+    Ok(n_avail)
 }
 
 fn coupling_logdet_tail(
@@ -1042,7 +1008,7 @@ fn coupling_logdet_tail(
     let d = omega.len();
     let nmax = match nmax {
         Some(n) => n,
-        None => fourier_vertex_nmax(hat, nq, d, beta, logdet_tolerance(), omega, rot)?,
+        None => fourier_vertex_nmax(hat, nq, beta, logdet_tolerance(), omega, rot)?,
     };
     let mut acc = 0.0;
     for n in 1..=nmax {
@@ -1809,14 +1775,8 @@ fn select_modes(
             "quadrature grid is too coarse for a Hill cutoff",
         ));
     }
-    let mut power = vec![0.0; n_avail];
-    for n in 1..=n_avail {
-        power[n - 1] = frobenius_sq_c(blk_c(hat, n, d));
-    }
     let scale = (beta / (2.0 * PI)).powi(4);
-    let (w_pos, bad) = soft_curvature(omega);
-    let bad_power = nonpositive_power(hat, nq, d, rot, &bad);
-    let bad_charge = nonpositive_harmonic_charge(hat, nq, d, rot, omega, &bad, beta);
+    let suffix = fourier_tail_suffix(hat, nq, omega, rot, beta);
     let (norms, v_nmax, relative) = vertex_shell(hat, nq, d);
     let mut cache = RotatedHarmonics::new(d);
     cache.ensure(hat, nq, rot, 2 * v_nmax);
@@ -1825,30 +1785,9 @@ fn select_modes(
     let mut passed: Option<usize> = None;
 
     let eval_basic = |m: usize, cache: &RotatedHarmonics| -> Cutoff {
-        let omitted = if m < power.len() {
-            power[m..].iter().sum()
-        } else {
-            0.0
-        };
-        let omitted_bad = if m < bad_power.len() {
-            bad_power[m..].iter().sum()
-        } else {
-            0.0
-        };
-        let massless = 0.5 * omitted * scale * (2.0 / (3.0 * (m as f64).powi(3)));
-        // The massless integral prices the whole omitted tail.
-        // The softest positive eigenvalue prices positive power.
-        // The lag is the first omitted harmonic.
-        // Each nonpositive bin adds the absolute pair sum at its own lag.
-        let omitted_good = (omitted - omitted_bad).max(0.0);
-        let massive = omitted_bubble_bound(omitted_good, m + 1, beta, w_pos);
-        let omitted_bad_charge = charge_suffix(&bad_charge, m);
-        let bound = massless.max(massive);
-        let bound = if omitted_bad_charge == 0.0 {
-            bound
-        } else {
-            bound.max(massive + omitted_bad_charge)
-        };
+        let tail = suffix[m];
+        let massless = 0.5 * tail.power * scale * (2.0 / (3.0 * (m as f64).powi(3)));
+        let bound = massless.max(tail.bubble);
         let third = third_order_cached(cache, omega, beta, m, v_nmax);
         let third_band = third.abs() * (1.0 + relative);
         Cutoff {
@@ -4174,4 +4113,58 @@ mod negative_product_restoration {
             raw_move
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fourier_vertex_soft_positive_survives_large_stiff_bin() {
+    let nq = 128;
+    let d = 2;
+    let beta = 2.0 * PI;
+    let omega = [16.0, 2.0_f64.powi(-45)];
+    let rot = [1.0, 0.0, 0.0, 1.0];
+    let mut hat = vec![Complex::new(0.0, 0.0); nq * d * d];
+    for n in [1, nq - 1] {
+        hat[n * d * d].re = 1.0;
+    }
+    for n in [17, nq - 17] {
+        hat[n * d * d + 3].re = 2.0_f64.powi(-28);
+    }
+    let n = fourier_vertex_nmax(&hat, nq, beta, LN_KAPPA_TARGET, &omega, &rot)
+        .expect("valid Fourier inputs");
+    let omitted = coupling_logdet_tail(&hat, nq, &omega, &rot, beta, 2, None, None)
+        .expect("valid auto coupling");
+    let forced = coupling_logdet_tail(&hat, nq, &omega, &rot, beta, 2, Some(17), None)
+        .expect("valid reference coupling");
+    let raw_gap = (omitted - forced).abs() * 0.5;
+    eprintln!("vertex cutoff = {n}; raw coupling error = {raw_gap:.17e}");
+    assert!(n >= 17 && raw_gap <= LN_KAPPA_TARGET);
+}
+
+#[cfg(test)]
+#[test]
+fn fourier_vertex_does_not_price_lag_17_as_lag_2() {
+    let nq = 128;
+    let beta = 2.0 * PI;
+    let omega = [16.0, 2.0_f64.powi(-45)];
+    let rot = [1.0, 0.0, 0.0, 1.0];
+    let mut hat = vec![Complex::new(0.0, 0.0); nq * 4];
+    for n in [1, nq - 1] {
+        hat[n * 4].re = 2.0_f64.powi(-10);
+    }
+    for n in [17, nq - 17] {
+        hat[n * 4 + 3].re = 2.0_f64.powi(-31);
+    }
+    let power = 2.0_f64.powi(-62);
+    assert!(omitted_bubble_bound(power, 2, beta, omega[1]) > LN_KAPPA_TARGET);
+    assert!(omitted_bubble_bound(power, 17, beta, omega[1]) < LN_KAPPA_TARGET);
+    let n = fourier_vertex_nmax(&hat, nq, beta, LN_KAPPA_TARGET, &omega, &rot)
+        .expect("valid Fourier inputs");
+    let short = coupling_logdet_tail(&hat, nq, &omega, &rot, beta, 2, Some(n), None)
+        .expect("valid short coupling");
+    let long = coupling_logdet_tail(&hat, nq, &omega, &rot, beta, 2, Some(17), None)
+        .expect("valid long coupling");
+    let raw_gap = (short - long).abs() * 0.5;
+    eprintln!("lag-weighted vertex cutoff = {n}; raw coupling error = {raw_gap:.17e}");
+    assert!(n == 1 && raw_gap > 0.0 && raw_gap <= LN_KAPPA_TARGET);
 }
