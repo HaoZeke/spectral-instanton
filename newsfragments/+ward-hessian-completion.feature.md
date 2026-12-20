@@ -1,0 +1,1 @@
+Add off-stationary Ward-identity rigid-column Hessian completion (`ward_rigid_basis`, `ward_complete_from_internal_hvps`, `ward_hessian_from_pes`, and `FiniteDiffStencil::{Central, FivePointD5, SevenPointD7}`), reconstructing the translation and rotational Hessian columns from the gradient and requiring only `d - r` internal directional finite differences per measured geometry.
