@@ -35,7 +35,10 @@ use spectral_instanton::{
 };
 
 #[cfg(feature = "gpridge")]
-use spectral_instanton::{DiabaticGpPes, GpCurvaturePes, HillPolicy, Phase, RefitPolicy};
+use spectral_instanton::{
+    lobatto_golden_rule_reeval_rate, lobatto_golden_rule_surrogate_rate, DiabaticGpPes,
+    GpCurvaturePes, HillPolicy, LobattoSurrogateOptions, Phase, RefitPolicy,
+};
 
 #[cfg(feature = "gpridge")]
 const BOHR_PER_ANGSTROM: f64 = 1.889_726_124_625_770_2;
@@ -2357,8 +2360,12 @@ fn run_molecular_ladder(
     let reactant_anchor = &aligned_reactant;
     let d = reactant_anchor.coords_bohr.len();
     let delta_eh = soc_cm_inv * CM_INV_TO_HARTREE;
-    let v_mecp = 0.5 * (mecp_t.energy_eh + mecp_s.energy_eh);
-    let barrier_kcal = (v_mecp - reactant_anchor.energy_eh) * HARTREE_TO_KCAL_MOL;
+    // Shift both diabatic surfaces by -V_R so energies are O(0.01 Eh) rather than
+    // O(-5000 Eh); this eliminates catastrophic cancellation in S and dS/dtau and
+    // makes `got.action` directly equal the physical relative action (S - beta*hbar*V_R)/hbar.
+    let v_ref = reactant_anchor.energy_eh;
+    let v_mecp = 0.5 * (mecp_t.energy_eh + mecp_s.energy_eh) - v_ref;
+    let barrier_kcal = v_mecp * HARTREE_TO_KCAL_MOL;
 
     // NA-TST at 300 K for T_onset and omega_max
     let natst_300 = na_tst_and_wc_rate(
@@ -2369,7 +2376,7 @@ fn run_molecular_ladder(
         &mecp_t.hess_eh_bohr2,
         &mecp_s.hess_eh_bohr2,
         &reactant_anchor.coords_bohr,
-        reactant_anchor.energy_eh,
+        0.0,
         &reactant_anchor.hess_eh_bohr2,
         &reactant_anchor.masses_me,
         delta_eh,
@@ -2447,7 +2454,7 @@ fn run_molecular_ladder(
             format!("{label}_T"),
             reactant_anchor.elements.clone(),
             true,
-            0.0,
+            -v_ref,
             orca_nprocs,
             orca_maxcore,
             max_concurrent,
@@ -2464,7 +2471,7 @@ fn run_molecular_ladder(
             format!("{label}_S"),
             reactant_anchor.elements.clone(),
             false,
-            energy_shift_eh,
+            energy_shift_eh - v_ref,
             orca_nprocs,
             orca_maxcore,
             max_concurrent,
@@ -2474,18 +2481,33 @@ fn run_molecular_ladder(
             distinct_keys.clone(),
             obs_p.clone(),
         )?;
-        let gp_r_raw = GpCurvaturePes::new_with_gradient(
-            orca_r,
-            gpridge_lib,
-            anchor_x,
-            anchor_e0,
-            anchor_g0,
-            anchor_h0,
-            HillPolicy::Gp,
-            |cfg| {
-                cfg.max_iter = 200;
-            },
-        )?;
+        // TightSCF ORCA gradient noise floor is ~1e-5 Eh/bohr -> sigma2 = 1e-10.
+        // Use a single shared inverse-distance lengthscale (`new_with_gradient` /
+        // `atoms_create_simple`) so unobserved spectator pairtypes (e.g. C--H along a
+        // heavy-atom tunneling curve) cannot collapse their lengthscales and corrupt
+        // transverse DtN curvatures.
+        const ORCA_GP_SIGMA2: f64 = 1.0e-10;
+        let make_gp = |oracle: OrcaPes,
+                       e_ref: f64,
+                       g_ref: &[f64],
+                       h_ref: &[f64]|
+         -> Result<GpCurvaturePes<OrcaPes>, SiError> {
+            GpCurvaturePes::new_with_gradient(
+                oracle,
+                gpridge_lib,
+                anchor_x,
+                e_ref,
+                g_ref,
+                h_ref,
+                HillPolicy::Gp,
+                |cfg| {
+                    cfg.max_iter = 200;
+                    cfg.sigma2 = ORCA_GP_SIGMA2;
+                    cfg.jitter_sigma2 = ORCA_GP_SIGMA2;
+                },
+            )
+        };
+        let gp_r_raw = make_gp(orca_r, anchor_e0, anchor_g0, anchor_h0)?;
         let mut gp_r = gp_r_raw
             .with_refit_policy(RefitPolicy::Judged { sigmas: 3.0 })
             .or_else(|_| {
@@ -2496,7 +2518,7 @@ fn run_molecular_ladder(
                     format!("{label}_T"),
                     reactant_anchor.elements.clone(),
                     true,
-                    0.0,
+                    -v_ref,
                     orca_nprocs,
                     orca_maxcore,
                     max_concurrent,
@@ -2507,31 +2529,9 @@ fn run_molecular_ladder(
                     obs_r.clone(),
                 )
                 .unwrap();
-                GpCurvaturePes::new_with_gradient(
-                    orca_r2,
-                    gpridge_lib,
-                    anchor_x,
-                    anchor_e0,
-                    anchor_g0,
-                    anchor_h0,
-                    HillPolicy::Gp,
-                    |cfg| {
-                        cfg.max_iter = 200;
-                    },
-                )
+                make_gp(orca_r2, anchor_e0, anchor_g0, anchor_h0)
             })?;
-        let gp_p_raw = GpCurvaturePes::new_with_gradient(
-            orca_p,
-            gpridge_lib,
-            anchor_x,
-            anchor_e1,
-            anchor_g1,
-            anchor_h1,
-            HillPolicy::Gp,
-            |cfg| {
-                cfg.max_iter = 200;
-            },
-        )?;
+        let gp_p_raw = make_gp(orca_p, anchor_e1, anchor_g1, anchor_h1)?;
         let mut gp_p = gp_p_raw
             .with_refit_policy(RefitPolicy::Judged { sigmas: 3.0 })
             .or_else(|_| {
@@ -2542,7 +2542,7 @@ fn run_molecular_ladder(
                     format!("{label}_S"),
                     reactant_anchor.elements.clone(),
                     false,
-                    energy_shift_eh,
+                    energy_shift_eh - v_ref,
                     orca_nprocs,
                     orca_maxcore,
                     max_concurrent,
@@ -2553,29 +2553,17 @@ fn run_molecular_ladder(
                     obs_p.clone(),
                 )
                 .unwrap();
-                GpCurvaturePes::new_with_gradient(
-                    orca_p2,
-                    gpridge_lib,
-                    anchor_x,
-                    anchor_e1,
-                    anchor_g1,
-                    anchor_h1,
-                    HillPolicy::Gp,
-                    |cfg| {
-                        cfg.max_iter = 200;
-                    },
-                )
+                make_gp(orca_p2, anchor_e1, anchor_g1, anchor_h1)
             })?;
         gp_r.set_phase(Phase::Orbit);
         gp_p.set_phase(Phase::Orbit);
-        // Seed reactant minimum energy+gradient into gp_r for better long-range curvature,
-        // plus previously observed ORCA points from earlier temperatures / pre-reanchor pass.
-        gp_r.learn_points(
-            &reactant_anchor.coords_bohr,
-            1,
-            &[reactant_anchor.energy_eh],
-            &reactant_anchor.grad_eh_bohr,
-        );
+        // Pin the local quadratic anchor (zero residual and zero gradient residual at anchor_x)
+        // plus previously observed ORCA points from earlier temperatures / pre-reanchor passes.
+        // Do NOT seed the distant reactant minimum directly into the MECP-anchored GP: an
+        // isolated point ~2 bohr away carries a large Cartesian quadratic residual outlier
+        // that corrupts the local GP lengthscale and inverts the Hessian near x_hop.
+        gp_r.learn_points(anchor_x, 1, &[anchor_e0], anchor_g0);
+        gp_p.learn_points(anchor_x, 1, &[anchor_e1], anchor_g1);
         seed_gp_from_obs(&mut gp_r, &obs_r, anchor_x);
         seed_gp_from_obs(&mut gp_p, &obs_p, anchor_x);
         let diabatic = DiabaticGpPes::new(gp_r, gp_p, delta_eh)?;
@@ -2617,10 +2605,10 @@ fn run_molecular_ladder(
 
     // Keep track of the current GP anchor (MECP initially, updated at hop if eval_hop_hessians)
     let mut cur_x = mecp_t.coords_bohr.clone();
-    let mut cur_e0 = mecp_t.energy_eh;
+    let mut cur_e0 = mecp_t.energy_eh - v_ref;
     let mut cur_g0 = mecp_t.grad_eh_bohr.clone();
     let mut cur_h0 = mecp_t.hess_eh_bohr2.clone();
-    let mut cur_e1 = mecp_s.energy_eh;
+    let mut cur_e1 = mecp_s.energy_eh - v_ref;
     let mut cur_g1 = mecp_s.grad_eh_bohr.clone();
     let mut cur_h1 = mecp_s.hess_eh_bohr2.clone();
 
@@ -2640,7 +2628,7 @@ fn run_molecular_ladder(
             &mecp_t.hess_eh_bohr2,
             &mecp_s.hess_eh_bohr2,
             &reactant_anchor.coords_bohr,
-            reactant_anchor.energy_eh,
+            0.0,
             &reactant_anchor.hess_eh_bohr2,
             &reactant_anchor.masses_me,
             delta_eh,
@@ -2671,13 +2659,18 @@ fn run_molecular_ladder(
             hop: prev_hop.clone(),
             tau: prev_tau_frac * beta,
             reactant: reactant_anchor.coords_bohr.clone(),
-            reactant_energy_override: Some(reactant_anchor.energy_eh),
+            reactant_energy_override: Some(0.0),
             turning_reactant: Some(prev_tr.clone()),
             turning_product: Some(prev_tp.clone()),
         };
 
-        // DFT grid noise on grad S scales as ~ 0.5 * beta * 1e-6 Eh/Bohr; set realistic DFT tolerance
-        let dft_tol = (5.0e-5 * (beta / 1000.0).max(1.0)).min(2.0e-3);
+        // ORCA TightSCF/DefGrid2 gradient floor is ~1-3e-5 Eh/bohr, which scales into
+        // grad S by panel half-length h_a = tau / (2 E) ~ beta / (4 E).
+        let force_tol_eh_bohr: f64 = std::env::var("SI_DFT_FORCE_TOL")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3.0e-5);
+        let dft_tol = (force_tol_eh_bohr * (beta / (4.0 * e_panel as f64))).max(1.0e-3);
         let opts = LobattoGoldenOptions {
             elements_reactant: e_panel,
             elements_product: e_panel,
@@ -2693,16 +2686,27 @@ fn run_molecular_ladder(
             dtn_degree_override: Some(8),
             dtn_use_surrogate_phase: true,
         };
+        let surr_opts = LobattoSurrogateOptions {
+            base: opts,
+            max_surrogate_passes: 16,
+            surrogate_tolerance: 1e-9,
+            surrogate_max_iterations: 40,
+            max_pass_coord_step: 0.50,
+            stall_ratio: 0.85,
+            direct_fallback_iterations: 4,
+        };
 
-        let mut got = lobatto_golden_rule_rate(&mut pair, &seed, &opts)?;
+        let mut got = lobatto_golden_rule_surrogate_rate(&mut pair, &seed, &surr_opts)?;
         let mut gp_hess_count = pair.reactant.stats.gp_hessians + pair.product.stats.gp_hessians;
 
         // Real ORCA Hessian budget for this row:
         // First temperature pays the 3 anchor Hessians (reactant + MECP_T + MECP_S).
-        // Colder temperatures optionally compute 2 real ORCA hop-point Hessians to re-anchor
-        // the GP right at the corner-cut hop x_hop(T) and recompute the DtN rate!
+        // When `eval_hop_hessians` is enabled, each temperature computes 2 direct ORCA
+        // Hessians at its converged corner-cut hop `x_hop(T)`, re-anchoring both GP
+        // priors right at the DtN gluing boundary and re-evaluating `d^2S/dtau^2` and
+        // the refined two-panel DtN determinant with zero additional ORCA E+G calls.
         let mut row_orca_hess = if t_idx == 0 { 3usize } else { 0usize };
-        if eval_hop_hessians && t_idx > 0 {
+        if eval_hop_hessians {
             let tag_t = format!("T{:.0}K", temp_k);
             let (he0, hg0, hh0) = pair.reactant.oracle().eval_freq_at(&got.hop, &tag_t)?;
             let (he1, hg1, hh1) = pair.product.oracle().eval_freq_at(&got.hop, &tag_t)?;
@@ -2714,7 +2718,7 @@ fn run_molecular_ladder(
             cur_e1 = he1;
             cur_g1 = hg1;
             cur_h1 = hh1;
-            // Re-evaluate converged orbit & DtN anchored at exact hop Hessians!
+
             let mut pair2 = build_gp_pair(
                 &cur_x, cur_e0, &cur_g0, &cur_h0, cur_e1, &cur_g1, &cur_h1, beta,
             )?;
@@ -2722,11 +2726,11 @@ fn run_molecular_ladder(
                 hop: got.hop.clone(),
                 tau: got.tau,
                 reactant: reactant_anchor.coords_bohr.clone(),
-                reactant_energy_override: Some(reactant_anchor.energy_eh),
+                reactant_energy_override: Some(0.0),
                 turning_reactant: Some(got.turning_reactant.clone()),
                 turning_product: Some(got.turning_product.clone()),
             };
-            got = lobatto_golden_rule_rate(&mut pair2, &seed2, &opts)?;
+            got = lobatto_golden_rule_reeval_rate(&mut pair2, &seed2, &surr_opts.base, &got)?;
             gp_hess_count += pair2.reactant.stats.gp_hessians + pair2.product.stats.gp_hessians;
         }
         // Report exact distinct real ORCA Hessians executed for this temperature row

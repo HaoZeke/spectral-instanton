@@ -125,6 +125,50 @@ impl Default for LobattoGoldenOptions {
     }
 }
 
+/// Options for [`lobatto_golden_rule_surrogate_rate`].
+///
+/// Mirrors the surrogate-first outer loop of [`crate::surrogate_orbit`]: each
+/// outer pass converges the two-panel Lobatto orbit on the smooth surrogate in
+/// `Phase::Surrogate` (zero oracle calls), then evaluates one batched
+/// `Phase::Orbit` pass on the true surfaces to fold all quadrature points into
+/// the surrogates and measure the true rigid-projected stationarity residual.
+#[derive(Debug, Clone)]
+pub struct LobattoSurrogateOptions {
+    /// Base Lobatto mesh, physics, and DtN options (`base.newton_tolerance` is
+    /// the stopping tolerance on the true oracle's rigid-projected gradient).
+    pub base: LobattoGoldenOptions,
+    /// Maximum outer surrogate-solve -> single-oracle-batch-evaluate passes.
+    pub max_surrogate_passes: usize,
+    /// Inner Newton stopping tolerance on the smooth surrogate (`Phase::Surrogate`).
+    pub surrogate_tolerance: f64,
+    /// Maximum inner Newton iterations per surrogate pass.
+    pub surrogate_max_iterations: usize,
+    /// Maximum per-coordinate displacement (bohr) accepted in a single outer
+    /// surrogate pass so under-trained surrogates cannot send the oracle to
+    /// unphysical geometries.
+    pub max_pass_coord_step: f64,
+    /// Stall ratio: stop surrogate passes after two consecutive passes that fail
+    /// to reduce the true projected residual below `stall_ratio * best_so_far`.
+    pub stall_ratio: f64,
+    /// Maximum direct `Phase::Orbit` damped Newton fallback iterations if
+    /// surrogate passes stop above `base.newton_tolerance` (`0` disables fallback).
+    pub direct_fallback_iterations: usize,
+}
+
+impl Default for LobattoSurrogateOptions {
+    fn default() -> Self {
+        Self {
+            base: LobattoGoldenOptions::default(),
+            max_surrogate_passes: 12,
+            surrogate_tolerance: 1e-9,
+            surrogate_max_iterations: 40,
+            max_pass_coord_step: 0.75,
+            stall_ratio: 0.85,
+            direct_fallback_iterations: 4,
+        }
+    }
+}
+
 /// Seed geometry and time split for [`lobatto_golden_rule_rate`].
 #[derive(Debug, Clone)]
 pub struct LobattoGoldenSeed {
@@ -203,6 +247,8 @@ pub struct LobattoGoldenRate {
     pub path_reactant: Vec<(f64, Vec<f64>)>,
     /// Converged folded product panel node samples `(u, x)` along `[0, T_1]`.
     pub path_product: Vec<(f64, Vec<f64>)>,
+    /// Converged full Lobatto DOF vector `(c, tau)` (for warm-start or post-reanchor DtN re-evaluation).
+    pub dofs: Vec<f64>,
     /// `ln Z_R_tilde` (excluding the canceling translational/rotational volume prefactor).
     pub log_partition: f64,
     /// Detailed two-panel DtN determinant diagnostics.
@@ -1504,48 +1550,27 @@ pub fn two_panel_diabatic_dtn<R: Pes, P: Pes>(
     })
 }
 
-/// Solve the golden-rule nonadiabatic instanton on two folded Gauss--Lobatto
-/// spectral-element panels and compute the exact rate via the log-scaled
-/// two-panel DtN determinant.
-pub fn lobatto_golden_rule_rate<R, P>(
-    pair: &mut DiabaticPair<R, P>,
+/// Build the initial two-panel Lobatto DOF vector from a [`LobattoGoldenSeed`].
+fn init_lobatto_vector(
+    layout: PanelLayout,
     seed: &LobattoGoldenSeed,
-    options: &LobattoGoldenOptions,
-) -> Result<LobattoGoldenRate, SiError>
-where
-    R: Pes,
-    P: Pes,
-{
-    let d = pair.masses.len();
+    period: f64,
+    min_abs_tau: f64,
+) -> Result<Vec<f64>, SiError> {
+    let d = layout.dim;
     if seed.hop.len() != d || seed.reactant.len() != d {
         return Err(SiError::value(
             "LobattoGoldenSeed geometry length must match masses",
         ));
     }
-    if !(options.newton_tolerance.is_finite() && options.newton_tolerance > 0.0) {
-        return Err(SiError::value("newton_tolerance must be positive"));
-    }
     if !(seed.tau.is_finite()
-        && seed.tau.abs() >= options.min_abs_tau
-        && (pair.period - seed.tau).abs() >= options.min_abs_tau)
+        && seed.tau.abs() >= min_abs_tau
+        && (period - seed.tau).abs() >= min_abs_tau)
     {
         return Err(SiError::value(
             "seed tau is too close to degenerate split 0 or beta*hbar",
         ));
     }
-
-    let layout = PanelLayout::new(
-        d,
-        options.elements_reactant,
-        options.elements_product,
-        options.degree,
-    )?;
-    let lref = LobattoRef::new(options.degree, options.extra_quad_nodes)?;
-    let n_var = layout.n_coord + 1;
-
-    // Initialize Lobatto DOFs linearly from `hop` to turning-point guess (bubbles = 0).
-    let mut z = vec![0.0_f64; n_var];
-    z[..d].copy_from_slice(&seed.hop);
     let tp0 = seed.turning_reactant.as_deref().unwrap_or(&seed.hop);
     let tp1 = seed.turning_product.as_deref().unwrap_or(&seed.hop);
     if tp0.len() != d || tp1.len() != d {
@@ -1553,6 +1578,10 @@ where
             "turning point seed length must match masses",
         ));
     }
+
+    let n_var = layout.n_coord + 1;
+    let mut z = vec![0.0_f64; n_var];
+    z[..d].copy_from_slice(&seed.hop);
     for (alpha, tp) in [(0usize, tp0), (1usize, tp1)] {
         let e_cnt = layout.elements[alpha];
         for v in 1..=e_cnt {
@@ -1564,142 +1593,532 @@ where
         }
     }
     z[layout.n_coord] = seed.tau;
+    Ok(z)
+}
 
-    let mut eg_evals = 0usize;
-    let mut h_evals = 0usize;
-    let mut iterations = 0usize;
-    let mut last_eval =
-        evaluate_two_panel_action(pair, layout, &lref, &z, true, &mut eg_evals, &mut h_evals)?;
+/// Project out a precomputed orthonormal rigid-body basis `Q_rig` (`n_coord x r`)
+/// from the Lobatto gradient, returning `(grad_proj, proj_inf, raw_inf, rig_inf, max_proj_idx)`.
+fn project_orbit_grad_with_basis(
+    layout: PanelLayout,
+    q_rig: Option<&Array2<f64>>,
+    grad: &[f64],
+) -> (Vec<f64>, f64, f64, f64, usize) {
+    let mut raw_inf = 0.0_f64;
+    let mut raw_max_idx = 0usize;
+    for (i, &v) in grad.iter().enumerate() {
+        if v.abs() > raw_inf {
+            raw_inf = v.abs();
+            raw_max_idx = i;
+        }
+    }
+    let Some(q_rig) = q_rig else {
+        return (grad.to_vec(), raw_inf, raw_inf, 0.0, raw_max_idx);
+    };
 
-    let mut grad_inf = last_eval
-        .grad
+    let nc = layout.n_coord;
+    let r = q_rig.ncols();
+    let mut rig_coeffs = vec![0.0_f64; r];
+    for c in 0..r {
+        let mut dot = 0.0;
+        for i in 0..nc {
+            dot += q_rig[[i, c]] * grad[i];
+        }
+        rig_coeffs[c] = dot;
+    }
+    let rig_inf = rig_coeffs.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+
+    let mut grad_proj = grad.to_vec();
+    let mut proj_inf = grad[nc].abs();
+    let mut max_proj_idx = nc;
+    for i in 0..nc {
+        let mut gi = grad[i];
+        for c in 0..r {
+            gi -= q_rig[[i, c]] * rig_coeffs[c];
+        }
+        grad_proj[i] = gi;
+        if gi.abs() > proj_inf {
+            proj_inf = gi.abs();
+            max_proj_idx = i;
+        }
+    }
+    (grad_proj, proj_inf, raw_inf, rig_inf, max_proj_idx)
+}
+
+/// Project out the global rigid-body modes `Q_rig(z)` from the Lobatto gradient
+/// when `free_cartesian` is enabled, returning `(grad_proj, proj_inf, raw_inf, rig_inf, max_proj_idx)`.
+///
+/// For rotationally and translationally invariant analytic potentials,
+/// `Q_rig^T grad == 0` to machine precision so `grad_proj == grad`. On finite
+/// DFT quadrature grids (which break rotational invariance by `~1e-5 Eh/bohr`),
+/// projecting `Q_rig` prevents artificial rigid-torque drift from polluting the
+/// line-search merit norm and stationarity criterion.
+fn project_orbit_grad(
+    layout: PanelLayout,
+    z: &[f64],
+    masses: &[f64],
+    free_cartesian: bool,
+    grad: &[f64],
+) -> Result<(Vec<f64>, f64, f64, f64, usize), SiError> {
+    if !free_cartesian {
+        return Ok(project_orbit_grad_with_basis(layout, None, grad));
+    }
+    let (q_rig, _) = build_orbit_rigid_basis(layout, z, masses)?;
+    Ok(project_orbit_grad_with_basis(layout, Some(&q_rig), grad))
+}
+
+/// Form the symmetric scaled and rigid-projected Hessian `P_0 (D H D) P_0`,
+/// where `D = diag(1, ..., 1, tau_scale)` rescales `tau` to dimensionless units
+/// and `P_0 = diag(I - Q_0 Q_0^T, 1)` projects out the affine rigid-body gauge.
+fn build_scaled_projected_hessian(
+    hmat: &Array2<f64>,
+    nc: usize,
+    tau_scale: f64,
+    q_fixed: Option<&Array2<f64>>,
+) -> Array2<f64> {
+    let mut a = hmat.clone();
+    for i in 0..nc {
+        a[[i, nc]] *= tau_scale;
+        a[[nc, i]] *= tau_scale;
+    }
+    a[[nc, nc]] *= tau_scale * tau_scale;
+
+    let Some(q) = q_fixed else {
+        return symmetrize(&a);
+    };
+    let r = q.ncols();
+    if r == 0 {
+        return symmetrize(&a);
+    }
+
+    // W = A_cc * Q (nc x r), M = Q^T * W (r x r), u = Q^T * A_{c,tau} (r).
+    let a_cc = a.slice(ndarray::s![..nc, ..nc]);
+    let w = gemm_dot2_nd(a_cc, q.view());
+    let m_mat = gemm_dot2_nd(q.t(), w.view());
+    let qw = gemm_dot2_nd(q.view(), w.t());
+    let qm = gemm_dot2_nd(q.view(), m_mat.view());
+    let qmq = gemm_dot2_nd(qm.view(), q.t());
+
+    for i in 0..nc {
+        for j in 0..nc {
+            a[[i, j]] = a[[i, j]] - qw[[i, j]] - qw[[j, i]] + qmq[[i, j]];
+        }
+    }
+    let mut u = vec![0.0_f64; r];
+    for c in 0..r {
+        let mut dot = 0.0;
+        for i in 0..nc {
+            dot += q[[i, c]] * a[[i, nc]];
+        }
+        u[c] = dot;
+    }
+    for i in 0..nc {
+        let mut corr = 0.0;
+        for c in 0..r {
+            corr += q[[i, c]] * u[c];
+        }
+        let v = a[[i, nc]] - corr;
+        a[[i, nc]] = v;
+        a[[nc, i]] = v;
+    }
+    symmetrize(&a)
+}
+
+/// Solve the exact trust-region Levenberg--Marquardt step
+/// `d_tilde(mu) = -sum_k [lam_k / (lam_k^2 + mu)] (v_k^T g_tilde) v_k`
+/// with `||d_tilde(mu)||_2 <= delta_tr` using the precomputed active eigenpairs
+/// `(lam_k, ck = v_k^T g_tilde, col_idx)`.
+///
+/// Returns `(mu, d_tilde, norm_d_tilde, predicted_reduction)`.
+fn solve_lm_trust_step(
+    active: &[(f64, f64, usize)],
+    evecs: &[f64],
+    n_var: usize,
+    delta_tr: f64,
+) -> (f64, Vec<f64>, f64, f64) {
+    let lam_max = active
         .iter()
-        .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+        .fold(0.0_f64, |acc, &(lam, _, _)| acc.max(lam.abs()));
+    let sing_floor = 1e-12 * lam_max.max(1.0);
 
-    while grad_inf > options.newton_tolerance && iterations < options.max_iterations {
+    let step_norm_at = |mu: f64| -> f64 {
+        let mut s2 = 0.0_f64;
+        for &(lam, ck, _) in active {
+            let denom = lam * lam + mu;
+            if denom > 0.0 {
+                let coeff = (lam * ck) / denom;
+                s2 += coeff * coeff;
+            }
+        }
+        s2.sqrt()
+    };
+
+    let pure_ok = active.iter().all(|&(lam, _, _)| lam.abs() > sing_floor);
+    let mu = if pure_ok {
+        let norm0 = step_norm_at(0.0);
+        if norm0.is_finite() && norm0 <= delta_tr {
+            0.0
+        } else {
+            let grad_phi_norm = active
+                .iter()
+                .map(|&(lam, ck, _)| (lam * ck).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            if !(grad_phi_norm.is_finite() && grad_phi_norm > 0.0) {
+                0.0
+            } else {
+                let mut hi = (grad_phi_norm / delta_tr).max(1e-30);
+                for _ in 0..80 {
+                    if step_norm_at(hi) <= delta_tr {
+                        break;
+                    }
+                    hi *= 4.0;
+                }
+                let mut lo = (1e-24 * lam_max * lam_max).min(hi * 1e-12).max(1e-300);
+                for _ in 0..80 {
+                    if step_norm_at(lo) >= delta_tr {
+                        break;
+                    }
+                    lo *= 0.01;
+                    if lo <= 1e-300 {
+                        break;
+                    }
+                }
+                for _ in 0..64 {
+                    let mid = (lo * hi).sqrt();
+                    if !(mid > lo && mid < hi) {
+                        break;
+                    }
+                    if step_norm_at(mid) > delta_tr {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                hi
+            }
+        }
+    } else {
+        let grad_phi_norm = active
+            .iter()
+            .map(|&(lam, ck, _)| (lam * ck).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if !(grad_phi_norm.is_finite() && grad_phi_norm > 0.0) {
+            1.0
+        } else {
+            let mut hi = (grad_phi_norm / delta_tr).max(1e-30);
+            for _ in 0..80 {
+                if step_norm_at(hi) <= delta_tr {
+                    break;
+                }
+                hi *= 4.0;
+            }
+            let mut lo = (1e-18 * lam_max * lam_max).min(hi * 1e-12).max(1e-300);
+            for _ in 0..80 {
+                if step_norm_at(lo) >= delta_tr {
+                    break;
+                }
+                lo *= 0.01;
+                if lo <= 1e-300 {
+                    break;
+                }
+            }
+            for _ in 0..64 {
+                let mid = (lo * hi).sqrt();
+                if !(mid > lo && mid < hi) {
+                    break;
+                }
+                if step_norm_at(mid) > delta_tr {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            hi
+        }
+    };
+
+    let mut d_tilde = vec![0.0_f64; n_var];
+    let mut pred = 0.0_f64;
+    let mut norm2_sq = 0.0_f64;
+    for &(lam, ck, col) in active {
+        let l2 = lam * lam;
+        let denom = l2 + mu;
+        if denom <= 0.0 {
+            continue;
+        }
+        let coeff = -(lam * ck) / denom;
+        norm2_sq += coeff * coeff;
+        // Exact cancellation-free predicted reduction: 0.5 * ck^2 * (1 - (mu / (l2 + mu))^2)
+        // = 0.5 * ck^2 * l2 * (l2 + 2*mu) / (l2 + mu)^2.
+        pred += 0.5 * ck * ck * l2 * (l2 + 2.0 * mu) / (denom * denom);
+        for row in 0..n_var {
+            d_tilde[row] += coeff * evecs[row * n_var + col];
+        }
+    }
+    (mu, d_tilde, norm2_sq.sqrt(), pred)
+}
+
+/// Core scaled Levenberg--Marquardt trust-region Newton solver on the two-panel
+/// Lobatto action.
+///
+/// Rescales `tau` by `B = pair.period` to remove `O(B^2)` coordinate-vs-time
+/// ill-conditioning, fixes an affine rigid-body gauge `Q_0 = Q_rig(z_init)` when
+/// `free_cartesian` is true so `P_0 H P_0` is the exact symmetric Jacobian of
+/// `P_0 grad S(z)` (even on non-rotationally-invariant Cartesian-prior surrogates),
+/// and uses spectral Levenberg--Marquardt trust-region damping so indefinite
+/// saddle Hessians cross near-singular manifolds (`det H = 0`) cleanly while
+/// preserving exact quadratic Newton convergence (`mu = 0`) near the solution.
+#[allow(clippy::too_many_arguments)]
+fn run_two_panel_newton<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    layout: PanelLayout,
+    lref: &LobattoRef,
+    z: &mut [f64],
+    tol: f64,
+    max_iterations: usize,
+    free_cartesian: bool,
+    min_abs_tau: f64,
+    trace_tag: Option<&str>,
+    eg_evals: &mut usize,
+    h_evals: &mut usize,
+) -> Result<(ActionEval, usize, f64), SiError> {
+    let nc = layout.n_coord;
+    let n_var = nc + 1;
+    let tau_scale = pair.period.abs().max(1.0);
+    let mut q_fixed = if free_cartesian {
+        let (q, _) = build_orbit_rigid_basis(layout, z, &pair.masses)?;
+        Some(q)
+    } else {
+        None
+    };
+    let mut gauge_refreshed = false;
+
+    let mut iterations = 0usize;
+    let mut last_eval = evaluate_two_panel_action(pair, layout, lref, z, true, eg_evals, h_evals)?;
+    let (mut cur_grad_proj, mut grad_inf, init_raw_inf, init_rig_inf, init_max_idx) =
+        project_orbit_grad_with_basis(layout, q_fixed.as_ref(), &last_eval.grad);
+
+    if let Some(tag) = trace_tag {
+        eprintln!(
+            "[{tag}] init n_coord={nc} tau/B={:.5} S={:.6} |gp|_inf={grad_inf:.3e} |g|_inf={init_raw_inf:.3e} |gr|_inf={init_rig_inf:.3e} g_tau={:.3e} max_i={init_max_idx}",
+            z[nc] / pair.period,
+            last_eval.action,
+            last_eval.grad[nc]
+        );
+    }
+
+    let delta_max = if free_cartesian { 8.0_f64 } else { 64.0_f64 };
+    let mut delta_tr = if free_cartesian { 1.5_f64 } else { 4.0_f64 };
+
+    while grad_inf > tol && iterations < max_iterations {
         let hmat = last_eval
             .hess
             .as_ref()
             .ok_or_else(|| SiError::runtime("missing Newton Hessian"))?;
 
-        // Solve bordered Newton step (projecting global rigid modes when free_cartesian).
-        let step: Vec<f64> = if options.free_cartesian {
-            let (q_rig, r) = build_orbit_rigid_basis(layout, &z, &pair.masses)?;
-            let m = n_var + r;
-            let mut aug = Array2::<f64>::zeros((m, m));
-            aug.slice_mut(ndarray::s![..n_var, ..n_var]).assign(hmat);
-            aug.slice_mut(ndarray::s![..layout.n_coord, n_var..])
-                .assign(&q_rig);
-            aug.slice_mut(ndarray::s![n_var.., ..layout.n_coord])
-                .assign(&q_rig.t());
-            let mut rhs = vec![0.0_f64; m];
-            for i in 0..n_var {
-                rhs[i] = -last_eval.grad[i];
-            }
-            let sol = linalg::solve(&row_major(&aug), m, &rhs)?;
-            sol[..n_var].to_vec()
-        } else {
-            let rhs: Vec<f64> = last_eval.grad.iter().map(|v| -*v).collect();
-            linalg::solve(&row_major(hmat), n_var, &rhs)?
-        };
+        // Build scaled projected Hessian H_tilde_P = P_0 (D H D) P_0 and its eigendecomposition.
+        let h_tilde_p = build_scaled_projected_hessian(hmat, nc, tau_scale, q_fixed.as_ref());
+        let (evals, evecs) = linalg::eigh(&row_major(&h_tilde_p), n_var)?;
 
-        // Backtracking line search on residual 2-norm `||grad S||_2` (valid for indefinite saddles/inverted regime).
-        let cur_norm2 = blue_norm2(&last_eval.grad);
-        let mut alpha_ls = 1.0_f64;
-        // Clamp initial step if it would cross tau = 0 or tau = period dangerously.
-        let dtau = step[layout.n_coord];
-        if dtau.abs() > 0.45 * pair.period {
-            alpha_ls = (0.45 * pair.period) / dtau.abs();
-        }
-        if options.free_cartesian {
-            let max_coord_step = step[..layout.n_coord]
-                .iter()
-                .fold(0.0_f64, |acc, v| acc.max(v.abs()));
-            if max_coord_step > 0.45 {
-                alpha_ls = alpha_ls.min(0.45 / max_coord_step);
+        // Scaled projected gradient g_tilde = D * cur_grad_proj.
+        let mut g_tilde = cur_grad_proj.clone();
+        g_tilde[nc] *= tau_scale;
+        let cur_norm2 = blue_norm2(&g_tilde);
+
+        // Identify active (non-rigid) eigenmodes and project g_tilde onto them.
+        let mut active: Vec<(f64, f64, usize)> = Vec::with_capacity(n_var);
+        for (col, &lam) in evals.iter().enumerate() {
+            if let Some(ref q) = q_fixed {
+                let r = q.ncols();
+                let mut overlap_sq = 0.0_f64;
+                for c in 0..r {
+                    let mut dot = 0.0;
+                    for row in 0..nc {
+                        dot += q[[row, c]] * evecs[row * n_var + col];
+                    }
+                    overlap_sq += dot * dot;
+                }
+                if overlap_sq > 0.5 {
+                    continue;
+                }
             }
+            let mut ck = 0.0_f64;
+            for row in 0..n_var {
+                ck += evecs[row * n_var + col] * g_tilde[row];
+            }
+            active.push((lam, ck, col));
         }
-        let alpha_cap = alpha_ls;
+
+        let grad_phi_norm = active
+            .iter()
+            .map(|&(lam, ck, _)| (lam * ck).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if !(grad_phi_norm.is_finite() && grad_phi_norm > 1e-30 * cur_norm2.max(1.0)) {
+            if let Some(tag) = trace_tag {
+                eprintln!(
+                    "[{tag}] stopping at it={iterations}: ||H_P g_tilde||={grad_phi_norm:.3e} (singular merit minimum)"
+                );
+            }
+            break;
+        }
+
         let mut accepted = false;
-        let mut next_z = z.clone();
-        for _ in 0..24 {
-            for i in 0..n_var {
-                next_z[i] = z[i] + alpha_ls * step[i];
+        let mut next_z = z.to_vec();
+        let mut tr_tries = 0usize;
+        let mut last_mu = 0.0_f64;
+        let mut last_rho = f64::NAN;
+        let mut last_trial_n2 = f64::NAN;
+        let mut last_max_coord_step = 0.0_f64;
+        let mut last_dtau = 0.0_f64;
+
+        for _ in 0..20 {
+            let (mu, d_tilde, step_tilde_norm, pred) =
+                solve_lm_trust_step(&active, &evecs, n_var, delta_tr);
+            last_mu = mu;
+
+            let mut step = d_tilde;
+            step[nc] *= tau_scale;
+            if let Some(ref q) = q_fixed {
+                let r = q.ncols();
+                for c in 0..r {
+                    let mut dot = 0.0;
+                    for i in 0..nc {
+                        dot += q[[i, c]] * step[i];
+                    }
+                    for i in 0..nc {
+                        step[i] -= q[[i, c]] * dot;
+                    }
+                }
             }
-            let next_tau = next_z[layout.n_coord];
-            if next_tau.abs() < options.min_abs_tau
-                || (pair.period - next_tau).abs() < options.min_abs_tau
+
+            let dtau = step[nc];
+            let max_coord_step = step[..nc].iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+            last_max_coord_step = max_coord_step;
+            last_dtau = dtau;
+
+            for i in 0..n_var {
+                next_z[i] = z[i] + step[i];
+            }
+            let next_tau = next_z[nc];
+            if dtau.abs() > 0.45 * pair.period
+                || next_tau.abs() < min_abs_tau
+                || (pair.period - next_tau).abs() < min_abs_tau
+                || (free_cartesian && max_coord_step > 0.75)
             {
-                alpha_ls *= 0.5;
+                delta_tr = (0.5 * step_tilde_norm.min(delta_tr)).max(1e-12);
                 continue;
             }
-            let trial = evaluate_two_panel_action(
-                pair,
-                layout,
-                &lref,
-                &next_z,
-                false,
-                &mut eg_evals,
-                &mut h_evals,
-            )?;
-            let trial_norm2 = blue_norm2(&trial.grad);
-            if trial_norm2.is_finite()
-                && (trial_norm2 < (1.0 - 1e-4 * alpha_ls) * cur_norm2
-                    || trial_norm2 < options.newton_tolerance)
+
+            tr_tries += 1;
+            let trial =
+                evaluate_two_panel_action(pair, layout, lref, &next_z, false, eg_evals, h_evals)?;
+            let (trial_grad_proj, trial_proj_inf, _, _, _) =
+                project_orbit_grad_with_basis(layout, q_fixed.as_ref(), &trial.grad);
+            let mut trial_g_tilde = trial_grad_proj;
+            trial_g_tilde[nc] *= tau_scale;
+            let trial_norm2 = blue_norm2(&trial_g_tilde);
+            last_trial_n2 = trial_norm2;
+
+            let actual = 0.5 * (cur_norm2 * cur_norm2 - trial_norm2 * trial_norm2);
+            let rho = if pred > 0.0 {
+                actual / pred
+            } else if trial_norm2 < cur_norm2 {
+                1.0
+            } else {
+                -1.0
+            };
+            last_rho = rho;
+
+            if trial_norm2.is_finite() && (rho > 1e-4 || trial_proj_inf <= tol || trial_norm2 < tol)
             {
-                z = next_z;
+                z.copy_from_slice(&next_z);
+                if rho > 0.75 && mu > 0.0 {
+                    delta_tr = (2.0 * delta_tr).min(delta_max);
+                } else if rho < 0.25 {
+                    delta_tr = (0.5 * step_tilde_norm.min(delta_tr)).max(1e-12);
+                }
                 accepted = true;
                 break;
             }
-            alpha_ls *= 0.5;
-        }
-        if !accepted {
-            // Take a capped, tau-guarded damped step to escape flat residual plateaus.
-            let mut damp = 0.125 * alpha_cap;
-            let mut damped_ok = false;
-            for _ in 0..20 {
-                let next_tau = z[layout.n_coord] + damp * step[layout.n_coord];
-                if next_tau.abs() >= options.min_abs_tau
-                    && (pair.period - next_tau).abs() >= options.min_abs_tau
-                {
-                    for i in 0..n_var {
-                        z[i] += damp * step[i];
-                    }
-                    damped_ok = true;
-                    break;
-                }
-                damp *= 0.5;
-            }
-            if !damped_ok {
+            delta_tr = (0.25 * step_tilde_norm.min(delta_tr)).max(1e-12);
+            if delta_tr <= 1e-12 {
                 break;
             }
         }
+
+        if !accepted {
+            if let Some(tag) = trace_tag {
+                eprintln!(
+                    "[{tag}] it={} TR rejected (tries={tr_tries}, mu={last_mu:.2e}, delta={delta_tr:.2e}, rho={last_rho:.2e}, n2={cur_norm2:.3e}->{last_trial_n2:.3e}); stopping",
+                    iterations + 1
+                );
+            }
+            break;
+        }
+
         iterations += 1;
-        last_eval =
-            evaluate_two_panel_action(pair, layout, &lref, &z, true, &mut eg_evals, &mut h_evals)?;
-        grad_inf = last_eval
-            .grad
-            .iter()
-            .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+        last_eval = evaluate_two_panel_action(pair, layout, lref, z, true, eg_evals, h_evals)?;
+        let (proj_vec, proj_inf, raw_inf, rig_inf, max_idx) =
+            project_orbit_grad_with_basis(layout, q_fixed.as_ref(), &last_eval.grad);
+        cur_grad_proj = proj_vec;
+        grad_inf = proj_inf;
+        if let Some(tag) = trace_tag {
+            eprintln!(
+                "[{tag}] it={iterations:2} tr={tr_tries:2} mu={last_mu:.2e} d={delta_tr:.2e} rho={last_rho:+.2} |step|={last_max_coord_step:.3e} dtau={last_dtau:.3e} n2={cur_norm2:.3e}->{last_trial_n2:.3e} | tau/B={:.5} S={:.6} |gp|={grad_inf:.3e} |g|={raw_inf:.3e} |gr|={rig_inf:.3e} gt={:.3e} max_i={max_idx} eg={}",
+                z[nc] / pair.period,
+                last_eval.action,
+                last_eval.grad[nc],
+                *eg_evals
+            );
+        }
+        if free_cartesian && grad_inf <= tol && !gauge_refreshed && iterations < max_iterations {
+            let (q_live, _) = build_orbit_rigid_basis(layout, z, &pair.masses)?;
+            let (live_vec, live_inf, _, _, _) =
+                project_orbit_grad_with_basis(layout, Some(&q_live), &last_eval.grad);
+            q_fixed = Some(q_live);
+            cur_grad_proj = live_vec;
+            grad_inf = live_inf;
+            gauge_refreshed = true;
+        }
     }
 
-    if !grad_inf.is_finite() || grad_inf > 10.0 * options.newton_tolerance.max(1e-10) {
-        return Err(SiError::runtime(format!(
-            "two-panel Lobatto golden-rule Newton did not converge (||grad||_inf = {grad_inf:.3e} after {iterations} iters)"
-        )));
+    if free_cartesian {
+        let (_, live_inf, _, _, _) =
+            project_orbit_grad(layout, z, &pair.masses, true, &last_eval.grad)?;
+        grad_inf = live_inf;
     }
+
+    Ok((last_eval, iterations, grad_inf))
+}
+
+/// Assemble the exact `d^2 S / d tau^2`, two-panel log-scaled DtN fluctuation
+/// determinant, reactant partition function, and rate at a converged orbit `z`.
+#[allow(clippy::too_many_arguments)]
+fn finalize_golden_rule_rate<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    layout: PanelLayout,
+    lref: &LobattoRef,
+    seed: &LobattoGoldenSeed,
+    options: &LobattoGoldenOptions,
+    z: &[f64],
+    true_action: f64,
+    hmat: &Array2<f64>,
+    iterations: usize,
+    grad_inf: f64,
+    mut eg_evals: usize,
+    mut h_evals: usize,
+) -> Result<LobattoGoldenRate, SiError> {
+    let d = layout.dim;
+    let nc = layout.n_coord;
 
     // Compute exact total derivative `d^2 S / d tau^2` via bordered Schur complement of `H`.
-    let hmat = last_eval
-        .hess
-        .as_ref()
-        .ok_or_else(|| SiError::runtime("missing final Hessian for d2S/dtau2"))?;
-    let nc = layout.n_coord;
     let h_cc = hmat.slice(ndarray::s![..nc, ..nc]).to_owned();
     let h_ct: Vec<f64> = (0..nc).map(|i| hmat[[i, nc]]).collect();
     let h_tt = hmat[[nc, nc]];
     let u_vec: Vec<f64> = if options.free_cartesian {
-        let (q_rig, r) = build_orbit_rigid_basis(layout, &z, &pair.masses)?;
+        let (q_rig, r) = build_orbit_rigid_basis(layout, z, &pair.masses)?;
         let m = nc + r;
         let mut aug = Array2::<f64>::zeros((m, m));
         aug.slice_mut(ndarray::s![..nc, ..nc]).assign(&h_cc);
@@ -1727,8 +2146,8 @@ where
     let dtn_res = two_panel_diabatic_dtn_refined(
         pair,
         layout,
-        &lref,
-        &z,
+        lref,
+        z,
         options.free_cartesian,
         options.dtn_subdivide_per_element.max(1),
         options.dtn_degree_override.unwrap_or(options.degree),
@@ -1791,7 +2210,7 @@ where
         2.0 * (delta.abs() / pair.hbar).ln(),
         -0.5 * (-tau_curvature).ln(),
         dtn.log_prefactor_ratio,
-        -last_eval.action / pair.hbar,
+        -true_action / pair.hbar,
     ]);
     let log_rate = log_rate_times_zr - log_partition;
 
@@ -1836,7 +2255,7 @@ where
         log_rate,
         rate_times_zr: log_rate_times_zr.exp(),
         log_rate_times_zr,
-        action: last_eval.action,
+        action: true_action,
         tau: tau_star,
         tau_curvature,
         hop,
@@ -1844,6 +2263,7 @@ where
         turning_product,
         path_reactant,
         path_product,
+        dofs: z.to_vec(),
         log_partition,
         dtn,
         iterations,
@@ -1851,6 +2271,435 @@ where
         energy_grad_evals: eg_evals,
         hessian_evals: h_evals,
     })
+}
+
+/// Solve the golden-rule nonadiabatic instanton on two folded Gauss--Lobatto
+/// spectral-element panels and compute the exact rate via the log-scaled
+/// two-panel DtN determinant.
+pub fn lobatto_golden_rule_rate<R, P>(
+    pair: &mut DiabaticPair<R, P>,
+    seed: &LobattoGoldenSeed,
+    options: &LobattoGoldenOptions,
+) -> Result<LobattoGoldenRate, SiError>
+where
+    R: Pes,
+    P: Pes,
+{
+    let d = pair.masses.len();
+    if !(options.newton_tolerance.is_finite() && options.newton_tolerance > 0.0) {
+        return Err(SiError::value("newton_tolerance must be positive"));
+    }
+
+    let layout = PanelLayout::new(
+        d,
+        options.elements_reactant,
+        options.elements_product,
+        options.degree,
+    )?;
+    let lref = LobattoRef::new(options.degree, options.extra_quad_nodes)?;
+    let mut z = init_lobatto_vector(layout, seed, pair.period, options.min_abs_tau)?;
+
+    let trace = std::env::var_os("SI_TRACE_LOBATTO").is_some();
+    let trace_tag = if trace { Some("lobatto") } else { None };
+    let mut eg_evals = 0usize;
+    let mut h_evals = 0usize;
+    let (last_eval, iterations, grad_inf) = run_two_panel_newton(
+        pair,
+        layout,
+        &lref,
+        &mut z,
+        options.newton_tolerance,
+        options.max_iterations,
+        options.free_cartesian,
+        options.min_abs_tau,
+        trace_tag,
+        &mut eg_evals,
+        &mut h_evals,
+    )?;
+
+    if !grad_inf.is_finite() || grad_inf > 10.0 * options.newton_tolerance.max(1e-10) {
+        return Err(SiError::runtime(format!(
+            "two-panel Lobatto golden-rule Newton did not converge (||grad_proj||_inf = {grad_inf:.3e} after {iterations} iters)"
+        )));
+    }
+
+    let hmat = last_eval
+        .hess
+        .as_ref()
+        .ok_or_else(|| SiError::runtime("missing final Hessian for d2S/dtau2"))?;
+
+    finalize_golden_rule_rate(
+        pair,
+        layout,
+        &lref,
+        seed,
+        options,
+        &z,
+        last_eval.action,
+        hmat,
+        iterations,
+        grad_inf,
+        eg_evals,
+        h_evals,
+    )
+}
+
+/// Solve the golden-rule nonadiabatic instanton with a surrogate-first outer
+/// loop: each pass solves the two-panel Lobatto Newton problem to tight
+/// tolerance on the smooth GP surrogate (`Phase::Surrogate`, zero oracle calls),
+/// then evaluates one batched `Phase::Orbit` pass on the true surfaces to fold
+/// all quadrature points into the surrogates and check the true rigid-projected
+/// stationarity residual.
+///
+/// The final action `S` is always evaluated from the true oracle (`Phase::Orbit`),
+/// while `d^2 S / d tau^2` and the refined DtN fluctuation determinant use the
+/// trained surrogate Hessians when `options.base.dtn_use_surrogate_phase` is true.
+pub fn lobatto_golden_rule_surrogate_rate<R, P>(
+    pair: &mut DiabaticPair<R, P>,
+    seed: &LobattoGoldenSeed,
+    options: &LobattoSurrogateOptions,
+) -> Result<LobattoGoldenRate, SiError>
+where
+    R: Pes,
+    P: Pes,
+{
+    let base = &options.base;
+    let d = pair.masses.len();
+    if !(base.newton_tolerance.is_finite() && base.newton_tolerance > 0.0) {
+        return Err(SiError::value("newton_tolerance must be positive"));
+    }
+    if options.max_surrogate_passes == 0 {
+        return Err(SiError::value("max_surrogate_passes must be at least 1"));
+    }
+    if !(options.surrogate_tolerance.is_finite() && options.surrogate_tolerance > 0.0) {
+        return Err(SiError::value("surrogate_tolerance must be positive"));
+    }
+    if !(options.max_pass_coord_step.is_finite() && options.max_pass_coord_step > 0.0) {
+        return Err(SiError::value("max_pass_coord_step must be positive"));
+    }
+
+    let layout = PanelLayout::new(
+        d,
+        base.elements_reactant,
+        base.elements_product,
+        base.degree,
+    )?;
+    let lref = LobattoRef::new(base.degree, base.extra_quad_nodes)?;
+    let z0 = init_lobatto_vector(layout, seed, pair.period, base.min_abs_tau)?;
+
+    let trace = std::env::var_os("SI_TRACE_LOBATTO").is_some();
+    let tol_true = base.newton_tolerance;
+    let mut eg_evals = 0usize;
+    let mut h_evals = 0usize;
+
+    // Pass 0: evaluate true oracle once at the initial orbit seed in one batch
+    // so both surrogates immediately see the true anharmonic profile along the
+    // initial panels (and warm-started orbits already at tolerance finish in 0 passes).
+    pair.reactant.set_phase(Phase::Orbit);
+    pair.product.set_phase(Phase::Orbit);
+    let eval0 =
+        evaluate_two_panel_action(pair, layout, &lref, &z0, false, &mut eg_evals, &mut h_evals)?;
+    let (_, proj_inf0, raw_inf0, rig_inf0, max_idx0) =
+        project_orbit_grad(layout, &z0, &pair.masses, base.free_cartesian, &eval0.grad)?;
+
+    if trace {
+        eprintln!(
+            "[lobatto-surr] seed tau/B={:.5} S={:.6} |gp|={proj_inf0:.3e} |g|={raw_inf0:.3e} |gr|={rig_inf0:.3e} gt={:.3e} max_i={max_idx0} eg={eg_evals}",
+            z0[layout.n_coord] / pair.period,
+            eval0.action,
+            eval0.grad[layout.n_coord]
+        );
+    }
+
+    let mut best_z = z0;
+    let mut best_action = eval0.action;
+    let mut best_proj_inf = proj_inf0;
+    let mut final_hmat: Option<Array2<f64>> = None;
+    let mut outer_iters = 0usize;
+    let mut stalled_passes = 0usize;
+    let mut pass_step_cap = options.max_pass_coord_step;
+
+    if best_proj_inf > tol_true {
+        for pass in 1..=options.max_surrogate_passes {
+            pair.reactant.set_phase(Phase::Surrogate);
+            pair.product.set_phase(Phase::Surrogate);
+            let mut z_cand = best_z.clone();
+            let mut surr_eg = 0usize;
+            let mut surr_h = 0usize;
+            let surr_tag = if std::env::var_os("SI_TRACE_SURR").is_some() {
+                Some("surr")
+            } else {
+                None
+            };
+            let surr_res = run_two_panel_newton(
+                pair,
+                layout,
+                &lref,
+                &mut z_cand,
+                options.surrogate_tolerance,
+                options.surrogate_max_iterations,
+                base.free_cartesian,
+                base.min_abs_tau,
+                surr_tag,
+                &mut surr_eg,
+                &mut surr_h,
+            );
+            let (surr_iters, surr_grad) = match surr_res {
+                Ok((_, it, g)) => (it, g),
+                Err(e) => {
+                    if trace {
+                        eprintln!("[lobatto-surr] pass={pass} surrogate solve failed ({e}); stopping surrogate loop");
+                    }
+                    break;
+                }
+            };
+
+            // Adaptive trust-region cap per outer pass to keep oracle queries physical.
+            let mut dx_max = 0.0_f64;
+            for i in 0..layout.n_coord {
+                dx_max = dx_max.max((z_cand[i] - best_z[i]).abs());
+            }
+            let dtau = z_cand[layout.n_coord] - best_z[layout.n_coord];
+            let mut scale = 1.0_f64;
+            if dx_max > pass_step_cap {
+                scale = scale.min(pass_step_cap / dx_max);
+            }
+            if dtau.abs() > 0.35 * pair.period {
+                scale = scale.min((0.35 * pair.period) / dtau.abs());
+            }
+            if scale < 1.0 {
+                for i in 0..=layout.n_coord {
+                    z_cand[i] = best_z[i] + scale * (z_cand[i] - best_z[i]);
+                }
+            }
+            // Ensure tau remains strictly away from degenerate endpoints.
+            let tau_cand = z_cand[layout.n_coord];
+            if tau_cand.abs() < base.min_abs_tau
+                || (pair.period - tau_cand).abs() < base.min_abs_tau
+            {
+                z_cand[layout.n_coord] = best_z[layout.n_coord];
+            }
+
+            // One batched true-oracle evaluation teaches both GPs and measures
+            // the exact true rigid-projected gradient at `z_cand`.
+            pair.reactant.set_phase(Phase::Orbit);
+            pair.product.set_phase(Phase::Orbit);
+            let true_eval = evaluate_two_panel_action(
+                pair,
+                layout,
+                &lref,
+                &z_cand,
+                false,
+                &mut eg_evals,
+                &mut h_evals,
+            )?;
+            let (_, proj_inf, raw_inf, rig_inf, max_idx) = project_orbit_grad(
+                layout,
+                &z_cand,
+                &pair.masses,
+                base.free_cartesian,
+                &true_eval.grad,
+            )?;
+            outer_iters += 1;
+
+            if trace {
+                eprintln!(
+                    "[lobatto-surr] pass={pass:2} surr_it={surr_iters:2} |g_s|={surr_grad:.2e} |dx|={dx_max:.3e} scale={scale:.2} | tau/B={:.5} S={:.6} |gp|={proj_inf:.3e} |g|={raw_inf:.3e} |gr|={rig_inf:.3e} gt={:.3e} max_i={max_idx} eg={eg_evals}",
+                    z_cand[layout.n_coord] / pair.period,
+                    true_eval.action,
+                    true_eval.grad[layout.n_coord]
+                );
+            }
+
+            if proj_inf < best_proj_inf {
+                let improved_enough = proj_inf <= options.stall_ratio * best_proj_inf;
+                best_z = z_cand;
+                best_action = true_eval.action;
+                best_proj_inf = proj_inf;
+                pass_step_cap = (1.5 * pass_step_cap).min(options.max_pass_coord_step);
+                stalled_passes = if improved_enough {
+                    0
+                } else {
+                    stalled_passes + 1
+                };
+            } else {
+                pass_step_cap = (0.5 * pass_step_cap).max(0.08);
+                stalled_passes += 1;
+            }
+
+            if best_proj_inf <= tol_true {
+                break;
+            }
+            if stalled_passes >= 3 {
+                if trace {
+                    eprintln!(
+                        "[lobatto-surr] stalled after pass {pass} at |gp|={best_proj_inf:.3e} (tol={tol_true:.3e})"
+                    );
+                }
+                break;
+            }
+        }
+    }
+
+    // Optional direct Phase::Orbit fallback steps starting from the best orbit.
+    if best_proj_inf > tol_true && options.direct_fallback_iterations > 0 {
+        pair.reactant.set_phase(Phase::Orbit);
+        pair.product.set_phase(Phase::Orbit);
+        let mut z_fb = best_z.clone();
+        let fb_tag = if trace { Some("lobatto-fb") } else { None };
+        let (fb_eval, fb_iters, fb_proj_inf) = run_two_panel_newton(
+            pair,
+            layout,
+            &lref,
+            &mut z_fb,
+            tol_true,
+            options.direct_fallback_iterations,
+            base.free_cartesian,
+            base.min_abs_tau,
+            fb_tag,
+            &mut eg_evals,
+            &mut h_evals,
+        )?;
+        outer_iters += fb_iters;
+        if fb_proj_inf < best_proj_inf {
+            best_z = z_fb;
+            best_action = fb_eval.action;
+            best_proj_inf = fb_proj_inf;
+            final_hmat = fb_eval.hess;
+        }
+    }
+
+    if !best_proj_inf.is_finite() || best_proj_inf > 10.0 * tol_true.max(1e-10) {
+        return Err(SiError::runtime(format!(
+            "two-panel Lobatto golden-rule surrogate solver did not converge (||grad_proj||_inf = {best_proj_inf:.3e} after {outer_iters} outer passes)"
+        )));
+    }
+
+    // Obtain final Hessian for exact `d^2 S / d tau^2` while keeping `best_action`
+    // from the true oracle evaluation.
+    let hmat = match final_hmat {
+        Some(h) => h,
+        None => {
+            if base.dtn_use_surrogate_phase {
+                pair.reactant.set_phase(Phase::Surrogate);
+                pair.product.set_phase(Phase::Surrogate);
+            } else {
+                pair.reactant.set_phase(Phase::Orbit);
+                pair.product.set_phase(Phase::Orbit);
+            }
+            let mut dummy_eg = 0usize;
+            let eval_h_res = evaluate_two_panel_action(
+                pair,
+                layout,
+                &lref,
+                &best_z,
+                true,
+                if base.dtn_use_surrogate_phase {
+                    &mut dummy_eg
+                } else {
+                    &mut eg_evals
+                },
+                &mut h_evals,
+            );
+            pair.reactant.set_phase(Phase::Orbit);
+            pair.product.set_phase(Phase::Orbit);
+            eval_h_res?
+                .hess
+                .ok_or_else(|| SiError::runtime("missing final Hessian for d2S/dtau2"))?
+        }
+    };
+
+    finalize_golden_rule_rate(
+        pair,
+        layout,
+        &lref,
+        seed,
+        base,
+        &best_z,
+        best_action,
+        &hmat,
+        outer_iters,
+        best_proj_inf,
+        eg_evals,
+        h_evals,
+    )
+}
+
+/// Re-evaluate the exact bordered Schur `d^2 S / d tau^2` and refined two-panel
+/// DtN prefactor on an already-converged orbit `prev` using an updated curvature
+/// model in `pair` (for example after re-anchoring a diabatic GP at the converged
+/// corner-cut hop `x_hop`), preserving the exact converged true action `prev.action`
+/// and consuming zero additional oracle energy/gradient calls when
+/// `options.dtn_use_surrogate_phase` is enabled.
+pub fn lobatto_golden_rule_reeval_rate<R, P>(
+    pair: &mut DiabaticPair<R, P>,
+    seed: &LobattoGoldenSeed,
+    options: &LobattoGoldenOptions,
+    prev: &LobattoGoldenRate,
+) -> Result<LobattoGoldenRate, SiError>
+where
+    R: Pes,
+    P: Pes,
+{
+    let d = pair.masses.len();
+    let layout = PanelLayout::new(
+        d,
+        options.elements_reactant,
+        options.elements_product,
+        options.degree,
+    )?;
+    if prev.dofs.len() != layout.n_coord + 1 {
+        return Err(SiError::value(format!(
+            "lobatto_golden_rule_reeval_rate: dof length {} != expected {}",
+            prev.dofs.len(),
+            layout.n_coord + 1
+        )));
+    }
+    let lref = LobattoRef::new(options.degree, options.extra_quad_nodes)?;
+    let mut eg_evals = prev.energy_grad_evals;
+    let mut h_evals = prev.hessian_evals;
+
+    if options.dtn_use_surrogate_phase {
+        pair.reactant.set_phase(Phase::Surrogate);
+        pair.product.set_phase(Phase::Surrogate);
+    } else {
+        pair.reactant.set_phase(Phase::Orbit);
+        pair.product.set_phase(Phase::Orbit);
+    }
+    let mut dummy_eg = 0usize;
+    let eval_h_res = evaluate_two_panel_action(
+        pair,
+        layout,
+        &lref,
+        &prev.dofs,
+        true,
+        if options.dtn_use_surrogate_phase {
+            &mut dummy_eg
+        } else {
+            &mut eg_evals
+        },
+        &mut h_evals,
+    );
+    pair.reactant.set_phase(Phase::Orbit);
+    pair.product.set_phase(Phase::Orbit);
+    let hmat = eval_h_res?
+        .hess
+        .ok_or_else(|| SiError::runtime("missing final Hessian for d2S/dtau2"))?;
+
+    finalize_golden_rule_rate(
+        pair,
+        layout,
+        &lref,
+        seed,
+        options,
+        &prev.dofs,
+        prev.action,
+        &hmat,
+        prev.iterations,
+        prev.gradient_norm,
+        eg_evals,
+        h_evals,
+    )
 }
 
 /// Exact multidimensional NA-TST and Weak-Coupling (Airy / crossed-linear)
@@ -3156,5 +4005,185 @@ mod tests {
             "coupling_field rate mismatch: rel={rel:.3e} got={} expected={expected}",
             got.rate
         );
+    }
+
+    #[test]
+    fn project_orbit_grad_removes_rigid_torque_noise() {
+        let masses = vec![12.0, 12.0, 12.0, 16.0, 16.0, 16.0, 1.0, 1.0, 1.0];
+        let layout = PanelLayout::new(9, 1, 1, 4).expect("layout");
+        let mut z = vec![0.0_f64; layout.n_coord + 1];
+        // Non-collinear 3-atom geometry at every vertex, small bubbles.
+        let geom = [0.0, 0.0, 0.0, 2.2, 0.0, 0.0, 0.6, 1.9, 0.3];
+        z[..9].copy_from_slice(&geom);
+        for alpha in 0..2 {
+            let off = layout.vertex_offset(alpha, 1);
+            for a in 0..9 {
+                z[off + a] = geom[a] + if alpha == 0 { 0.05 } else { -0.05 } * ((a % 3) as f64);
+            }
+        }
+        z[layout.n_coord] = 2.0;
+
+        let (q_rig, r) = build_orbit_rigid_basis(layout, &z, &masses).expect("rigid basis");
+        assert_eq!(r, 6);
+        let mut grad = vec![0.0_f64; layout.n_coord + 1];
+        let coeffs = [1.5e-2, -2.0e-2, 0.8e-2, 3.1e-2, -1.2e-2, 0.5e-2];
+        for i in 0..layout.n_coord {
+            for c in 0..r {
+                grad[i] += q_rig[[i, c]] * coeffs[c];
+            }
+        }
+
+        let (_, proj_inf, raw_inf, rig_inf, _) =
+            project_orbit_grad(layout, &z, &masses, true, &grad).expect("project");
+        assert!(raw_inf > 1e-3, "expected nonzero rigid gradient");
+        assert!((rig_inf - 3.1e-2).abs() < 1e-12, "rig_inf={rig_inf:.3e}");
+        assert!(
+            proj_inf < 1e-14,
+            "rigid projection should eliminate pure rigid torque, got {proj_inf:.3e}"
+        );
+    }
+
+    #[test]
+    fn surrogate_outer_loop_matches_direct_rate_with_phase_split() {
+        use std::cell::Cell;
+
+        struct PhaseBiasHarmonic {
+            x0: f64,
+            shift: f64,
+            k: f64,
+            phase: Phase,
+            orbit_calls: Cell<usize>,
+            surr_calls: Cell<usize>,
+            learned: usize,
+        }
+
+        impl Pes for PhaseBiasHarmonic {
+            fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+                let mut e = vec![0.0; n];
+                let mut g = if deriv >= 1 {
+                    Some(vec![0.0; n * d])
+                } else {
+                    None
+                };
+                let mut h = if deriv >= 2 {
+                    Some(vec![0.0; n * d * d])
+                } else {
+                    None
+                };
+                // In Phase::Surrogate, inject a shrinking linear bias until oracle calls teach it.
+                let bias = match self.phase {
+                    Phase::Surrogate => 0.15 * 0.2_f64.powi(self.learned as i32),
+                    _ => {
+                        self.orbit_calls.set(self.orbit_calls.get() + n);
+                        self.learned += 1;
+                        0.0
+                    }
+                };
+                if self.phase == Phase::Surrogate {
+                    self.surr_calls.set(self.surr_calls.get() + n);
+                }
+                for i in 0..n {
+                    let dx = xs[i * d] - self.x0;
+                    e[i] = 0.5 * self.k * dx * dx + self.shift + bias * dx;
+                    if let Some(ref mut gv) = g {
+                        gv[i * d] = self.k * dx + bias;
+                    }
+                    if let Some(ref mut hv) = h {
+                        hv[i * d * d] = self.k;
+                    }
+                }
+                PesDeriv {
+                    energy: e,
+                    gradient: g,
+                    hessian: h,
+                }
+            }
+
+            fn set_phase(&mut self, phase: Phase) {
+                self.phase = phase;
+            }
+        }
+
+        let beta = 4.0;
+        let eps = 0.5;
+        let (exact_rate, exact_action, exact_tau, exact_hop) =
+            spin_boson_exact(beta, eps, 1.0, 1.0, 1.0, 0.05, 1.0);
+        let p0 = PhaseBiasHarmonic {
+            x0: -1.0,
+            shift: 0.0,
+            k: 1.0,
+            phase: Phase::Orbit,
+            orbit_calls: Cell::new(0),
+            surr_calls: Cell::new(0),
+            learned: 0,
+        };
+        let p1 = PhaseBiasHarmonic {
+            x0: 1.0,
+            shift: -eps,
+            k: 1.0,
+            phase: Phase::Orbit,
+            orbit_calls: Cell::new(0),
+            surr_calls: Cell::new(0),
+            learned: 0,
+        };
+        let mut pair = DiabaticPair::new(p0, p1, 0.05, 1.0, vec![1.0], beta).expect("pair");
+        let seed = LobattoGoldenSeed {
+            hop: vec![exact_hop + 0.25],
+            tau: exact_tau + 0.20,
+            reactant: vec![-1.0],
+            reactant_energy_override: Some(0.0),
+            turning_reactant: None,
+            turning_product: None,
+        };
+        let opts = LobattoSurrogateOptions {
+            base: LobattoGoldenOptions {
+                elements_reactant: 2,
+                elements_product: 2,
+                degree: 8,
+                newton_tolerance: 1e-8,
+                reactant_hessian_override: Some(vec![1.0]),
+                dtn_use_surrogate_phase: true,
+                ..Default::default()
+            },
+            max_surrogate_passes: 16,
+            surrogate_tolerance: 1e-11,
+            surrogate_max_iterations: 30,
+            max_pass_coord_step: 1.0,
+            stall_ratio: 0.85,
+            direct_fallback_iterations: 0,
+        };
+        let got =
+            lobatto_golden_rule_surrogate_rate(&mut pair, &seed, &opts).expect("surrogate solve");
+        let rel_rate = ((got.rate - exact_rate) / exact_rate).abs();
+        let rel_action = (got.action - exact_action).abs() / exact_action.abs().max(1.0);
+        assert!(
+            rel_rate < 1e-9,
+            "surrogate loop rel_rate={rel_rate:.3e} got={} exact={exact_rate}",
+            got.rate
+        );
+        assert!(
+            rel_action < 1e-11,
+            "surrogate loop rel_action={rel_action:.3e}"
+        );
+        assert!(
+            pair.reactant.surr_calls.get() > 0 && pair.reactant.orbit_calls.get() > 0,
+            "expected both Phase::Surrogate and Phase::Orbit calls"
+        );
+
+        // Verify post-reanchor DtN re-evaluation preserves exact action & rate with zero orbit calls.
+        let orbit_before = pair.reactant.orbit_calls.get();
+        let reeval = lobatto_golden_rule_reeval_rate(&mut pair, &seed, &opts.base, &got)
+            .expect("reeval rate");
+        assert_eq!(
+            pair.reactant.orbit_calls.get(),
+            orbit_before,
+            "reeval must not issue extra Phase::Orbit calls when dtn_use_surrogate_phase is true"
+        );
+        assert!(
+            ((reeval.rate - exact_rate) / exact_rate).abs() < 1e-9,
+            "reeval rel_rate mismatch: got={} exact={exact_rate}",
+            reeval.rate
+        );
+        assert!((reeval.action - got.action).abs() < 1e-15);
     }
 }

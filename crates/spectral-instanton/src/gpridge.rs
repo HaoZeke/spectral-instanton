@@ -996,6 +996,56 @@ impl<O: Pes> GpCurvaturePes<O> {
         Self::finish_init(oracle, capi, atoms, init, config)
     }
 
+    /// Like [`Self::new_with_gradient`], but passes explicit atomic species and
+    /// atomic numbers via [`GpAtomsSpec`] so `gpridge` assigns distinct
+    /// pair-type ARD lengthscales (e.g., separate C--C, C--H, C--O, C--Br
+    /// inverse-distance scales instead of collapsing all pairs to one type).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_gradient_and_atoms(
+        oracle: O,
+        capi: &Path,
+        x_ref: &[f64],
+        e_ref: f64,
+        g_ref: &[f64],
+        h_ref: &[f64],
+        spec: &GpAtomsSpec,
+        policy: HillPolicy,
+        config: impl FnOnce(&mut GprModelConfig),
+    ) -> Result<Self, SiError> {
+        let n_dof = x_ref.len();
+        if n_dof == 0
+            || n_dof % 3 != 0
+            || g_ref.len() != n_dof
+            || n_dof.checked_mul(n_dof) != Some(h_ref.len())
+            || !spec.fixed_tail.is_empty()
+        {
+            return Err(SiError::value(
+                "reference: n_dof must be 3 n_atoms, g_ref n_dof, h_ref n_dof^2, and fixed_tail empty",
+            ));
+        }
+        if x_ref.iter().any(|v| !v.is_finite())
+            || !e_ref.is_finite()
+            || g_ref.iter().any(|v| !v.is_finite())
+            || h_ref.iter().any(|v| !v.is_finite())
+        {
+            return Err(SiError::value(
+                "saddle reference contains non-finite entries",
+            ));
+        }
+        let capi = Capi::open(capi)?;
+        let atoms = build_atoms_handle(&capi, n_dof / 3, Some(spec))?;
+        let init = GpInitSpec {
+            x_ts: x_ref,
+            e_ts: e_ref,
+            g_ref: Some(g_ref),
+            h_ts: Some(h_ref),
+            policy,
+            fixed_tail: Vec::new(),
+            gp_dof: n_dof,
+        };
+        Self::finish_init(oracle, capi, atoms, init, config)
+    }
+
     /// No dense saddle Hessian. The prior quadratic is zero at `(x_ts, e_ts)`
     /// and curvature comes from `Pes::directional`.
     pub fn without_saddle_hessian(
