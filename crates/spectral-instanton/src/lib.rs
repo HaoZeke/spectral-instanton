@@ -173,6 +173,7 @@ pub use pinned_flux::{
     reactant_correction_1d_scattering, EckartAppendix, ExtrapolatedPinned, PinnedEckart,
 };
 mod golden;
+pub mod quad;
 mod family_inversion;
 mod fluctuation_sampling;
 pub use family_inversion::{InvertedBarrier, OrbitDatum, OrbitFamily};
@@ -185,6 +186,10 @@ pub use rgmin_laplace::laplace_quad::{DynamicTier, LaplaceQuadEstimate, LaplaceQ
 pub use golden::{
     certified_many_atom_diabatic, golden_rule_rate, DiabaticPair, GoldenOptions, GoldenRuleRate,
     GoldenSeed, SegmentBasis,
+};
+pub use quad::{
+    gauss_jacobi_rule, gauss_legendre_rule, gauss_lobatto_rule, legendre_p_and_deriv,
+    lobatto_shapes_at, LobattoShapes, QuadratureRule,
 };
 #[cfg(test)]
 pub use gamma2::quartic_coefficient;
