@@ -1,1 +1,0 @@
-Harden scalar numerical kernels with `rgsafemath-core` 0.10.1 (`log_sum_exp_certified` in `acc1x`, `two_sum`/`two_prod_fma` in `hvp_cheb`, `erfcx_certified` in `soft_mode`), Kahan Citardauq quadratic root formulas in `dissipative_hill` and `goswami_factor`, and a `-inf`-safe `log1p`-based `log_add_exp` in `quantum_rate`.
