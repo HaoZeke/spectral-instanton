@@ -1524,6 +1524,234 @@ fn parse_orca_hess(
 }
 
 #[cfg(feature = "gpridge")]
+fn center_of_mass_bohr(coords_bohr: &[f64], masses_me: &[f64]) -> [f64; 3] {
+    let n_atoms = coords_bohr.len() / 3;
+    let mut com = [0.0_f64; 3];
+    let mut m_tot = 0.0_f64;
+    for a in 0..n_atoms {
+        let m = masses_me[3 * a];
+        m_tot += m;
+        com[0] += m * coords_bohr[3 * a];
+        com[1] += m * coords_bohr[3 * a + 1];
+        com[2] += m * coords_bohr[3 * a + 2];
+    }
+    if m_tot > 0.0 {
+        com[0] /= m_tot;
+        com[1] /= m_tot;
+        com[2] /= m_tot;
+    }
+    com
+}
+
+#[cfg(feature = "gpridge")]
+fn shift_to_com(coords_bohr: &[f64], masses_me: &[f64]) -> Vec<f64> {
+    let com = center_of_mass_bohr(coords_bohr, masses_me);
+    let n_atoms = coords_bohr.len() / 3;
+    let mut out = vec![0.0_f64; coords_bohr.len()];
+    for a in 0..n_atoms {
+        out[3 * a] = coords_bohr[3 * a] - com[0];
+        out[3 * a + 1] = coords_bohr[3 * a + 1] - com[1];
+        out[3 * a + 2] = coords_bohr[3 * a + 2] - com[2];
+    }
+    out
+}
+
+/// Largest-eigenvalue eigenvector of a 4x4 real symmetric matrix via exact Jacobi sweeps.
+#[cfg(feature = "gpridge")]
+fn max_eigenvector_4x4(mut a: [[f64; 4]; 4]) -> [f64; 4] {
+    let mut v = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    for _ in 0..50 {
+        let mut p = 0usize;
+        let mut q = 1usize;
+        let mut max_off = 0.0_f64;
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                let val = a[i][j].abs();
+                if val > max_off {
+                    max_off = val;
+                    p = i;
+                    q = j;
+                }
+            }
+        }
+        if max_off < 1e-15 {
+            break;
+        }
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let apq = a[p][q];
+        let tau = (aqq - app) / (2.0 * apq);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+        for k in 0..4 {
+            if k != p && k != q {
+                let akp = a[k][p];
+                let akq = a[k][q];
+                a[k][p] = c * akp - s * akq;
+                a[p][k] = a[k][p];
+                a[k][q] = s * akp + c * akq;
+                a[q][k] = a[k][q];
+            }
+        }
+        for row in &mut v {
+            let vp = row[p];
+            let vq = row[q];
+            row[p] = c * vp - s * vq;
+            row[q] = s * vp + c * vq;
+        }
+    }
+    let mut best = 0usize;
+    for i in 1..4 {
+        if a[i][i] > a[best][best] {
+            best = i;
+        }
+    }
+    let mut q = [v[0][best], v[1][best], v[2][best], v[3][best]];
+    let nrm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if nrm > 0.0 {
+        for x in &mut q {
+            *x /= nrm;
+        }
+    } else {
+        q = [1.0, 0.0, 0.0, 0.0];
+    }
+    q
+}
+
+/// Align an ORCA anchor onto `target_coords_bohr` (assumed COM-centered) via the optimal
+/// mass-weighted proper rotation `R in SO(3)` (`det(R) = +1`, Horn quaternion Kabsch),
+/// transforming coordinates, gradient (`R g`), and Hessian (`(I x R) H (I x R^T)`).
+#[cfg(feature = "gpridge")]
+fn align_anchor_to_target(anchor: &OrcaAnchor, target_coords_bohr: &[f64]) -> OrcaAnchor {
+    let d = anchor.coords_bohr.len();
+    let n_atoms = d / 3;
+    let p = shift_to_com(&anchor.coords_bohr, &anchor.masses_me);
+    let q = shift_to_com(target_coords_bohr, &anchor.masses_me);
+
+    let mut s = [[0.0_f64; 3]; 3];
+    for a in 0..n_atoms {
+        let m = anchor.masses_me[3 * a];
+        let pa = [p[3 * a], p[3 * a + 1], p[3 * a + 2]];
+        let qa = [q[3 * a], q[3 * a + 1], q[3 * a + 2]];
+        for i in 0..3 {
+            for j in 0..3 {
+                s[i][j] += m * pa[i] * qa[j];
+            }
+        }
+    }
+    let k = [
+        [
+            s[0][0] + s[1][1] + s[2][2],
+            s[1][2] - s[2][1],
+            s[2][0] - s[0][2],
+            s[0][1] - s[1][0],
+        ],
+        [
+            s[1][2] - s[2][1],
+            s[0][0] - s[1][1] - s[2][2],
+            s[0][1] + s[1][0],
+            s[0][2] + s[2][0],
+        ],
+        [
+            s[2][0] - s[0][2],
+            s[0][1] + s[1][0],
+            -s[0][0] + s[1][1] - s[2][2],
+            s[1][2] + s[2][1],
+        ],
+        [
+            s[0][1] - s[1][0],
+            s[0][2] + s[2][0],
+            s[1][2] + s[2][1],
+            -s[0][0] - s[1][1] + s[2][2],
+        ],
+    ];
+    let [qw, qx, qy, qz] = max_eigenvector_4x4(k);
+    let r = [
+        [
+            qw * qw + qx * qx - qy * qy - qz * qz,
+            2.0 * (qx * qy - qw * qz),
+            2.0 * (qx * qz + qw * qy),
+        ],
+        [
+            2.0 * (qx * qy + qw * qz),
+            qw * qw - qx * qx + qy * qy - qz * qz,
+            2.0 * (qy * qz - qw * qx),
+        ],
+        [
+            2.0 * (qx * qz - qw * qy),
+            2.0 * (qy * qz + qw * qx),
+            qw * qw - qx * qx - qy * qy + qz * qz,
+        ],
+    ];
+
+    let mut coords_rot = vec![0.0_f64; d];
+    let mut grad_rot = vec![0.0_f64; d];
+    for a in 0..n_atoms {
+        for i in 0..3 {
+            let mut cv = 0.0;
+            let mut gv = 0.0;
+            for j in 0..3 {
+                cv += r[i][j] * p[3 * a + j];
+                gv += r[i][j] * anchor.grad_eh_bohr[3 * a + j];
+            }
+            coords_rot[3 * a + i] = cv;
+            grad_rot[3 * a + i] = gv;
+        }
+    }
+
+    // Rotate each 3x3 atom-pair block: H'_{ab} = R H_{ab} R^T
+    let mut hess_rot = vec![0.0_f64; d * d];
+    for a in 0..n_atoms {
+        for b in 0..n_atoms {
+            let mut tmp = [[0.0_f64; 3]; 3];
+            for i in 0..3 {
+                for l in 0..3 {
+                    let mut sum = 0.0;
+                    for k_idx in 0..3 {
+                        sum +=
+                            r[i][k_idx] * anchor.hess_eh_bohr2[(3 * a + k_idx) * d + (3 * b + l)];
+                    }
+                    tmp[i][l] = sum;
+                }
+            }
+            for i in 0..3 {
+                for j in 0..3 {
+                    let mut sum = 0.0;
+                    for l in 0..3 {
+                        sum += tmp[i][l] * r[j][l];
+                    }
+                    hess_rot[(3 * a + i) * d + (3 * b + j)] = sum;
+                }
+            }
+        }
+    }
+
+    OrcaAnchor {
+        elements: anchor.elements.clone(),
+        masses_me: anchor.masses_me.clone(),
+        coords_bohr: coords_rot,
+        energy_eh: anchor.energy_eh,
+        grad_eh_bohr: grad_rot,
+        hess_eh_bohr2: hess_rot,
+        gbw_path: None,
+    }
+}
+
+#[cfg(feature = "gpridge")]
 fn load_orca_anchor(
     dir: &Path,
     stem: &str,
@@ -1541,7 +1769,11 @@ fn load_orca_anchor(
         }
     }
     let hess_path = dir.join(format!("{stem}.hess"));
-    let (elements, masses_me, coords_bohr, hess) = parse_orca_hess(&hess_path)?;
+    let (elements, masses_me, coords_hess, hess) = parse_orca_hess(&hess_path)?;
+    // ORCA 6.1 Freq writes $atoms shifted to exact center-of-mass (pure rigid translation,
+    // zero rotation), whereas .engrad retains the input .xyz origin. Compare COM-centered
+    // geometries so pure translations pass while rotations or geometry mismatches fail.
+    let coords_bohr = shift_to_com(&coords_hess, &masses_me);
     let engrad_path = dir.join(format!("{stem}.engrad"));
     let (energy_raw, grad) = if engrad_path.is_file() {
         let (e, g, eg_coords) = parse_orca_engrad(&engrad_path)?;
@@ -1553,14 +1785,15 @@ fn load_orca_anchor(
             )
             .into());
         }
-        let max_coord_diff = eg_coords
+        let eg_centered = shift_to_com(&eg_coords, &masses_me);
+        let max_coord_diff = eg_centered
             .iter()
             .zip(&coords_bohr)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f64, f64::max);
         if max_coord_diff > 1e-4 {
             return Err(format!(
-                "anchor {stem}: .engrad and .hess coordinates differ by {max_coord_diff:.3e} bohr"
+                "anchor {stem}: COM-centered .engrad and .hess coordinates differ by {max_coord_diff:.3e} bohr"
             )
             .into());
         }
@@ -2108,6 +2341,20 @@ fn run_molecular_ladder(
     eval_hop_hessians: bool,
     published: &[MolPublishedRow],
 ) -> Result<(f64, f64, Vec<Value>), Box<dyn std::error::Error>> {
+    let mecp_diff = mecp_t
+        .coords_bohr
+        .iter()
+        .zip(&mecp_s.coords_bohr)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    if mecp_diff > 1e-4 {
+        return Err(format!(
+            "[{label}] MECP triplet and singlet anchor coordinates differ by {mecp_diff:.3e} bohr"
+        )
+        .into());
+    }
+    let aligned_reactant = align_anchor_to_target(reactant_anchor, &mecp_t.coords_bohr);
+    let reactant_anchor = &aligned_reactant;
     let d = reactant_anchor.coords_bohr.len();
     let delta_eh = soc_cm_inv * CM_INV_TO_HARTREE;
     let v_mecp = 0.5 * (mecp_t.energy_eh + mecp_s.energy_eh);
@@ -3213,5 +3460,138 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         BenchCmd::B3a { .. } | BenchCmd::B3b { .. } => {
             Err("Suites B3a and B3b require compiling si-c1-bench with `--features gpridge`".into())
         }
+    }
+}
+
+#[cfg(all(test, feature = "gpridge"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align_anchor_recovers_arbitrary_proper_rotation() {
+        // 4 non-coplanar atoms with unequal masses
+        let masses = vec![
+            12.0 * AMU_TO_ME,
+            12.0 * AMU_TO_ME,
+            12.0 * AMU_TO_ME,
+            16.0 * AMU_TO_ME,
+            16.0 * AMU_TO_ME,
+            16.0 * AMU_TO_ME,
+            1.0 * AMU_TO_ME,
+            1.0 * AMU_TO_ME,
+            1.0 * AMU_TO_ME,
+            79.9 * AMU_TO_ME,
+            79.9 * AMU_TO_ME,
+            79.9 * AMU_TO_ME,
+        ];
+        let raw_tgt = vec![
+            0.2, 1.1, -0.5, -1.4, 0.3, 0.8, 0.7, -0.9, 1.3, 1.5, 0.4, -0.6,
+        ];
+        let tgt = shift_to_com(&raw_tgt, &masses);
+        let grad_tgt = vec![
+            0.01, -0.02, 0.03, -0.04, 0.05, -0.01, 0.02, 0.01, -0.02, 0.01, -0.04, 0.0,
+        ];
+        let d = tgt.len();
+        let mut hess_tgt = vec![0.0_f64; d * d];
+        for i in 0..d {
+            for j in 0..d {
+                let v = ((i as f64 + 1.0) * 0.13 + (j as f64 + 1.0) * 0.07).sin();
+                hess_tgt[i * d + j] = v;
+            }
+        }
+        for i in 0..d {
+            for j in (i + 1)..d {
+                let avg = 0.5 * (hess_tgt[i * d + j] + hess_tgt[j * d + i]);
+                hess_tgt[i * d + j] = avg;
+                hess_tgt[j * d + i] = avg;
+            }
+        }
+
+        // Known proper rotation R_0 in SO(3) from unit quaternion (0.6, 0.48, -0.36, 0.52) normalized
+        let q0 = [0.6_f64, 0.48, -0.36, 0.52];
+        let qn = (q0[0] * q0[0] + q0[1] * q0[1] + q0[2] * q0[2] + q0[3] * q0[3]).sqrt();
+        let [w, x, y, z] = [q0[0] / qn, q0[1] / qn, q0[2] / qn, q0[3] / qn];
+        let rot = [
+            [
+                w * w + x * x - y * y - z * z,
+                2.0 * (x * y - w * z),
+                2.0 * (x * z + w * y),
+            ],
+            [
+                2.0 * (x * y + w * z),
+                w * w - x * x + y * y - z * z,
+                2.0 * (y * z - w * x),
+            ],
+            [
+                2.0 * (x * z - w * y),
+                2.0 * (y * z + w * x),
+                w * w - x * x - y * y + z * z,
+            ],
+        ];
+        let shift = [2.5_f64, -3.1, 1.7];
+        let n_atoms = d / 3;
+        let mut src_coords = vec![0.0_f64; d];
+        let mut src_grad = vec![0.0_f64; d];
+        for a in 0..n_atoms {
+            for i in 0..3 {
+                let mut cv = shift[i];
+                let mut gv = 0.0;
+                for j in 0..3 {
+                    // Apply R^T so optimal alignment back to tgt is R
+                    cv += rot[j][i] * tgt[3 * a + j];
+                    gv += rot[j][i] * grad_tgt[3 * a + j];
+                }
+                src_coords[3 * a + i] = cv;
+                src_grad[3 * a + i] = gv;
+            }
+        }
+        let mut src_hess = vec![0.0_f64; d * d];
+        for a in 0..n_atoms {
+            for b in 0..n_atoms {
+                for i in 0..3 {
+                    for j in 0..3 {
+                        let mut sum = 0.0;
+                        for k in 0..3 {
+                            for l in 0..3 {
+                                sum +=
+                                    rot[k][i] * hess_tgt[(3 * a + k) * d + (3 * b + l)] * rot[l][j];
+                            }
+                        }
+                        src_hess[(3 * a + i) * d + (3 * b + j)] = sum;
+                    }
+                }
+            }
+        }
+        let anchor = OrcaAnchor {
+            elements: vec!["C".into(), "O".into(), "H".into(), "Br".into()],
+            masses_me: masses,
+            coords_bohr: src_coords,
+            energy_eh: -100.0,
+            grad_eh_bohr: src_grad,
+            hess_eh_bohr2: src_hess,
+            gbw_path: None,
+        };
+        let aligned = align_anchor_to_target(&anchor, &tgt);
+        let max_c = aligned
+            .coords_bohr
+            .iter()
+            .zip(&tgt)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        let max_g = aligned
+            .grad_eh_bohr
+            .iter()
+            .zip(&grad_tgt)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        let max_h = aligned
+            .hess_eh_bohr2
+            .iter()
+            .zip(&hess_tgt)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_c < 1e-12, "coord alignment error {max_c:.3e}");
+        assert!(max_g < 1e-12, "grad alignment error {max_g:.3e}");
+        assert!(max_h < 1e-11, "hess alignment error {max_h:.3e}");
     }
 }
