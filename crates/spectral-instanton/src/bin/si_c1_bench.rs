@@ -1195,8 +1195,8 @@ fn run_b2(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(out_dir)?;
     let base = ZarotiadisDoubleHarmonic::paper_default();
     // Exact Zarotiadis--Lawrence--Richardson (2025) Table I coupling values:
-    let table1_deltas = [1e-3, 1e-2, 0.1, 0.25, 0.5, 1.5, 3.0];
-    let sweep_deltas = [
+    let table1_deltas: [f64; 7] = [1e-3, 1e-2, 0.1, 0.25, 0.5, 1.5, 3.0];
+    let sweep_deltas: [f64; 17] = [
         1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 5e-2, 0.1, 0.18, 0.25, 0.35, 0.5, 0.75, 1.0, 1.5, 2.0,
         3.0,
     ];
@@ -1283,9 +1283,9 @@ fn run_b2(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 format!("{marcus_k_zr:.12e}"),
                 eyring_k_zr.map(|v| format!("{v:.12e}")).unwrap_or_default(),
                 format!("{:.6e}", lob.x_alpha_star),
-                format!("{frac_nn:.6f}"),
-                format!("{frac_ne_en:.6f}"),
-                format!("{frac_ee:.6f}"),
+                format!("{frac_nn:.6}"),
+                format!("{frac_ne_en:.6}"),
+                format!("{frac_ee:.6}"),
                 lob.pot_evals.to_string(),
                 lob.hess_evals.to_string(),
                 rpi.pot_evals.to_string(),
@@ -1706,6 +1706,22 @@ struct OrcaPes {
 }
 
 #[cfg(feature = "gpridge")]
+fn scrub_slurm_mpi_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars() {
+        if k.starts_with("SLURM_")
+            || k.starts_with("PMI")
+            || k.starts_with("PMIX_")
+            || k.starts_with("OMPI_")
+            || k.starts_with("SRUN_")
+        {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.env("OMPI_MCA_ras", "^slurm");
+    cmd.env("OMPI_MCA_rmaps_base_oversubscribe", "1");
+}
+
+#[cfg(feature = "gpridge")]
 impl OrcaPes {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1840,20 +1856,7 @@ impl OrcaPes {
         let mut cmd = Command::new(&self.orca_bin);
         cmd.arg(&inp_path).current_dir(&run_dir);
         if self.unset_slurm_mpi {
-            for k in [
-                "SLURM_JOBID",
-                "SLURM_JOB_ID",
-                "SLURM_NTASKS",
-                "SLURM_NPROCS",
-                "SLURM_STEP_ID",
-                "SLURM_LOCALID",
-                "SLURM_PROCID",
-                "SLURM_NODEID",
-                "PMIX_RANK",
-                "OMPI_COMM_WORLD_RANK",
-            ] {
-                cmd.env_remove(k);
-            }
+            scrub_slurm_mpi_env(&mut cmd);
         }
         let out = cmd
             .output()
@@ -1966,20 +1969,7 @@ impl OrcaPes {
         let mut cmd = Command::new(&self.orca_bin);
         cmd.arg(&inp_path).current_dir(&run_dir);
         if self.unset_slurm_mpi {
-            for k in [
-                "SLURM_JOBID",
-                "SLURM_JOB_ID",
-                "SLURM_NTASKS",
-                "SLURM_NPROCS",
-                "SLURM_STEP_ID",
-                "SLURM_LOCALID",
-                "SLURM_PROCID",
-                "SLURM_NODEID",
-                "PMIX_RANK",
-                "OMPI_COMM_WORLD_RANK",
-            ] {
-                cmd.env_remove(k);
-            }
+            scrub_slurm_mpi_env(&mut cmd);
         }
         let out = cmd
             .output()
@@ -2427,7 +2417,7 @@ fn run_molecular_ladder(
         let dtn_sub = target_dtn_elems.div_ceil(e_panel).max(1);
 
         let mut pair = build_gp_pair(
-            &cur_x, &cur_e0, &cur_g0, &cur_h0, &cur_e1, &cur_g1, &cur_h1, beta,
+            &cur_x, cur_e0, &cur_g0, &cur_h0, cur_e1, &cur_g1, &cur_h1, beta,
         )?;
 
         let seed = LobattoGoldenSeed {
@@ -2479,7 +2469,7 @@ fn run_molecular_ladder(
             cur_h1 = hh1;
             // Re-evaluate converged orbit & DtN anchored at exact hop Hessians!
             let mut pair2 = build_gp_pair(
-                &cur_x, &cur_e0, &cur_g0, &cur_h0, &cur_e1, &cur_g1, &cur_h1, beta,
+                &cur_x, cur_e0, &cur_g0, &cur_h0, cur_e1, &cur_g1, &cur_h1, beta,
             )?;
             let seed2 = LobattoGoldenSeed {
                 hop: got.hop.clone(),

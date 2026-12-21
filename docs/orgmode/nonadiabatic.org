@@ -1,0 +1,19 @@
+#+TITLE: Nonadiabatic Lobatto Spectral-Element Instantons
+#+OPTIONS: toc:nil num:nil
+
+For reactions that cross between two diabatic potential energy surfaces $V_0(x)$ and $V_1(x)$ coupled by $\Delta(x)$ (electron transfer, predissociation, and spin-orbit intersystem crossing), the imaginary-time instanton splits into a reactant segment of duration $\tau_0 = \tau$ and a product segment of duration $\tau_1 = \beta\hbar - \tau$ joined at a hopping geometry $x^{\ddagger} = x(0) = x(\tau)$. Because $\nabla V_0(x^{\ddagger}) \neq \nabla V_1(x^{\ddagger})$, the trajectory has a jump discontinuity in Euclidean acceleration at the hop that limits primitive ring-polymer bead discretizations to $O(N^{-2})$ and global half-range sine expansions to $O(n^{-3})$.
+
+* Two-panel Gauss--Lobatto golden-rule solver
+=nonadiabatic_lobatto::lobatto_golden_rule_rate= folds each smooth half-bounce onto $s \in [0, 1]$ with signed half-durations $T_0 = \tau / 2$ and $T_1 = (\beta\hbar - \tau) / 2$, using $E_\alpha \ge 1$ Gauss--Lobatto--Legendre (GLL) spectral elements of degree $p$ carrying linear vertex hats and kinetically orthonormal integrated Legendre bubbles.
+
+- *Exponential convergence:* With no artificial zero-curvature constraint at the hop vertex, the action and rate converge as $O(e^{-\gamma p})$ in both the normal ($0 < \tau < \beta\hbar$) and Heller--Richardson inverted ($\tau < 0$ or $\tau > \beta\hbar$) regimes.
+- *Block-bordered Newton solve:* Condensing interior panel blocks onto the $(d + 1)$-dimensional interface $(x^{\ddagger}, \tau)$ returns the exact on-shell time curvature $d^2 S / d\tau^2$ by Schur complement without finite differences.
+- *Multiplicative log-scaled DtN fluctuation determinant:* =two_panel_diabatic_dtn= condenses each element's bubbles onto its endpoints and sweeps inward from both turning points toward the hop, accumulating $\ln|\det(-\mathcal{D}^{(\alpha)})|$ multiplicatively from single-element Schur factors with compensated =rgsafemath-core= sums and dot products to prevent IEEE-754 underflow across stiff-to-soft mode hierarchies and large $\beta\omega$.
+- *Bordered-Schur rigid-mode reduction:* For free 3N Cartesian molecules (=free_cartesian = true=), interior inertia-tensor variations cancel identically along curved tunneling paths, leaving only the hop-point rigid Gram determinant.
+- *Golden-rule facade:* =golden::SegmentBasis::Lobatto { elements, degree }= routes =golden::golden_rule_rate= through the two-panel Lobatto DtN engine while retaining =SegmentBasis::Cosine= for head-to-head comparisons.
+
+* Arbitrary-coupling generalized dividing-surface solver
+=nonadiabatic_generalized::lobatto_generalized_na_rate= discretizes the coupled two-state matrix propagator of the generalized dividing-surface instanton on an unfolded four-panel periodic nodal GLL ring with element-mean bubble regularization and analytic Heaviside boundary Schur complements, bridging Fermi's golden rule ($\Delta \to 0$) and the Born--Oppenheimer limit ($\Delta \to \infty$) while optimizing the variational dividing-surface parameter $x_\alpha^*(\Delta)$.
+
+* Quadrature backends
+=quad= exposes unified Gauss--Legendre (=gauss_legendre_rule=), Gauss--Lobatto--Legendre (=gauss_lobatto_rule=), and Gauss--Jacobi (=gauss_jacobi_rule=) rules. Default pure-Rust builds use compensated Newton-refined rules; enabling =--features gjp-native= dispatches to =gauss-jacobi-quad=.
