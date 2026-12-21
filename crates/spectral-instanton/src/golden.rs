@@ -28,9 +28,12 @@
 //! the mode ladder. The derivation is in `docs/golden-rule.md`.
 
 use maryada::{EnclosureOps, IntervalOps};
+use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
 
 use crate::error::{Gamma2Refusal, GoldenRefusal, SiError};
+use crate::nonadiabatic_lobatto::{lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenSeed};
 use crate::pes::{DirectionalProduct, Pes, PesDeriv};
+use crate::quad::gauss_legendre_rule;
 use crate::sector_det::{segment_monodromy, signed_log_abs_det, SegmentMonodromy};
 
 const PI: f64 = std::f64::consts::PI;
@@ -46,6 +49,9 @@ pub enum SegmentBasis {
     Cosine,
     /// The same polynomials on `φ`, pulled back by the chirp `s(φ)`.
     Chirped { sigma: f64 },
+    /// Two-panel Gauss--Lobatto--Legendre spectral-element basis with
+    /// Dirichlet--to--Neumann fluctuation determinant.
+    Lobatto { elements: usize, degree: usize },
 }
 
 /// Numerical policy for one golden-rule solve.
@@ -64,31 +70,65 @@ pub struct GoldenOptions {
 
 impl GoldenOptions {
     pub fn new(modes: usize, basis: SegmentBasis) -> Result<Self, SiError> {
-        if modes < 2 {
-            return Err(SiError::value(
-                "the golden-rule basis needs at least two modes",
-            ));
-        }
-        let tail = modes
-            .checked_add(8)
-            .ok_or_else(|| SiError::value("golden-rule mode count overflow"))?;
-        // The rate solves `n` through `n+8` on one grid. The stored order
-        // meets the finest of those bases.
-        let quadrature = aliasing_order(tail)?;
-        match basis {
-            SegmentBasis::Cosine => {}
+        let (quadrature, newton_tolerance, max_iterations) = match basis {
+            SegmentBasis::Cosine => {
+                if modes < 2 {
+                    return Err(SiError::value(
+                        "the golden-rule basis needs at least two modes",
+                    ));
+                }
+                let tail = modes
+                    .checked_add(8)
+                    .ok_or_else(|| SiError::value("golden-rule mode count overflow"))?;
+                // The rate solves `n` through `n+8` on one grid. The stored order
+                // meets the finest of those bases.
+                (aliasing_order(tail)?, crate::hill::action_tolerance(), 24)
+            }
             SegmentBasis::Chirped { sigma } => {
+                if modes < 2 {
+                    return Err(SiError::value(
+                        "the golden-rule basis needs at least two modes",
+                    ));
+                }
+                let tail = modes
+                    .checked_add(8)
+                    .ok_or_else(|| SiError::value("golden-rule mode count overflow"))?;
+                let quadrature = aliasing_order(tail)?;
                 if !(sigma > 0.0 && sigma.is_finite()) {
                     return Err(SiError::value("the chirp width must be positive"));
                 }
+                (quadrature, crate::hill::action_tolerance(), 24)
             }
-        }
+            SegmentBasis::Lobatto { elements, degree } => {
+                if elements < 1 {
+                    return Err(SiError::value(
+                        "the Lobatto basis needs at least one element per panel",
+                    ));
+                }
+                if degree < 2 {
+                    return Err(SiError::value(
+                        "the Lobatto basis needs polynomial degree at least 2",
+                    ));
+                }
+                // `golden_rule_rate` solves at `degree` and `degree + 2`, using
+                // `degree + 1 + extra_quad_nodes` Gauss--Legendre nodes per element
+                // (`extra_quad_nodes = 3` by default), without imposing the cosine
+                // Nyquist floor.
+                let _ = degree
+                    .checked_add(2)
+                    .ok_or_else(|| SiError::value("Lobatto polynomial degree overflow"))?;
+                let quadrature = degree
+                    .checked_add(4)
+                    .ok_or_else(|| SiError::value("Lobatto quadrature order overflow"))?;
+                (quadrature, crate::hill::action_tolerance().min(1.0e-11), 60)
+            }
+        };
         Ok(Self {
             modes,
             basis,
             quadrature,
-            newton_tolerance: crate::hill::action_tolerance(),
-            max_iterations: 24,
+            newton_tolerance,
+            max_iterations,
             monodromy_tolerance: crate::hill::action_tolerance(),
         })
     }
@@ -201,7 +241,7 @@ impl BarParts {
                 "a golden-rule error contribution is not finite",
             ));
         }
-        let delta_ln: f64 = ln.iter().sum();
+        let delta_ln = exact_sum_f64(&ln);
         let bar = rate.abs() * delta_ln + self.mode_gap;
         if !bar.is_finite() {
             return Err(SiError::runtime("the golden-rule error bar is not finite"));
@@ -330,13 +370,28 @@ impl<R, P> DiabaticPair<R, P> {
         }));
         self
     }
+    /// Resolve the diabatic coupling at a converged hop geometry: invokes the
+    /// coordinate-dependent `coupling_field` when supplied, otherwise returns
+    /// the constant Condon `delta`.
+    pub(crate) fn resolve_coupling(&mut self, hop: &[f64]) -> Result<f64, SiError> {
+        let value = match self.coupling_field.as_mut() {
+            Some(field) => field(hop)?,
+            None => self.delta,
+        };
+        if !value.is_finite() {
+            return Err(SiError::value(
+                "the diabatic coupling at the hop is not finite",
+            ));
+        }
+        if value == 0.0 {
+            return Err(SiError::golden(GoldenRefusal::VanishingCoupling));
+        }
+        Ok(value)
+    }
 }
 
 fn resolved_delta<R, P>(pair: &mut DiabaticPair<R, P>, hop: &[f64]) -> Result<f64, SiError> {
-    match pair.coupling_field.as_mut() {
-        Some(field) => field(hop),
-        None => Ok(pair.delta),
-    }
+    pair.resolve_coupling(hop)
 }
 
 /// A many-atom diabatic golden-rule rate is not part of this crate.
@@ -347,6 +402,22 @@ fn resolved_delta<R, P>(pair: &mut DiabaticPair<R, P>, hop: &[f64]) -> Result<f6
 /// fact, not a special case of one system.
 pub fn certified_many_atom_diabatic() -> Result<GoldenRuleRate, SiError> {
     Err(SiError::golden(GoldenRefusal::ManyAtomUncertified))
+}
+
+/// Single-rung golden-rule rate without 5-rung mode-tail extrapolation.
+///
+/// Solves the folded half-range trigonometric orbit at the exact mode count
+/// `options.modes` and returns the unextrapolated rate and diagnostics.
+pub fn golden_rule_rate_single_rung<R, P>(
+    pair: &mut DiabaticPair<R, P>,
+    seed: &GoldenSeed,
+    options: &GoldenOptions,
+) -> Result<GoldenRuleRate, SiError>
+where
+    R: Pes + Send,
+    P: Pes + Send,
+{
+    Ok(solve_golden(pair, seed, options)?.rate)
 }
 
 /// Golden-rule instanton rate.
@@ -372,6 +443,9 @@ where
     R: Pes + Send,
     P: Pes + Send,
 {
+    if let SegmentBasis::Lobatto { elements, degree } = options.basis {
+        return solve_lobatto_golden(pair, seed, options, elements, degree);
+    }
     for offset in [0usize, 2, 4, 6, 8] {
         let modes = options
             .modes
@@ -428,6 +502,159 @@ where
     out.contributions.mode_gap = gap;
     out.bar = out.contributions.rate_bar(out.rate)?;
     Ok(out)
+}
+
+fn turning_point_from_coefficients(hop: &[f64], coeff: &[f64], dim: usize) -> Option<Vec<f64>> {
+    if coeff.is_empty() || dim == 0 || coeff.len() % dim != 0 {
+        return None;
+    }
+    if coeff.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let modes = coeff.len() / dim;
+    let mut tp = vec![0.0; dim];
+    let mut terms = Vec::with_capacity(modes + 1);
+    for axis in 0..dim {
+        terms.clear();
+        terms.push(hop[axis]);
+        for mode in 0..modes {
+            let sign = if mode % 2 == 0 { 1.0 } else { -1.0 };
+            terms.push(sign * coeff[mode * dim + axis]);
+        }
+        tp[axis] = exact_sum_f64(&terms);
+    }
+    Some(tp)
+}
+
+fn solve_lobatto_golden<R, P>(
+    pair: &mut DiabaticPair<R, P>,
+    seed: &GoldenSeed,
+    options: &GoldenOptions,
+    elements: usize,
+    degree: usize,
+) -> Result<GoldenRuleRate, SiError>
+where
+    R: Pes + Send,
+    P: Pes + Send,
+{
+    validate_options(options)?;
+    let degree_hi = degree
+        .checked_add(2)
+        .ok_or_else(|| SiError::value("Lobatto polynomial degree overflow"))?;
+    let dim = pair.masses.len();
+    if seed.hop.len() != dim {
+        return Err(SiError::golden(GoldenRefusal::SeedLength {
+            expected: dim,
+            found: seed.hop.len(),
+        }));
+    }
+    if seed.reactant.len() != dim {
+        return Err(SiError::golden(GoldenRefusal::SeedLength {
+            expected: dim,
+            found: seed.reactant.len(),
+        }));
+    }
+    if !seed.tau.is_finite() {
+        return Err(SiError::value("the golden-rule time split is not finite"));
+    }
+    if !durations_usable(seed.tau, pair.period) {
+        return Err(refuse_split(seed.tau, pair.period));
+    }
+    if pair.coupling_field.is_none() && pair.delta == 0.0 {
+        return Err(SiError::golden(GoldenRefusal::VanishingCoupling));
+    }
+
+    let extra_quad_nodes = options.quadrature.saturating_sub(degree + 1);
+    let opts_lo = LobattoGoldenOptions {
+        elements_reactant: elements,
+        elements_product: elements,
+        degree,
+        extra_quad_nodes,
+        newton_tolerance: options.newton_tolerance,
+        max_iterations: options.max_iterations,
+        ..Default::default()
+    };
+    let opts_hi = LobattoGoldenOptions {
+        degree: degree_hi,
+        ..opts_lo.clone()
+    };
+
+    let seed_lo = LobattoGoldenSeed {
+        hop: seed.hop.clone(),
+        tau: seed.tau,
+        reactant: seed.reactant.clone(),
+        reactant_energy_override: None,
+        turning_reactant: turning_point_from_coefficients(&seed.hop, &seed.coefficients[0], dim),
+        turning_product: turning_point_from_coefficients(&seed.hop, &seed.coefficients[1], dim),
+    };
+
+    let low = lobatto_golden_rule_rate(pair, &seed_lo, &opts_lo)?;
+    let seed_hi = LobattoGoldenSeed {
+        hop: low.hop.clone(),
+        tau: low.tau,
+        reactant: seed.reactant.clone(),
+        reactant_energy_override: None,
+        turning_reactant: Some(low.turning_reactant.clone()),
+        turning_product: Some(low.turning_product.clone()),
+    };
+    let high = lobatto_golden_rule_rate(pair, &seed_hi, &opts_hi)?;
+
+    let rate_lo = low.rate;
+    let log_rate_hi = high.log_rate;
+    let rate_hi = high.rate;
+    if !(log_rate_hi.is_finite() && rate_hi.is_finite() && rate_hi > 0.0) {
+        return Err(SiError::runtime("the golden-rule rate overflowed"));
+    }
+
+    let hbar = pair.hbar;
+    if !high.dtn.log_prefactor_ratio.is_finite() {
+        return Err(SiError::runtime(
+            "a van Vleck log-determinant is not finite",
+        ));
+    }
+    let van_vleck = (2.0 * high.dtn.log_prefactor_ratio).exp();
+
+    let action_gap = (high.action - low.action).abs() / hbar;
+    let curvature_gap =
+        0.5 * (high.tau_curvature - low.tau_curvature).abs() / high.tau_curvature.abs();
+    let dtn_gap = (high.dtn.log_prefactor_ratio - low.dtn.log_prefactor_ratio).abs();
+    let reactant_gap = (high.log_partition - low.log_partition).abs();
+    let seg0_gap = 0.5 * (high.dtn.log_det_neg_delta[0] - low.dtn.log_det_neg_delta[0]).abs();
+    let seg1_gap = 0.5 * (high.dtn.log_det_neg_delta[1] - low.dtn.log_det_neg_delta[1]).abs();
+    let newton_gap = high.gradient_norm / hbar;
+    let n_dof = (1usize)
+        .saturating_add(elements.saturating_mul(2).saturating_mul(degree_hi))
+        .saturating_mul(dim);
+    let roundoff_floor = (n_dof as f64) * 64.0 * f64::EPSILON * rate_hi.abs();
+    let mode_gap = (rate_hi - rate_lo).abs() + roundoff_floor;
+
+    let contributions = BarParts {
+        action: action_gap,
+        curvature: curvature_gap,
+        monodromy: dtn_gap,
+        reactant_hill: reactant_gap,
+        segment_hill_0: seg0_gap,
+        segment_hill_1: seg1_gap,
+        newton: newton_gap,
+        mode_gap,
+    };
+    let bar = contributions.rate_bar(rate_hi)?;
+
+    Ok(GoldenRuleRate {
+        rate: rate_hi,
+        bar,
+        log_rate: log_rate_hi,
+        action: high.action,
+        tau: high.tau,
+        hop: high.hop,
+        log_partition: high.log_partition,
+        tau_curvature: high.tau_curvature,
+        van_vleck,
+        reactant_hill: high.log_partition,
+        segment_hill: high.dtn.log_det_neg_delta,
+        iterations: low.iterations.saturating_add(high.iterations),
+        contributions,
+    })
 }
 
 fn sample_noise(rate: &GoldenRuleRate) -> f64 {
@@ -1119,11 +1346,7 @@ where
     let coords = report.coords.to_vec();
     let dim = pair.masses.len();
     let got = surface_batch(&mut pair.reactant, &coords, 1, dim)?;
-    let mut norm = 0.0;
-    for value in &got.gradient {
-        norm += value * value;
-    }
-    norm = norm.sqrt();
+    let norm = exact_dot_f64(&got.gradient, &got.gradient).sqrt();
     if out_of_bound(norm, tolerance) {
         return Err(SiError::gamma2(Gamma2Refusal::ReactantOptimization {
             gradient: norm,
@@ -1166,9 +1389,12 @@ where
 }
 
 struct Fluctuations {
-    c0: f64,
-    c1: f64,
-    endpoint: f64,
+    log_c0: f64,
+    sign_c0: f64,
+    log_c1: f64,
+    sign_c1: f64,
+    log_endpoint: f64,
+    sign_endpoint: f64,
     mono_bar: [f64; 2],
     segment_hill: [f64; 2],
     hill_gap: [f64; 2],
@@ -1201,11 +1427,14 @@ where
     )?;
     let (blocks1, hill1, gap1) =
         one_segment(&mut pair.product, hop, c1, tau1, &pair.masses, options, map)?;
-    let endpoint = endpoint_det(&blocks0, &blocks1, dim)?;
+    let (log_endpoint, sign_endpoint) = endpoint_det(&blocks0, &blocks1, dim)?;
     Ok(Fluctuations {
-        c0: blocks0.c,
-        c1: blocks1.c,
-        endpoint,
+        log_c0: blocks0.log_c,
+        sign_c0: blocks0.sign_c,
+        log_c1: blocks1.log_c,
+        sign_c1: blocks1.sign_c,
+        log_endpoint,
+        sign_endpoint,
         mono_bar: [blocks0.bar, blocks1.bar],
         segment_hill: [hill0, hill1],
         hill_gap: [gap0, gap1],
@@ -1216,7 +1445,8 @@ struct ActionBlocks {
     h_ii: Vec<f64>,
     h_if: Vec<f64>,
     h_ff: Vec<f64>,
-    c: f64,
+    log_c: f64,
+    sign_c: f64,
     bar: f64,
 }
 
@@ -1274,19 +1504,29 @@ fn finish<R, P>(
             curvature: d2,
         }));
     }
-    let van = fluctuations.c0 * fluctuations.c1 / fluctuations.endpoint;
-    let argument = fluctuations.c0 * fluctuations.c1 / (-(fluctuations.endpoint * d2));
-    if !(van.is_finite() && argument > 0.0 && argument.is_finite()) {
+    let log_van = exact_sum_f64(&[
+        fluctuations.log_c0,
+        fluctuations.log_c1,
+        -fluctuations.log_endpoint,
+    ]);
+    let sign_van = fluctuations.sign_c0 * fluctuations.sign_c1 * fluctuations.sign_endpoint;
+    if !(log_van.is_finite() && sign_van > 0.0) {
         return Err(SiError::runtime("the golden-rule prefactor is not real"));
     }
+    let log_argument = log_van - (-d2).ln();
     let hbar = pair.hbar;
-    let delta2 = delta * delta;
-    let pref = (2.0 * PI * hbar).sqrt() * delta2 / (hbar * hbar) * argument.sqrt();
-    let log_rate = pref.ln() - assembly.action / hbar - partition.log_z;
+    let log_rate = exact_sum_f64(&[
+        0.5 * (2.0 * PI * hbar).ln(),
+        2.0 * (delta.abs() / hbar).ln(),
+        0.5 * log_argument,
+        -assembly.action / hbar,
+        -partition.log_z,
+    ]);
     let rate = log_rate.exp();
-    if !(pref.is_finite() && log_rate.is_finite() && rate.is_finite()) {
+    if !(log_rate.is_finite() && rate.is_finite()) {
         return Err(SiError::runtime("the golden-rule rate overflowed"));
     }
+    let van = sign_van * log_van.exp();
     let curvature_gap = 0.5 * (d2 - d2_coarse).abs() / d2.abs();
     // Each monodromy bar is already half a Neville gap of ln|det B|.
     // C_n and the endpoint determinant both move with those blocks, so the
@@ -1337,10 +1577,7 @@ fn finish<R, P>(
 
 fn newton_action(hessian: &[f64], gradient: &[f64]) -> Result<f64, SiError> {
     let step = newton_step(hessian, gradient)?;
-    let mut quad = 0.0;
-    for (g, s) in gradient.iter().zip(&step) {
-        quad += g * s;
-    }
+    let quad = exact_dot_f64(gradient, &step);
     if !quad.is_finite() {
         return Err(SiError::runtime(
             "the golden-rule Newton residual is not finite",
@@ -1386,10 +1623,7 @@ fn schur_tau(hessian: &[f64]) -> Result<f64, SiError> {
     }
     let solved = crate::linalg::solve(&block, n, &column)
         .map_err(|_| SiError::runtime("the golden-rule spectral Hessian is singular"))?;
-    let mut quad = 0.0;
-    for i in 0..n {
-        quad += column[i] * solved[i];
-    }
+    let quad = exact_dot_f64(&column, &solved);
     let reduced = hessian[n * nvar + n] - quad;
     if !reduced.is_finite() {
         return Err(SiError::runtime(
@@ -1409,6 +1643,28 @@ fn assembly_finite(assembly: &Assembly) -> bool {
     assembly.action.is_finite()
         && assembly.gradient.iter().all(|v| v.is_finite())
         && assembly.hessian.iter().all(|v| v.is_finite())
+}
+
+struct QuadAccum {
+    action: Vec<f64>,
+    grad_tau: Vec<f64>,
+    hess_tau_tau: Vec<f64>,
+    grad_hop: Vec<Vec<f64>>,
+    hess_hop_tau: Vec<Vec<f64>>,
+    hess_hop_hop: Vec<Vec<f64>>,
+}
+
+impl QuadAccum {
+    fn new(dim: usize, cap: usize) -> Self {
+        Self {
+            action: Vec::with_capacity(cap),
+            grad_tau: Vec::with_capacity(cap),
+            hess_tau_tau: Vec::with_capacity(cap),
+            grad_hop: (0..dim).map(|_| Vec::with_capacity(cap)).collect(),
+            hess_hop_tau: (0..dim).map(|_| Vec::with_capacity(cap)).collect(),
+            hess_hop_hop: (0..dim * dim).map(|_| Vec::with_capacity(cap)).collect(),
+        }
+    }
 }
 
 fn assemble<R, P>(
@@ -1434,6 +1690,7 @@ where
         gradient: vec![0.0; nvar],
         hessian: vec![0.0; nvar * nvar],
     };
+    let mut accum = QuadAccum::new(dim, 2 * quad.phi.len());
     add_segment(
         &mut pair.reactant,
         &SegmentSpec {
@@ -1448,6 +1705,7 @@ where
             quad,
         },
         &mut assembly,
+        &mut accum,
     )?;
     add_segment(
         &mut pair.product,
@@ -1463,7 +1721,22 @@ where
             quad,
         },
         &mut assembly,
+        &mut accum,
     )?;
+    let tau_at = nvar - 1;
+    assembly.action = exact_sum_f64(&accum.action);
+    assembly.gradient[tau_at] = exact_sum_f64(&accum.grad_tau);
+    assembly.hessian[tau_at * nvar + tau_at] = exact_sum_f64(&accum.hess_tau_tau);
+    for axis in 0..dim {
+        assembly.gradient[axis] = exact_sum_f64(&accum.grad_hop[axis]);
+        let ht = exact_sum_f64(&accum.hess_hop_tau[axis]);
+        assembly.hessian[axis * nvar + tau_at] = ht;
+        assembly.hessian[tau_at * nvar + axis] = ht;
+        for other in 0..dim {
+            assembly.hessian[axis * nvar + other] =
+                exact_sum_f64(&accum.hess_hop_hop[axis * dim + other]);
+        }
+    }
     if !assembly_finite(&assembly) {
         return Err(SiError::runtime(
             "the golden-rule action left the finite range",
@@ -1488,6 +1761,7 @@ fn add_segment<P: Pes>(
     pes: &mut P,
     spec: &SegmentSpec<'_>,
     assembly: &mut Assembly,
+    accum: &mut QuadAccum,
 ) -> Result<(), SiError> {
     let hop = spec.hop;
     let coeff = spec.coeff;
@@ -1506,72 +1780,85 @@ fn add_segment<P: Pes>(
     let mut psi = vec![0.0; n_node * modes];
     let mut dpsi = vec![0.0; n_node * modes];
     let mut ds = vec![0.0; n_node];
+    let mut coeff_by_axis = vec![vec![0.0; modes]; dim];
+    for mode in 0..modes {
+        for axis in 0..dim {
+            coeff_by_axis[axis][mode] = coeff[mode * dim + axis];
+        }
+    }
     for node in 0..n_node {
         let (_, ds_dphi) = forward(map, quad.phi[node])?;
         ds[node] = ds_dphi;
+        let row_start = node * modes;
         for mode in 0..modes {
             let angle = (mode as f64 + 0.5) * PI * quad.phi[node];
-            psi[node * modes + mode] = angle.sin();
-            dpsi[node * modes + mode] = (mode as f64 + 0.5) * PI * angle.cos();
+            psi[row_start + mode] = angle.sin();
+            dpsi[row_start + mode] = (mode as f64 + 0.5) * PI * angle.cos();
         }
+        let psi_row = &psi[row_start..row_start + modes];
+        let dpsi_row = &dpsi[row_start..row_start + modes];
         for axis in 0..dim {
-            let mut x = hop[axis];
-            let mut slope = 0.0;
-            for mode in 0..modes {
-                let c = coeff[mode * dim + axis];
-                x += c * psi[node * modes + mode];
-                slope += c * dpsi[node * modes + mode];
-            }
-            xs[node * dim + axis] = x;
-            slopes[node * dim + axis] = slope;
+            xs[node * dim + axis] = hop[axis] + exact_dot_f64(&coeff_by_axis[axis], psi_row);
+            slopes[node * dim + axis] = exact_dot_f64(&coeff_by_axis[axis], dpsi_row);
         }
     }
     let got = surface_batch(pes, &xs, n_node, dim)?;
     let grad = &got.gradient;
     let hess = &got.hessian;
     let tau_at = nvar - 1;
+    let mut grad_coeff_terms: Vec<Vec<f64>> = (0..modes * dim)
+        .map(|_| Vec::with_capacity(n_node))
+        .collect();
+    let mut hess_coeff_tau_terms: Vec<Vec<f64>> = (0..modes * dim)
+        .map(|_| Vec::with_capacity(n_node))
+        .collect();
+    let mut slope_sq = vec![0.0; dim];
     for node in 0..n_node {
         let weight = quad.weight[node];
         let ds_dphi = ds[node];
         let energy = got.energy[node];
-        let mut kinetic = 0.0;
-        let mut kinetic_tau = 0.0;
-        let mut kinetic_tau2 = 0.0;
         for axis in 0..dim {
             let slope = slopes[node * dim + axis];
-            let mass = masses[axis];
-            kinetic += 2.0 * mass * slope * slope / (duration * ds_dphi);
-            kinetic_tau += -2.0 * mass * slope * slope / (duration * duration * ds_dphi);
-            kinetic_tau2 += 4.0 * mass * slope * slope / (duration * duration * duration * ds_dphi);
+            slope_sq[axis] = slope * slope;
         }
-        assembly.action += weight * (kinetic + duration * energy * ds_dphi);
-        assembly.gradient[tau_at] += weight * (kinetic_tau + energy * ds_dphi) * tau_sign;
-        assembly.hessian[tau_at * nvar + tau_at] += weight * kinetic_tau2;
+        let m_slope2 = exact_dot_f64(masses, &slope_sq);
+        let kinetic = 2.0 * m_slope2 / (duration * ds_dphi);
+        let kinetic_tau = -2.0 * m_slope2 / (duration * duration * ds_dphi);
+        let kinetic_tau2 = 4.0 * m_slope2 / (duration * duration * duration * ds_dphi);
+        accum
+            .action
+            .push(weight * (kinetic + duration * energy * ds_dphi));
+        accum
+            .grad_tau
+            .push(weight * (kinetic_tau + energy * ds_dphi) * tau_sign);
+        accum.hess_tau_tau.push(weight * kinetic_tau2);
         for axis in 0..dim {
             let force = grad[node * dim + axis];
-            let ih = axis;
-            assembly.gradient[ih] += weight * duration * force * ds_dphi;
-            assembly.hessian[ih * nvar + tau_at] += weight * force * ds_dphi * tau_sign;
-            assembly.hessian[tau_at * nvar + ih] += weight * force * ds_dphi * tau_sign;
+            accum.grad_hop[axis].push(weight * duration * force * ds_dphi);
+            accum.hess_hop_tau[axis].push(weight * force * ds_dphi * tau_sign);
             for other in 0..dim {
                 let curvature = hess[(node * dim + axis) * dim + other];
-                assembly.hessian[ih * nvar + other] += weight * duration * curvature * ds_dphi;
+                accum.hess_hop_hop[axis * dim + other]
+                    .push(weight * duration * curvature * ds_dphi);
             }
             for mode in 0..modes {
+                let slot = mode * dim + axis;
                 let ic = coeff_index(segment, mode, axis, dim, modes);
                 let basis = psi[node * modes + mode];
                 let derivative = dpsi[node * modes + mode];
                 let slope = slopes[node * dim + axis];
                 let mass = masses[axis];
-                assembly.gradient[ic] += weight
-                    * (4.0 * mass * slope * derivative / (duration * ds_dphi)
-                        + duration * force * basis * ds_dphi);
-                let mixed = weight
-                    * (-4.0 * mass * slope * derivative / (duration * duration * ds_dphi)
-                        + force * basis * ds_dphi)
-                    * tau_sign;
-                assembly.hessian[ic * nvar + tau_at] += mixed;
-                assembly.hessian[tau_at * nvar + ic] += mixed;
+                grad_coeff_terms[slot].push(
+                    weight
+                        * (4.0 * mass * slope * derivative / (duration * ds_dphi)
+                            + duration * force * basis * ds_dphi),
+                );
+                hess_coeff_tau_terms[slot].push(
+                    weight
+                        * (-4.0 * mass * slope * derivative / (duration * duration * ds_dphi)
+                            + force * basis * ds_dphi)
+                        * tau_sign,
+                );
                 for other in 0..dim {
                     let cross = weight
                         * duration
@@ -1602,6 +1889,16 @@ fn add_segment<P: Pes>(
                     }
                 }
             }
+        }
+    }
+    for mode in 0..modes {
+        for axis in 0..dim {
+            let slot = mode * dim + axis;
+            let ic = coeff_index(segment, mode, axis, dim, modes);
+            assembly.gradient[ic] = exact_sum_f64(&grad_coeff_terms[slot]);
+            let mixed = exact_sum_f64(&hess_coeff_tau_terms[slot]);
+            assembly.hessian[ic * nvar + tau_at] = mixed;
+            assembly.hessian[tau_at * nvar + ic] = mixed;
         }
     }
     Ok(())
@@ -1664,9 +1961,7 @@ impl<P: Pes> Pes for HessianProduct<'_, P> {
         let hess = &got.hessian;
         let mut hv = vec![0.0; dim];
         for row in 0..dim {
-            for col in 0..dim {
-                hv[row] += hess[row * dim + col] * v[col];
-            }
+            hv[row] = exact_dot_f64(&hess[row * dim..(row + 1) * dim], v);
         }
         let mut scale = 0.0_f64;
         for value in hess {
@@ -1715,21 +2010,25 @@ fn action_blocks(mono: &SegmentMonodromy, masses: &[f64]) -> Result<ActionBlocks
     for value in &mut van {
         *value = -*value;
     }
-    let (ln_abs, sign) = signed_log_abs_det(&van, n)?;
-    let c = sign * ln_abs.exp();
-    if !c.is_finite() {
+    let (log_c, sign_c) = signed_log_abs_det(&van, n)?;
+    if !(log_c.is_finite() && sign_c != 0.0) {
         return Err(SiError::runtime("a van Vleck determinant is not finite"));
     }
     Ok(ActionBlocks {
         h_ii,
         h_if,
         h_ff,
-        c,
+        log_c,
+        sign_c,
         bar: mono.bar,
     })
 }
 
-fn endpoint_det(left: &ActionBlocks, right: &ActionBlocks, n: usize) -> Result<f64, SiError> {
+fn endpoint_det(
+    left: &ActionBlocks,
+    right: &ActionBlocks,
+    n: usize,
+) -> Result<(f64, f64), SiError> {
     let m = 2 * n;
     let mut matrix = vec![0.0; m * m];
     add_block(&mut matrix, m, &left.h_ii, n, 0, 0);
@@ -1748,13 +2047,12 @@ fn endpoint_det(left: &ActionBlocks, right: &ActionBlocks, n: usize) -> Result<f
         }
     }
     let (ln_abs, sign) = signed_log_abs_det(&matrix, m)?;
-    let det = sign * ln_abs.exp();
-    if !det.is_finite() || det == 0.0 {
+    if !(ln_abs.is_finite() && sign != 0.0) {
         return Err(SiError::runtime(
             "the golden-rule endpoint determinant is not finite",
         ));
     }
-    Ok(det)
+    Ok((ln_abs, sign))
 }
 
 fn add_block(dest: &mut [f64], m: usize, src: &[f64], n: usize, row: usize, col: usize) {
@@ -1775,12 +2073,13 @@ fn add_block_transpose(dest: &mut [f64], m: usize, src: &[f64], n: usize, row: u
 
 fn mat_mul(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
     let mut c = vec![0.0; n * n];
-    for i in 0..n {
+    let mut b_col = vec![0.0; n];
+    for j in 0..n {
         for k in 0..n {
-            let aik = a[i * n + k];
-            for j in 0..n {
-                c[i * n + j] += aik * b[k * n + j];
-            }
+            b_col[k] = b[k * n + j];
+        }
+        for i in 0..n {
+            c[i * n + j] = exact_dot_f64(&a[i * n..(i + 1) * n], &b_col);
         }
     }
     c
@@ -1922,12 +2221,16 @@ fn bounce_point(
         Ok(phi) => phi,
         Err(_) => return vec![f64::NAN; dim],
     };
+    let basis: Vec<f64> = (0..modes)
+        .map(|mode| ((mode as f64 + 0.5) * PI * phi).sin())
+        .collect();
     let mut x = hop.to_vec();
-    for mode in 0..modes {
-        let basis = ((mode as f64 + 0.5) * PI * phi).sin();
-        for axis in 0..dim {
-            x[axis] += coeff[mode * dim + axis] * basis;
+    let mut axis_coeff = vec![0.0; modes];
+    for axis in 0..dim {
+        for mode in 0..modes {
+            axis_coeff[mode] = coeff[mode * dim + axis];
         }
+        x[axis] += exact_dot_f64(&axis_coeff, &basis);
     }
     x
 }
@@ -1952,6 +2255,9 @@ fn time_map(basis: SegmentBasis) -> Result<TimeMap, SiError> {
             }
             Ok(TimeMap::Chirp { h, sinh_h })
         }
+        SegmentBasis::Lobatto { .. } => Err(SiError::value(
+            "the Lobatto basis does not use a folded sine time map",
+        )),
     }
 }
 
@@ -1992,19 +2298,12 @@ pub(crate) fn gauss_legendre(n: usize) -> Result<Quad, SiError> {
     if n < 2 {
         return Err(SiError::value("golden-rule quadrature order"));
     }
-    let mut jacobi = vec![0.0; n * n];
-    for i in 1..n {
-        let off = i as f64 / (4.0 * (i as f64) * (i as f64) - 1.0).sqrt();
-        jacobi[i * n + (i - 1)] = off;
-        jacobi[(i - 1) * n + i] = off;
-    }
-    let (nodes, vectors) = crate::linalg::eigh(&jacobi, n)?;
+    let rule = gauss_legendre_rule(n)?;
     let mut phi = Vec::with_capacity(n);
     let mut weight = Vec::with_capacity(n);
-    for k in 0..n {
-        phi.push(0.5 * (nodes[k] + 1.0));
-        let first = vectors[k];
-        weight.push(first * first);
+    for (x, w) in rule.nodes.into_iter().zip(rule.weights) {
+        phi.push(0.5 * (x + 1.0));
+        weight.push(0.5 * w);
     }
     Ok(Quad { phi, weight })
 }
@@ -2119,8 +2418,35 @@ fn refuse_split(tau: f64, period: f64) -> SiError {
 }
 
 fn validate_options(options: &GoldenOptions) -> Result<(), SiError> {
-    if options.modes < 2 || options.quadrature < 4 {
-        return Err(SiError::value("golden-rule discretisation is too small"));
+    match options.basis {
+        SegmentBasis::Lobatto { elements, degree } => {
+            if elements < 1 {
+                return Err(SiError::value(
+                    "the Lobatto basis needs at least one element per panel",
+                ));
+            }
+            if degree < 2 {
+                return Err(SiError::value(
+                    "the Lobatto basis needs polynomial degree at least 2",
+                ));
+            }
+            let min_quad = degree
+                .checked_add(1)
+                .ok_or_else(|| SiError::value("Lobatto quadrature order overflow"))?;
+            let _ = degree
+                .checked_add(2)
+                .ok_or_else(|| SiError::value("Lobatto polynomial degree overflow"))?;
+            if options.quadrature < min_quad {
+                return Err(SiError::value(
+                    "golden-rule Lobatto quadrature order is too small for the degree",
+                ));
+            }
+        }
+        SegmentBasis::Cosine | SegmentBasis::Chirped { .. } => {
+            if options.modes < 2 || options.quadrature < 4 {
+                return Err(SiError::value("golden-rule discretisation is too small"));
+            }
+        }
     }
     if !(options.newton_tolerance.is_finite() && options.newton_tolerance > 0.0) {
         return Err(SiError::golden(GoldenRefusal::NewtonTolerance));
@@ -3455,5 +3781,79 @@ mod tests {
         assert!(hidden >= amplify_lower(n) * (step + 2.0 * noise));
         assert!(super::step_cover(f64::NAN, noise).is_err());
         assert!(super::step_cover(-1.0, noise).is_err());
+    }
+
+    #[test]
+    fn lobatto_agrees_with_cosine_on_1d_spin_boson() {
+        assert!(GoldenOptions::new(
+            2,
+            SegmentBasis::Lobatto {
+                elements: 0,
+                degree: 8
+            }
+        )
+        .is_err());
+        assert!(GoldenOptions::new(
+            2,
+            SegmentBasis::Lobatto {
+                elements: 2,
+                degree: 1
+            }
+        )
+        .is_err());
+
+        let modes = 12usize;
+        let cosine = GoldenOptions::new(modes, SegmentBasis::Cosine).expect("cosine");
+        let lobatto = GoldenOptions::new(
+            modes,
+            SegmentBasis::Lobatto {
+                elements: 2,
+                degree: 8,
+            },
+        )
+        .expect("lobatto");
+        assert!(lobatto.quadrature < aliasing_order(modes + 8).expect("nyquist"));
+
+        for &(beta, epsilon) in &[(4.0, 0.0), (4.0, 0.5)] {
+            let exact = stationary_phase(beta, epsilon, 1.0, 1.0, 1.0, 0.05, 1.0);
+            let seed = harmonic_seed(&exact, modes, 1.0, 1.0, beta);
+            let mut pair = spin_pair(1.0, 1.0, 1.0, epsilon, 0.05, 1.0, beta);
+            let a = golden_rule_rate(&mut pair, &seed, &cosine).expect("cosine rate");
+            let b = golden_rule_rate(&mut pair, &seed, &lobatto).expect("lobatto rate");
+            assert!(
+                (a.rate - b.rate).abs() <= a.bar + b.bar,
+                "beta {beta} eps {epsilon}: cosine {} (bar {}) vs lobatto {} (bar {})",
+                a.rate,
+                a.bar,
+                b.rate,
+                b.bar
+            );
+            assert_matches(&a, &exact);
+            assert_matches(&b, &exact);
+
+            let bare_seed = GoldenSeed {
+                hop: vec![exact.hop + 0.1],
+                tau: exact.tau0 + 0.1,
+                coefficients: [Vec::new(), Vec::new()],
+                reactant: vec![-1.0],
+            };
+            let bare = golden_rule_rate(&mut pair, &bare_seed, &lobatto).expect("bare lobatto");
+            assert!(
+                (bare.rate - a.rate).abs() <= bare.bar + a.bar,
+                "beta {beta} eps {epsilon}: bare lobatto {} vs cosine {}",
+                bare.rate,
+                a.rate
+            );
+            assert_matches(&bare, &exact);
+        }
+
+        let exact = stationary_phase(4.0, 0.5, 1.0, 1.0, 1.0, 0.05, 1.0);
+        let seed = harmonic_seed(&exact, modes, 1.0, 1.0, 4.0);
+        let mut zero_pair = spin_pair(1.0, 1.0, 1.0, 0.5, 0.0, 1.0, 4.0);
+        let err = golden_rule_rate(&mut zero_pair, &seed, &lobatto).expect_err("zero delta");
+        assert!(matches!(
+            err,
+            SiError::Golden(GoldenRefusal::VanishingCoupling)
+        ));
     }
 }

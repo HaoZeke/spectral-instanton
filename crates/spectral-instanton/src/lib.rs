@@ -174,6 +174,7 @@ pub use pinned_flux::{
 };
 mod golden;
 pub mod quad;
+pub mod nonadiabatic_lobatto;
 mod family_inversion;
 mod fluctuation_sampling;
 pub use family_inversion::{InvertedBarrier, OrbitDatum, OrbitFamily};
@@ -184,8 +185,14 @@ mod goswami_factor;
 pub use goswami_factor::{dunham_family, effective_w2_dynamic, DunhamFactor, DunhamFamily, OrbitSample};
 pub use rgmin_laplace::laplace_quad::{DynamicTier, LaplaceQuadEstimate, LaplaceQuadOptions};
 pub use golden::{
-    certified_many_atom_diabatic, golden_rule_rate, DiabaticPair, GoldenOptions, GoldenRuleRate,
-    GoldenSeed, SegmentBasis,
+    certified_many_atom_diabatic, golden_rule_rate, golden_rule_rate_single_rung, DiabaticPair,
+    GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis,
+};
+pub use nonadiabatic_lobatto::{
+    dtn_scaling_stability_probe, lobatto_golden_rule_rate, na_tst_and_wc_rate,
+    reactant_log_partition, rigid_generator_matrix, rpi_golden_rule_rate, two_panel_diabatic_dtn,
+    DtnStabilityRow, DtnTwoPanelResult, LobattoGoldenOptions, LobattoGoldenRate,
+    LobattoGoldenSeed, NaTstWcRate, RpiGoldenRate,
 };
 pub use quad::{
     gauss_jacobi_rule, gauss_legendre_rule, gauss_lobatto_rule, legendre_p_and_deriv,
