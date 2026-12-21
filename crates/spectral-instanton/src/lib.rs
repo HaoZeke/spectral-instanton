@@ -175,6 +175,7 @@ pub use pinned_flux::{
 mod golden;
 pub mod quad;
 pub mod nonadiabatic_lobatto;
+pub mod nonadiabatic_generalized;
 mod family_inversion;
 mod fluctuation_sampling;
 pub use family_inversion::{InvertedBarrier, OrbitDatum, OrbitFamily};
@@ -193,6 +194,12 @@ pub use nonadiabatic_lobatto::{
     reactant_log_partition, rigid_generator_matrix, rpi_golden_rule_rate, two_panel_diabatic_dtn,
     DtnStabilityRow, DtnTwoPanelResult, LobattoGoldenOptions, LobattoGoldenRate,
     LobattoGoldenSeed, NaTstWcRate, RpiGoldenRate,
+};
+pub use nonadiabatic_generalized::{
+    bo_instanton_1d_rate_zr, exact_two_channel_scattering_rate, eyring_tst_rate_zr,
+    golden_rule_analytic_rate_zr, lobatto_generalized_na_rate, marcus_rate_zr,
+    rpi_generalized_na_rate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaModel,
+    GeneralizedNaRate, ZarotiadisDoubleHarmonic,
 };
 pub use quad::{
     gauss_jacobi_rule, gauss_legendre_rule, gauss_lobatto_rule, legendre_p_and_deriv,
